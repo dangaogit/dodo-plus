@@ -1,11 +1,14 @@
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::Mode;
+
+const MAX_DOMAIN_REGEX_RULES: usize = 4096;
+const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
 thread_local! {
     static REGEX_MATCHES: std::cell::RefCell<regex_automata::PatternSet> = std::cell::RefCell::new(regex_automata::PatternSet::new(0));
@@ -234,7 +237,14 @@ impl RuleEngine {
                 }
                 RuleSpec::DomainRegex { pattern, outbound } => {
                     check_ob(outbound)?;
-                    let re = Regex::new(pattern)
+                    if domain_regexes.len() >= MAX_DOMAIN_REGEX_RULES {
+                        return Err(RuleError::InvalidDomainRegex(format!(
+                            "too many domain-regex rules (max {MAX_DOMAIN_REGEX_RULES})"
+                        )));
+                    }
+                    let re = RegexBuilder::new(pattern)
+                        .size_limit(MAX_REGEX_SIZE_LIMIT)
+                        .build()
                         .map_err(|e| RuleError::InvalidDomainRegex(format!("{pattern}: {e}")))?;
                     domain_regexes.push((re, outbound.clone(), pattern.clone()));
                 }
@@ -705,5 +715,30 @@ rules:
         });
         assert_eq!(def.kind, "default");
         assert_eq!(def.outbound, "DIRECT");
+    }
+
+    #[test]
+    fn domain_regex_size_limit_and_count_cap_enforced() {
+        let mut cfg = Config::example();
+        cfg.rules = (0..=MAX_DOMAIN_REGEX_RULES)
+            .map(|i| RuleSpec::DomainRegex {
+                pattern: format!("^d{i}$"),
+                outbound: "REJECT".into(),
+            })
+            .collect();
+        assert!(matches!(
+            RuleEngine::from_config(&cfg),
+            Err(RuleError::InvalidDomainRegex(_))
+        ));
+
+        let mut cfg = Config::example();
+        cfg.rules = vec![RuleSpec::DomainRegex {
+            pattern: "(a{100}){100}".into(),
+            outbound: "REJECT".into(),
+        }];
+        assert!(matches!(
+            RuleEngine::from_config(&cfg),
+            Err(RuleError::InvalidDomainRegex(_))
+        ));
     }
 }

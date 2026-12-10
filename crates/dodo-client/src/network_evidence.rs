@@ -138,6 +138,9 @@ async fn h2_probe(target: &Target) -> Value {
     let Some(peer) = target.tcp_peer else {
         return json!({"skipped":"no configured TCP endpoint; no port guessed"});
     };
+    if let Err(e) = crate::quic::ensure_safe_client_tls(peer, &target.tls) {
+        return json!({"peer":peer,"ok":false,"error":e.to_string(),"elapsed_ms":0});
+    }
     let start = Instant::now();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         let limits = dodo_transport::Limits {
@@ -280,6 +283,11 @@ pub async fn observe_icmp(target: Target) {
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let stream = tokio::net::UnixStream::connect(helper).await?;
+        let cred = stream.peer_cred()?;
+        let euid = unsafe { libc::geteuid() } as u32;
+        if !dodo_bridge::control::is_allowed_peer_uid(cred.uid() as u32, euid, true) {
+            anyhow::bail!("helper peer uid {} denied", cred.uid());
+        }
         let (reader, mut writer) = stream.into_split();
         let mut request = serde_json::to_vec(&dodo_bridge::helper::HelperRequest::ObserveIcmp {
             peer,

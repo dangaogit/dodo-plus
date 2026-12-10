@@ -97,11 +97,6 @@ impl Drop for ConnectSender {
     }
 }
 
-/// Future egress ACL seam. Match the existing packet relay's destination checks.
-fn check_connect_destination(dst: std::net::SocketAddrV4) -> bool {
-    !dst.ip().is_unspecified() && !dst.ip().is_multicast() && !dst.ip().is_broadcast()
-}
-
 pub async fn connect_stream(
     pending: dodo_transport::PendingStream,
     dst: std::net::SocketAddrV4,
@@ -109,7 +104,7 @@ pub async fn connect_stream(
 ) -> Result<()> {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if !check_connect_destination(dst) {
+    if !runtime.egress_policy.allows(dst) {
         let _ = pending.respond(502, Some("destination")).await?;
         return Ok(());
     }
@@ -281,6 +276,48 @@ async fn write_h2_capsule_replies(
     send.finish().context("tunnel finish")
 }
 
+pub(crate) fn new_swept_tcp_relay(
+    reply_tx: mpsc::Sender<Vec<u8>>,
+    runtime: &crate::capacity::ServerRuntime,
+    sweeper: &dodo_core::sweep::SessionSweeper,
+) -> std::sync::Arc<TcpRelay> {
+    let init = dodo_core::sweep::SessionSweeper::new();
+    let mut tcp = TcpRelay::with_session_sweeper(
+        reply_tx,
+        runtime.tcp_connections.clone(),
+        runtime.outbound_sockets.clone(),
+        Some(runtime.outbound_memory.clone()),
+        &init,
+    );
+    drop(init);
+    std::sync::Arc::get_mut(&mut tcp)
+        .expect("fresh TcpRelay must have no other owners after init sweeper drop")
+        .set_egress_policy(runtime.egress_policy.clone());
+    sweeper.register(&tcp);
+    tcp
+}
+
+pub(crate) fn new_swept_udp_nat(
+    reply_tx: mpsc::Sender<Vec<u8>>,
+    runtime: &crate::capacity::ServerRuntime,
+    sweeper: &dodo_core::sweep::SessionSweeper,
+) -> std::sync::Arc<UdpNat> {
+    let init = dodo_core::sweep::SessionSweeper::new();
+    let mut udp = UdpNat::with_session_sweeper(
+        reply_tx,
+        runtime.outbound_sockets.clone(),
+        runtime.dns_pending.clone(),
+        &init,
+        Some(runtime.outbound_memory.clone()),
+    );
+    drop(init);
+    std::sync::Arc::get_mut(&mut udp)
+        .expect("fresh UdpNat must have no other owners after init sweeper drop")
+        .set_egress_policy(runtime.egress_policy.clone());
+    sweeper.register(&udp);
+    udp
+}
+
 /// Decode IP frames; UDP and TCP egress with replies via mpsc + select.
 ///
 /// UDP/TCP connect must not block this loop: a single DNS wait used to stall
@@ -297,19 +334,15 @@ async fn ip_tunnel(
         mpsc::channel::<Vec<u8>>(runtime.limits.reply_queue_packets as usize);
     let mut reply_tx = Some(reply_tx);
     let sweeper = sweeper.unwrap_or_else(dodo_core::sweep::SessionSweeper::new);
-    let mut tcp = Some(TcpRelay::with_session_sweeper(
+    let mut tcp = Some(new_swept_tcp_relay(
         reply_tx.as_ref().unwrap().clone(),
-        runtime.tcp_connections.clone(),
-        runtime.outbound_sockets.clone(),
-        Some(runtime.outbound_memory.clone()),
+        &runtime,
         &sweeper,
     ));
-    let mut udp = Some(UdpNat::with_session_sweeper(
+    let mut udp = Some(new_swept_udp_nat(
         reply_tx.as_ref().unwrap().clone(),
-        runtime.outbound_sockets.clone(),
-        runtime.dns_pending.clone(),
+        &runtime,
         &sweeper,
-        Some(runtime.outbound_memory.clone()),
     ));
 
     let routes = std::sync::Arc::new(std::sync::Mutex::new(dodo_core::lru::LruMap::new(256)));
@@ -696,5 +729,247 @@ mod tests {
         fake[12..16].copy_from_slice(&Ipv4Addr::new(1, 1, 1, 1).octets());
         fake[16..20].copy_from_slice(&Ipv4Addr::new(2, 2, 2, 2).octets());
         assert!(forward_udp_v4(&fake).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn server_public_only_egress_blocks_ssrf_across_connect_tcp_udp_and_group_udp() {
+        use dodo_core::EgressPolicy;
+        use dodo_core::ipv4_tcp::{TCP_SYN, TcpV4Packet, build_tcp_v4};
+        use dodo_core::ipv4_udp::{UdpV4Packet, build_udp_v4};
+        use dodo_transport::{Limits, StreamKind};
+        use std::net::SocketAddrV4;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::net::{TcpListener, UdpSocket};
+        use tokio::time::timeout;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let local = dodo_core::capacity::Resources {
+            memory_bytes: 1024 * 1024 * 1024,
+            fd_soft: 8192,
+            fd_open: 32,
+        };
+        let limits = dodo_core::capacity::ServerCapacity::default().resolve(&local);
+        let runtime = crate::capacity::ServerRuntime::with_egress(
+            limits,
+            EgressPolicy::server_public_only(),
+        );
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_sock.local_addr().unwrap().port();
+
+        // 1) HTTP CONNECT path blocks 127.0.0.1, 169.254.169.254, 10.0.0.1, 0.0.0.1.
+        let spec = dodo_core::TlsSpec::default();
+        let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = h2_listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(
+            dodo_transport::dial_h2(
+                addr,
+                "localhost",
+                dodo_transport::client_tls(&spec).unwrap(),
+                Limits::default()
+            ),
+            async {
+                dodo_transport::accept_h2(
+                    h2_listener.accept().await.unwrap().0,
+                    dodo_transport::server_tls(&spec).unwrap(),
+                    Limits::default(),
+                )
+                .await
+            }
+        );
+        let (client, server) = (client.unwrap(), server.unwrap());
+        let server_keep = server.clone();
+        let rt_clone = runtime.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let pending = server.accept_pending(StreamKind::Ip).await.unwrap();
+                let StreamKind::Connect(dst) = pending.kind() else {
+                    unreachable!()
+                };
+                connect_stream(pending, dst, rt_clone.clone()).await.unwrap();
+            }
+        });
+        for ip in [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(0, 0, 0, 1),
+        ] {
+            let port = if ip == Ipv4Addr::LOCALHOST { tcp_port } else { 80 };
+            let err = client
+                .open_stream(StreamKind::Connect(SocketAddrV4::new(ip, port)))
+                .await
+                .unwrap_err();
+            let ce = err
+                .downcast_ref::<dodo_transport::ConnectError>()
+                .unwrap_or_else(|| panic!("expected ConnectError for {ip}, got {err:#}"));
+            assert_eq!(ce.status, 502, "expected 502 for {ip}");
+            assert_eq!(ce.reason.as_deref(), Some("destination"));
+        }
+        timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("part 1 CONNECT server_task timed out")
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), tcp_listener.accept())
+                .await
+                .is_err(),
+            "CONNECT must not dial 127.0.0.1 under server_public_only"
+        );
+
+        // 2 & 3) ip_tunnel TcpRelay + UdpNat reject SSRF targets without allocating sockets.
+        drop(server_keep);
+        drop(client);
+        // Open fresh pair for ip_tunnel test.
+        let (c2, s2) = tokio::join!(
+            dodo_transport::dial_h2(
+                addr,
+                "localhost",
+                dodo_transport::client_tls(&spec).unwrap(),
+                Limits::default()
+            ),
+            async {
+                dodo_transport::accept_h2(
+                    h2_listener.accept().await.unwrap().0,
+                    dodo_transport::server_tls(&spec).unwrap(),
+                    Limits::default(),
+                )
+                .await
+            }
+        );
+        let (c2, s2) = (c2.unwrap(), s2.unwrap());
+        let (opened, accepted) = timeout(
+            Duration::from_secs(3),
+            async { tokio::join!(c2.open_bi(), s2.accept_bi()) },
+        )
+        .await
+        .expect("c2/s2 open_bi timed out");
+        let (mut tsend, _trecv) = opened.unwrap();
+        let (ssend, srecv) = accepted.unwrap();
+        let tunnel_task = tokio::spawn(handle_tunnel(
+            DatapathMode::Udp,
+            ssend,
+            srecv,
+            runtime.clone(),
+        ));
+        let sockets_before = runtime.outbound_sockets.available_permits();
+        let tcp_before = runtime.tcp_connections.available_permits();
+        for ip in [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(0, 0, 0, 1),
+        ] {
+            let syn = build_tcp_v4(&TcpV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: ip,
+                src_port: 40001,
+                dst_port: if ip == Ipv4Addr::LOCALHOST { tcp_port } else { 80 },
+                seq: 1,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65535,
+                payload: vec![],
+            })
+            .unwrap();
+            tsend
+                .write_all(&encode(FRAME_TYPE_IP, &syn).unwrap())
+                .await
+                .unwrap();
+            let udp_pkt = build_udp_v4(&UdpV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: ip,
+                src_port: 40002,
+                dst_port: if ip == Ipv4Addr::LOCALHOST { udp_port } else { 80 },
+                payload: b"ssrf".to_vec(),
+            })
+            .unwrap();
+            tsend
+                .write_all(&encode(FRAME_TYPE_IP, &udp_pkt).unwrap())
+                .await
+                .unwrap();
+        }
+        tsend.finish().unwrap();
+        timeout(Duration::from_secs(5), tunnel_task)
+            .await
+            .expect("part 2/3 ip_tunnel timed out")
+            .unwrap()
+            .unwrap();
+        assert_eq!(runtime.outbound_sockets.available_permits(), sockets_before);
+        assert_eq!(runtime.tcp_connections.available_permits(), tcp_before);
+        assert!(
+            timeout(Duration::from_millis(50), tcp_listener.accept())
+                .await
+                .is_err()
+        );
+        let mut buf = [0u8; 64];
+        assert!(
+            timeout(Duration::from_millis(50), udp_sock.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+
+        // 4) GroupUdp path blocks SSRF targets as well.
+        let group_udp = Arc::new(crate::udp_pool::GroupUdp::new(&runtime).unwrap());
+        let (c3, s3) = tokio::join!(
+            dodo_transport::dial_h2(
+                addr,
+                "localhost",
+                dodo_transport::client_tls(&spec).unwrap(),
+                Limits::default()
+            ),
+            async {
+                dodo_transport::accept_h2(
+                    h2_listener.accept().await.unwrap().0,
+                    dodo_transport::server_tls(&spec).unwrap(),
+                    Limits::default(),
+                )
+                .await
+            }
+        );
+        let (c3, s3) = (c3.unwrap(), s3.unwrap());
+        let ((mut lsend, _lrecv), (usend, urecv)) = timeout(Duration::from_secs(3), async {
+            tokio::try_join!(c3.open_stream(StreamKind::UdpLane), async {
+                s3.accept_pending(StreamKind::Ip).await?.respond(200, None).await
+            })
+        })
+        .await
+        .expect("c3/s3 open_stream UdpLane timed out")
+        .unwrap();
+        let lane_task = tokio::spawn({
+            let group_udp = group_udp.clone();
+            async move { group_udp.handle_lane(usend, urecv).await }
+        });
+        for ip in [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(0, 0, 0, 1),
+        ] {
+            let udp_pkt = build_udp_v4(&UdpV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: ip,
+                src_port: 40003,
+                dst_port: if ip == Ipv4Addr::LOCALHOST { udp_port } else { 80 },
+                payload: b"ssrf-group".to_vec(),
+            })
+            .unwrap();
+            lsend.write_ip_packet(udp_pkt.into(), true, true).await.unwrap();
+        }
+        lsend.finish().unwrap();
+        timeout(Duration::from_secs(5), lane_task)
+            .await
+            .expect("part 4 GroupUdp lane_task timed out")
+            .unwrap()
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), udp_sock.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        group_udp.close();
     }
 }

@@ -1,10 +1,80 @@
+use dodo_core::EgressPolicy;
 use dodo_core::capacity::ServerLimits;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
+use dodo_core::lru::LruMap;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const AUTH_FAIL_LIMIT: u32 = 8;
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_FAIL_CACHE_CAPACITY: usize = 4096;
+
+/// Bounded per-IP concurrent pre-auth handshake tracker.
+#[derive(Clone)]
+pub struct PreauthIpLimiter {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+}
+
+pub struct PreauthIpGuard {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for PreauthIpGuard {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap();
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl PreauthIpLimiter {
+    pub fn new(max_per_ip: usize) -> Self {
+        Self {
+            counts: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip: max_per_ip.max(1),
+        }
+    }
+
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<PreauthIpGuard> {
+        let mut counts = self.counts.lock().unwrap();
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= self.max_per_ip {
+            return None;
+        }
+        *entry += 1;
+        Some(PreauthIpGuard {
+            counts: self.counts.clone(),
+            ip,
+        })
+    }
+}
+
+pub struct PreauthPermit {
+    _global: OwnedSemaphorePermit,
+    _per_ip: PreauthIpGuard,
+}
+
+impl PreauthPermit {
+    pub fn new(global: OwnedSemaphorePermit, per_ip: PreauthIpGuard) -> Self {
+        Self {
+            _global: global,
+            _per_ip: per_ip,
+        }
+    }
+}
 
 /// Process admission pools. Permits cover pending, active and draining owners.
 pub struct ServerRuntime {
     pub limits: ServerLimits,
+    pub egress_policy: EgressPolicy,
     pub tcp_connections: Arc<Semaphore>,
     pub outbound_sockets: Arc<Semaphore>,
     /// Shared weighted memory pool, in KiB: legacy TCP/UDP 1024, CONNECT 64.
@@ -14,13 +84,27 @@ pub struct ServerRuntime {
     pub transport_connections: Arc<Semaphore>,
     pub pools: std::sync::Mutex<crate::tcp_pool::Pools>,
     pub logical_sessions: Arc<Semaphore>,
+    pub auth_failures: Mutex<LruMap<IpAddr, (u32, Instant)>>,
 }
 
 impl ServerRuntime {
     pub fn new(limits: ServerLimits) -> Arc<Self> {
         Self::with_clients(limits, 8)
     }
-    pub fn with_clients(mut limits: ServerLimits, clients: usize) -> Arc<Self> {
+
+    pub fn with_egress(limits: ServerLimits, egress_policy: EgressPolicy) -> Arc<Self> {
+        Self::with_clients_and_egress(limits, 8, egress_policy)
+    }
+
+    pub fn with_clients(limits: ServerLimits, clients: usize) -> Arc<Self> {
+        Self::with_clients_and_egress(limits, clients, EgressPolicy::client_direct())
+    }
+
+    pub fn with_clients_and_egress(
+        mut limits: ServerLimits,
+        clients: usize,
+        egress_policy: EgressPolicy,
+    ) -> Arc<Self> {
         // Fair per-session ceiling, leaving two physical slots for handshakes.
         // The global listener semaphore remains the final admission authority.
         let share = (limits.max_transport_connections as usize).saturating_sub(2) / clients.max(1);
@@ -30,6 +114,7 @@ impl ServerRuntime {
             .min(share.saturating_sub(1) as u32);
         Arc::new(Self {
             pools: Default::default(),
+            egress_policy,
             logical_sessions: Arc::new(Semaphore::new(clients.max(1))),
             tcp_connections: Arc::new(Semaphore::new(limits.max_tcp_connections as usize)),
             outbound_sockets: Arc::new(Semaphore::new(limits.max_outbound_sockets as usize)),
@@ -44,8 +129,52 @@ impl ServerRuntime {
             transport_connections: Arc::new(Semaphore::new(
                 limits.max_transport_connections as usize,
             )),
+            auth_failures: Mutex::new(LruMap::new(AUTH_FAIL_CACHE_CAPACITY)),
             limits,
         })
+    }
+
+    pub fn is_auth_rate_limited(&self, ip: IpAddr) -> bool {
+        self.is_auth_rate_limited_at(ip, Instant::now())
+    }
+
+    pub fn is_auth_rate_limited_at(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut failures = self.auth_failures.lock().unwrap();
+        let Some(&(count, ts)) = failures.peek(&ip) else {
+            return false;
+        };
+        if count >= AUTH_FAIL_LIMIT {
+            if now.saturating_duration_since(ts) < AUTH_FAIL_WINDOW {
+                return true;
+            }
+            failures.remove(&ip);
+        }
+        false
+    }
+
+    pub fn record_auth_failure(&self, ip: IpAddr) {
+        self.record_auth_failure_at(ip, Instant::now());
+    }
+
+    pub fn record_auth_failure_at(&self, ip: IpAddr, now: Instant) {
+        let mut failures = self.auth_failures.lock().unwrap();
+        if let Some((count, ts)) = failures.get_mut(&ip) {
+            if now.saturating_duration_since(*ts) >= AUTH_FAIL_WINDOW {
+                *count = 1;
+                *ts = now;
+            } else {
+                *count = count.saturating_add(1);
+                if *count == AUTH_FAIL_LIMIT {
+                    *ts = now;
+                }
+            }
+        } else {
+            failures.insert(ip, (1, now));
+        }
+    }
+
+    pub fn clear_auth_failures(&self, ip: IpAddr) {
+        self.auth_failures.lock().unwrap().remove(&ip);
     }
 }
 

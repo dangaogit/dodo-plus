@@ -18,11 +18,11 @@ h3-datagram.workspace = true
 http.workspace = true
 quinn.workspace = true
 rustls.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 tokio.workspace = true
 tokio-rustls.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-socket2 = { version = "0.6", features = ["all"] }
 tracing.workspace = true
 
 [dev-dependencies]

@@ -117,6 +117,20 @@ impl Reassembler {
             self.insert(key, slot);
             return None;
         }
+        if ip[6] & 0xc0 == 0
+            && !(frag.more && payload.len() % 8 != 0)
+            && !(!frag.more && slot.parts.keys().any(|&off| off > start))
+            && slot
+                .parts
+                .get(&start)
+                .is_some_and(|existing| existing.as_ref() == payload)
+            && slot
+                .total
+                .is_none_or(|len| (!frag.more && end == len) || (frag.more && end < len))
+        {
+            self.insert(key, slot);
+            return None;
+        }
         let invalid = payload.is_empty()
             || (frag.more && payload.len() % 8 != 0)
             || ip[6] & 0xc0 != 0

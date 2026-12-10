@@ -124,9 +124,9 @@ SERVER_IP="203.0.113.10"
 SERVER_SNI="vpn.example.com"
 
 sudo openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout /etc/dodo-plus/certs/ca.key \
+  -keyout /etc/dodo-plus/ca.key \
   -out /etc/dodo-plus/certs/ca.crt \
-  -days 3650 -subj "/CN=DodoPlus Private CA"
+  -days 3650 -subj "/CN=Edge Internal Root CA"
 
 sudo openssl req -newkey rsa:2048 -nodes \
   -keyout /etc/dodo-plus/certs/server.key \
@@ -138,14 +138,16 @@ printf "[v3]\nsubjectAltName=DNS:%s,IP:%s\nbasicConstraints=CA:FALSE\n" "${SERVE
 
 sudo openssl x509 -req -in /tmp/dodo-server.csr \
   -CA /etc/dodo-plus/certs/ca.crt \
-  -CAkey /etc/dodo-plus/certs/ca.key -CAcreateserial \
+  -CAkey /etc/dodo-plus/ca.key -CAcreateserial -CAserial /etc/dodo-plus/ca.srl \
   -out /etc/dodo-plus/certs/server.crt \
   -days 825 -extfile /tmp/dodo-san.cnf -extensions v3
 
 sudo rm -f /tmp/dodo-server.csr /tmp/dodo-san.cnf
-sudo chown root:dodo /etc/dodo-plus/certs/*
+sudo chown root:root /etc/dodo-plus/ca.key /etc/dodo-plus/ca.srl
+sudo chmod 0600 /etc/dodo-plus/ca.key /etc/dodo-plus/ca.srl
+sudo chown root:dodo /etc/dodo-plus/certs /etc/dodo-plus/certs/server.crt /etc/dodo-plus/certs/server.key /etc/dodo-plus/certs/ca.crt
 sudo chmod 0750 /etc/dodo-plus/certs
-sudo chmod 0640 /etc/dodo-plus/certs/*
+sudo chmod 0640 /etc/dodo-plus/certs/server.crt /etc/dodo-plus/certs/server.key /etc/dodo-plus/certs/ca.crt
 ```
 
 **3c. 编辑 `/etc/dodo-plus/server.yaml` 并放行防火墙端口：**
@@ -188,6 +190,7 @@ sudo DODO_PASSWORD='change-me-strong-password' /usr/local/bin/dodo-server \
   -o "$HOME/alice.dodo.yaml"
 
 sudo chown "$(id -u):$(id -g)" "$HOME/alice.dodo.yaml"
+chmod 0600 "$HOME/alice.dodo.yaml"
 
 # 2. 离线校验服务端与客户端配置配对是否完全合法
 sudo /usr/local/bin/dodo-server \

@@ -77,7 +77,7 @@ control = root / 'client.sock'
 try:
     start('dodo-helper', '--sock', helper, '--mock-tun')
     wait_for(helper.exists, 'helper ready')
-    server = start('dodo-server', '--listen', address, '--require-session', '--admin-sock', root / 'admin.sock')
+    server = start('dodo-server', '--listen', address, '--require-session', '--dev-allow-any-token', '--admin-sock', root / 'admin.sock')
     wait_for(lambda: admin('health') == 'ok', 'server ready')
     client = start('dodo-client', '--server', address, '--helper-sock', helper,
                    '--control-sock', control, '--apply-netcfg', '--session-token', 'f2-test-only')
@@ -94,7 +94,7 @@ try:
     assert during['routes'] == before['routes'] and during['dns'] == before['dns'], during
     assert request(control, 'get_dns_policy')['hold']
     assert request(control, 'dns_query', name='example.com')['code'] == 'hold'
-    server = start('dodo-server', '--listen', address, '--require-session', '--admin-sock', root / 'admin.sock')
+    server = start('dodo-server', '--listen', address, '--require-session', '--dev-allow-any-token', '--admin-sock', root / 'admin.sock')
     wait_for(lambda: admin('health') == 'ok', 'restarted server ready')
     wait_for(lambda: request(control, 'get_status')['connected'], 'automatic redial', 35)
     assert request(control, 'get_status')['tun_name'] == status['tun_name']
@@ -143,7 +143,7 @@ try:
         'helper_sock': str(helper), 'apply_netcfg': True,
         'auth': {'session_token': 'f2-optout-only'},
     }))
-    server = start('dodo-server', '--listen', address, '--require-session', '--admin-sock', root / 'admin.sock')
+    server = start('dodo-server', '--listen', address, '--require-session', '--dev-allow-any-token', '--admin-sock', root / 'admin.sock')
     wait_for(lambda: admin('health') == 'ok', 'opt-out server ready')
     optout_control = root / 'optout.sock'
     optout = start('dodo-client', '--control-sock', optout_control, state=optout_state)

@@ -4,6 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+STATE_DIR="$(mktemp -d)"
+export DODO_STATE_DIR="${STATE_DIR}"
+SPID=""
+HPID=""
+CPID=""
+cleanup() {
+  for pid in "${CPID}" "${HPID}" "${SPID}"; do
+    [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || true
+  done
+  rm -rf "${STATE_DIR}"
+}
+trap cleanup EXIT
+
 cargo test -q -p dodo-server session_registry
 cargo build -q -p dodo-server -p dodo-client -p dodo-helper
 
@@ -17,6 +30,7 @@ rm -f "${ADMIN}" "${HELPER}" "${CONTROL}"
 ./target/debug/dodo-server \
   --listen "${LISTEN}" \
   --require-session \
+  --dev-allow-any-token \
   --max-clients 1 \
   --admin-sock "${ADMIN}" \
   >/tmp/dodo-server-session.log 2>&1 &
@@ -36,11 +50,6 @@ HPID=$!
   --replace \
   >/tmp/dodo-client-session.log 2>&1 &
 CPID=$!
-
-cleanup() {
-  kill "${CPID}" "${HPID}" "${SPID}" 2>/dev/null || true
-}
-trap cleanup EXIT
 
 for _ in $(seq 1 60); do [[ -S "${CONTROL}" && -S "${ADMIN}" ]] && break; sleep 0.05; done
 [[ -S "${CONTROL}" ]] || { echo "control missing"; cat /tmp/dodo-client-session.log; exit 1; }
@@ -90,13 +99,13 @@ r = creq({"op": "connect"})
 assert r.get("op") == "state" and r.get("connected") is True, r
 
 listed = admin_cmd("list")
-assert token in listed, listed
+assert "tok:" in listed and token not in listed, listed
 assert "1" in admin_cmd("count") or admin_cmd("count").strip() == "1"
 
 # Second connect with same server max_clients=1 should fail SESSION
 # (need another client process). Use a raw QUIC would be heavy; instead kick.
 kick = admin_cmd(f"kick {token}")
-assert "kicked" in kick, kick
+assert "kicked" in kick and token not in kick, kick
 assert admin_cmd("count").strip() == "0"
 
 # After kick, client should eventually show disconnected / reconnect needed.
@@ -112,7 +121,8 @@ while time.time() < deadline:
 creq({"op": "disconnect"})
 r = creq({"op": "connect"})
 assert r.get("connected") is True, r
-assert token in admin_cmd("list")
+listed_after = admin_cmd("list")
+assert "tok:" in listed_after and token not in listed_after, listed_after
 print("session auth ok", "peer_noticed_disconnect=" + str(disconnected))
 PY
 

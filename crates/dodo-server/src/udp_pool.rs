@@ -30,13 +30,7 @@ impl GroupUdp {
             .context("process tunnel memory budget exhausted")?;
         let (tx, replies) = mpsc::channel(runtime.limits.reply_queue_packets as usize);
         let sweeper = SessionSweeper::new();
-        let nat = UdpNat::with_session_sweeper(
-            tx,
-            runtime.outbound_sockets.clone(),
-            runtime.dns_pending.clone(),
-            &sweeper,
-            Some(runtime.outbound_memory.clone()),
-        );
+        let nat = crate::datapath::new_swept_udp_nat(tx, runtime, &sweeper);
         Ok(Self {
             nat,
             replies: Mutex::new(replies),

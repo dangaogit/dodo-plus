@@ -1,16 +1,25 @@
 //! Per-connection session: PING/PONG, AUTH/SESSION, then tunnel datapath.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dodo_transport::{Connection, RecvStream, SendStream, StreamKind};
 use tracing::{info, warn};
 
+use crate::capacity::{PreauthPermit, ServerRuntime};
 use crate::datapath::{self, DatapathMode};
 use crate::session_registry::SessionRegistry;
 
-/// Handshake is done; if PING/AUTH never opens, recycle the peer slot.
+/// Handshake + PING/ATTACH + AUTH/SESSION combined deadline.
+pub const PREAUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Post-auth control request (e.g. pool CREATE/REPLACE) deadline.
 pub const CONTROL_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+const PREAUTH_BODY_LIMIT: usize = 2048;
+const ARGON2_MAX_CONCURRENT: usize = 4;
 const UDP_POOL_FEATURE: &str = "udp_pool_v1";
 
 // Covers timeout/cancellation and failures while sending AUTH_OK as well as normal exit.
@@ -39,13 +48,17 @@ impl Drop for PoolCleanup {
     }
 }
 
-struct CloseOnExit(Connection);
+struct CloseOnExit(Connection, Arc<AtomicBool>);
 impl Drop for CloseOnExit {
     fn drop(&mut self) {
         info!(connection_id=self.0.stable_id(),peer=%self.0.remote_address(),transport=?self.0.mode(),
             stats=?self.0.quic_stats(),h3_datagram=?self.0.h3_datagram_stats(),reason=?self.0.close_reason(),
             "[DODO-DIAG] server session ending");
-        self.0.close(0u32.into(), b"session ended");
+        if self.1.load(Ordering::Acquire) {
+            self.0.close(0u32.into(), b"session ended");
+        } else {
+            self.0.close(0u32.into(), b"");
+        }
     }
 }
 
@@ -56,8 +69,9 @@ pub struct AuthGate {
     pub users: Vec<(String, String)>,
     /// Pre-shared tokens (machine accounts). Empty + `allow_any_token` = stub mode.
     pub tokens: Vec<String>,
-    /// When true and `tokens`/`users` empty, accept any SESSION token (legacy stub).
+    /// When true and `tokens`/`users` empty, accept any SESSION token (explicit dev stub).
     pub allow_any_token: bool,
+    argon2_budget: Arc<tokio::sync::Semaphore>,
 }
 
 impl AuthGate {
@@ -66,6 +80,7 @@ impl AuthGate {
             users: Vec::new(),
             tokens: Vec::new(),
             allow_any_token: true,
+            argon2_budget: Arc::new(tokio::sync::Semaphore::new(ARGON2_MAX_CONCURRENT)),
         }
     }
 
@@ -78,6 +93,7 @@ impl AuthGate {
                 .collect(),
             tokens: auth.tokens.clone(),
             allow_any_token: false,
+            argon2_budget: Arc::new(tokio::sync::Semaphore::new(ARGON2_MAX_CONCURRENT)),
         }
     }
 
@@ -85,13 +101,29 @@ impl AuthGate {
         if self.allow_any_token && self.tokens.is_empty() && self.users.is_empty() {
             return true;
         }
-        self.tokens.iter().any(|t| t == token)
+        dodo_core::verify_token_constant_time(&self.tokens, token)
     }
 
-    fn check_password(&self, username: &str, password: &str) -> bool {
-        self.users.iter().any(|(name, hash)| {
-            name == username && dodo_core::verify_password(password, hash).is_ok()
+    async fn check_password(&self, username: &str, password: &str) -> bool {
+        if password.is_empty() || password.len() > dodo_core::MAX_PASSWORD_LEN {
+            return false;
+        }
+        let hash = self
+            .users
+            .iter()
+            .find(|(name, _)| name == username)
+            .map(|(_, hash)| hash.clone());
+        let Ok(Ok(_permit)) =
+            tokio::time::timeout(Duration::from_secs(5), self.argon2_budget.acquire()).await
+        else {
+            return false;
+        };
+        let pass = password.to_owned();
+        tokio::task::spawn_blocking(move || {
+            dodo_core::verify_password_constant_time(hash.as_deref(), &pass)
         })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -101,65 +133,239 @@ impl AuthGate {
 /// 1. First `accept_bi` → PING/PONG
 /// 2. If `registry` is `Some`, next `accept_bi` → `AUTH user pass` or `SESSION token`
 /// 3. Further streams → tunnel
+#[cfg(test)]
 pub async fn handle_conn(
     incoming: quinn::Incoming,
     mode: DatapathMode,
     registry: Option<SessionRegistry>,
     gate: Option<AuthGate>,
-    runtime: std::sync::Arc<crate::capacity::ServerRuntime>,
+    runtime: Arc<ServerRuntime>,
+) -> Result<()> {
+    handle_conn_with_preauth(
+        incoming,
+        mode,
+        registry,
+        gate,
+        runtime,
+        tokio::time::Instant::now() + PREAUTH_TIMEOUT,
+        None,
+    )
+    .await
+}
+
+pub async fn handle_conn_with_preauth(
+    incoming: quinn::Incoming,
+    mode: DatapathMode,
+    registry: Option<SessionRegistry>,
+    gate: Option<AuthGate>,
+    runtime: Arc<ServerRuntime>,
+    preauth_deadline: tokio::time::Instant,
+    preauth: Option<PreauthPermit>,
 ) -> Result<()> {
     let peer = incoming.remote_address();
     let start = std::time::Instant::now();
     info!(%peer, "[DODO-DIAG] server QUIC incoming");
-    let conn = match incoming.await {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(%peer, elapsed_ms=start.elapsed().as_millis() as u64, error=?e, "[DODO-DIAG] server QUIC handshake failed");
-            return Err(e).context("handshake");
+    let conn = match tokio::time::timeout_at(preauth_deadline, async {
+        let conn = match incoming.await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(%peer, elapsed_ms=start.elapsed().as_millis() as u64, error=?e, "[DODO-DIAG] server QUIC handshake failed");
+                return Err(e).context("handshake");
+            }
+        };
+        info!(%peer, connection_id=conn.stable_id(), elapsed_ms=start.elapsed().as_millis() as u64, "[DODO-DIAG] server QUIC handshake complete");
+        let alpn = conn
+            .handshake_data()
+            .and_then(|h| h.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|h| h.protocol);
+        info!(%peer, alpn = ?alpn.as_deref().map(String::from_utf8_lossy), "negotiated QUIC protocol");
+        match alpn.as_deref() {
+            Some(b"h3") => {
+                match dodo_transport::accept_h3(
+                    conn.clone(),
+                    dodo_transport::Limits {
+                        max_streams: runtime.limits.capabilities.max_bidi_streams,
+                        stream_window: runtime.limits.stream_window_bytes,
+                        connection_window: runtime.limits.connection_window_bytes,
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    Ok(h3) => Ok(Some(h3)),
+                    Err(e) => {
+                        conn.close(0x100u32.into(), b"");
+                        Err(e)
+                    }
+                }
+            }
+            Some(b"dodo/0") => Ok(Some(conn.into())),
+            _ => {
+                conn.close(0x100u32.into(), b"");
+                Ok(None)
+            }
         }
+    })
+    .await
+    {
+        Ok(Ok(Some(conn))) => conn,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => anyhow::bail!("pre-auth QUIC handshake timed out"),
     };
-    info!(%peer, connection_id=conn.stable_id(), elapsed_ms=start.elapsed().as_millis() as u64, "[DODO-DIAG] server QUIC handshake complete");
-    let alpn = conn
-        .handshake_data()
-        .and_then(|h| h.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .and_then(|h| h.protocol);
-    info!(%peer, alpn = ?alpn.as_deref().map(String::from_utf8_lossy), "negotiated QUIC protocol");
-    let conn = match alpn.as_deref() {
-        Some(b"h3") => {
-            dodo_transport::accept_h3(
-                conn,
-                dodo_transport::Limits {
-                    max_streams: runtime.limits.capabilities.max_bidi_streams,
-                    stream_window: runtime.limits.stream_window_bytes,
-                    connection_window: runtime.limits.connection_window_bytes,
-                    ..Default::default()
-                },
-            )
-            .await?
-        }
-        Some(b"dodo/0") => conn.into(),
-        _ => {
-            conn.close(0x100u32.into(), b"unsupported protocol");
-            return Ok(());
-        }
-    };
-    handle_session(conn, mode, registry, gate, runtime).await
+    handle_session_with_preauth(conn, mode, registry, gate, runtime, preauth_deadline, preauth)
+        .await
 }
 
+#[cfg(test)]
 pub async fn handle_session(
     conn: Connection,
     mode: DatapathMode,
     registry: Option<SessionRegistry>,
     gate: Option<AuthGate>,
-    runtime: std::sync::Arc<crate::capacity::ServerRuntime>,
+    runtime: Arc<ServerRuntime>,
 ) -> Result<()> {
-    let _close = CloseOnExit(conn.clone());
+    handle_session_with_preauth(
+        conn,
+        mode,
+        registry,
+        gate,
+        runtime,
+        tokio::time::Instant::now() + PREAUTH_TIMEOUT,
+        None,
+    )
+    .await
+}
+
+pub async fn handle_session_with_preauth(
+    conn: Connection,
+    mode: DatapathMode,
+    registry: Option<SessionRegistry>,
+    gate: Option<AuthGate>,
+    runtime: Arc<ServerRuntime>,
+    preauth_deadline: tokio::time::Instant,
+    mut preauth: Option<PreauthPermit>,
+) -> Result<()> {
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let _close = CloseOnExit(conn.clone(), authenticated.clone());
     let udp_pool_supported = conn.protocol() == "h2"
         && mode == DatapathMode::Udp
         && registry.is_some()
         && runtime.limits.max_tunnel_streams >= 2
         && runtime.limits.capabilities.max_tcp_channels > 0;
-    let mut sweeper: Option<std::sync::Arc<dodo_core::sweep::SessionSweeper>> = None;
+    let mut sweeper: Option<Arc<dodo_core::sweep::SessionSweeper>> = None;
+    let remote = conn.remote_address().to_string();
+    info!(%remote, ?mode, session_auth = registry.is_some(), "accepted");
+
+    let _pool_cleanup = PoolCleanup {
+        runtime: runtime.clone(),
+        id: (conn.mode() == dodo_core::profile::TransportMode::TlsTcp).then(|| conn.stable_id()),
+    };
+
+    let preauth_result = tokio::time::timeout_at(preauth_deadline, async {
+        let (mut send, mut recv) = conn
+            .accept_stream(StreamKind::Ping)
+            .await
+            .context("accept_bi ping")?;
+        let data = recv.read_to_end(PREAUTH_BODY_LIMIT).await?;
+        let text = std::str::from_utf8(&data)?;
+        let member = if let Some(ticket) = text.trim().strip_prefix("ATTACH ") {
+            anyhow::ensure!(
+                conn.mode() == dodo_core::profile::TransportMode::TlsTcp,
+                "TCP attach required"
+            );
+            let group = runtime.pools.lock().unwrap().attach(ticket, conn.clone())?;
+            conn.set_receive_window(runtime.limits.connection_window_bytes / group.member_count());
+            send.write_all(b"ATTACHED\n").await?;
+            send.finish()?;
+            Some(group)
+        } else {
+            let token = text.strip_prefix("PING ").context("expected PING")?.trim();
+            anyhow::ensure!(!token.contains(char::is_whitespace), "invalid ping token");
+            // Only well-formed UUID correlation IDs, never arbitrary peer text or AUTH.
+            if uuid::Uuid::parse_str(token).is_ok() {
+                info!(ping_id=token, connection_id=conn.stable_id(), peer=%conn.remote_address(), "[DODO-DIAG] server protocol ping");
+            }
+            let mut capabilities = runtime.limits.capabilities.clone();
+            if conn.protocol() == "dodo/0" {
+                capabilities.max_proxy_flows = runtime.limits.legacy_proxy_flows;
+                capabilities.max_bidi_streams =
+                    capabilities.max_proxy_flows + dodo_core::capacity::CONTROL_STREAMS;
+            }
+            if conn.protocol() != "dodo/0" {
+                capabilities
+                    .features
+                    .push(dodo_transport::PATH_PROBE_FEATURE.into());
+                capabilities.features.push("tcp_connect".into());
+                if mode == DatapathMode::Udp {
+                    capabilities.features.push("udp_datagram".into());
+                }
+            }
+            if udp_pool_supported {
+                capabilities.features.push(UDP_POOL_FEATURE.into());
+            }
+            // Old readers explicitly reject version 2, despite accepting unknown fields.
+            // H3 identifies an upgraded peer; legacy QUIC and H2 keep a v1 envelope.
+            if conn.protocol() != "h3" {
+                capabilities.version = 1;
+            }
+            send.write_all(capabilities.pong(token).as_bytes()).await?;
+            send.finish()?;
+            None
+        };
+
+        let logical = if member.is_none() && registry.is_none() {
+            Some(
+                runtime
+                    .logical_sessions
+                    .clone()
+                    .try_acquire_owned()
+                    .context("logical session capacity exhausted")?,
+            )
+        } else {
+            None
+        };
+
+        let registration = if let Some(ref reg) = registry.as_ref().filter(|_| member.is_none()) {
+            let gate = gate
+                .as_ref()
+                .context("session auth misconfigured: missing auth gate")?;
+            let (mut send, mut recv) = conn
+                .accept_stream(StreamKind::Auth)
+                .await
+                .context("accept_bi session")?;
+            let registration =
+                register_session(&mut send, &mut recv, reg, gate, &remote, &conn, &runtime).await?;
+            Some(registration)
+        } else {
+            None
+        };
+
+        Ok::<_, anyhow::Error>((member, logical, registration))
+    })
+    .await;
+
+    let (member, _logical, _registration) = match preauth_result {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(e)) => {
+            warn!(error = %e, "session rejected");
+            conn.close(0u32.into(), b"");
+            return Ok(());
+        }
+        Err(_) => {
+            warn!(
+                remote = %conn.remote_address(),
+                "pre-auth session timed out; closing half-open"
+            );
+            conn.close(0u32.into(), b"");
+            anyhow::bail!("pre-auth session timed out");
+        }
+    };
+
+    authenticated.store(true, Ordering::Release);
+    conn.mark_authenticated();
+    drop(preauth.take());
+
     struct EvidenceTask(tokio::task::JoinHandle<()>);
     impl Drop for EvidenceTask {
         fn drop(&mut self) {
@@ -186,87 +392,6 @@ pub async fn handle_session(
             }
         }
     }));
-    let remote = conn.remote_address().to_string();
-    info!(%remote, ?mode, session_auth = registry.is_some(), "accepted");
-
-    let (mut send, mut recv) = accept_control_bi(&conn, "ping").await?;
-    let member = tokio::time::timeout(CONTROL_ACCEPT_TIMEOUT, async {
-        let data = recv.read_to_end(64 * 1024).await?;
-        let text = std::str::from_utf8(&data)?;
-        if let Some(ticket) = text.trim().strip_prefix("ATTACH ") {
-            anyhow::ensure!(
-                conn.mode() == dodo_core::profile::TransportMode::TlsTcp,
-                "TCP attach required"
-            );
-            let group = runtime.pools.lock().unwrap().attach(ticket, conn.clone())?;
-            conn.set_receive_window(runtime.limits.connection_window_bytes / group.member_count());
-            send.write_all(b"ATTACHED\n").await?;
-            send.finish()?;
-            return Ok::<_, anyhow::Error>(Some(group));
-        }
-        let token = text.strip_prefix("PING ").context("expected PING")?.trim();
-        anyhow::ensure!(!token.contains(char::is_whitespace), "invalid ping token");
-        // Only well-formed UUID correlation IDs, never arbitrary peer text or AUTH.
-        if uuid::Uuid::parse_str(token).is_ok() {
-            info!(ping_id=token, connection_id=conn.stable_id(), peer=%conn.remote_address(), "[DODO-DIAG] server protocol ping");
-        }
-        let mut capabilities = runtime.limits.capabilities.clone();
-        if conn.protocol() == "dodo/0" {
-            capabilities.max_proxy_flows = runtime.limits.legacy_proxy_flows;
-            capabilities.max_bidi_streams = capabilities.max_proxy_flows + dodo_core::capacity::CONTROL_STREAMS;
-        }
-        if conn.protocol() != "dodo/0" {
-            capabilities.features.push(dodo_transport::PATH_PROBE_FEATURE.into());
-            capabilities.features.push("tcp_connect".into());
-            if mode == DatapathMode::Udp { capabilities.features.push("udp_datagram".into()); }
-        }
-        if udp_pool_supported {
-            capabilities.features.push(UDP_POOL_FEATURE.into());
-        }
-        // Old readers explicitly reject version 2, despite accepting unknown fields.
-        // H3 identifies an upgraded peer; legacy QUIC and H2 keep a v1 envelope.
-        if conn.protocol() != "h3" { capabilities.version = 1; }
-        send.write_all(capabilities.pong(token).as_bytes()).await?;
-        send.finish()?;
-        Ok(None)
-    })
-    .await
-    .context("PING body timeout")??;
-    let _logical = if member.is_none() && registry.is_none() {
-        Some(
-            runtime
-                .logical_sessions
-                .clone()
-                .try_acquire_owned()
-                .context("logical session capacity exhausted")?,
-        )
-    } else {
-        None
-    };
-    let _pool_cleanup = PoolCleanup {
-        runtime: runtime.clone(),
-        id: (conn.mode() == dodo_core::profile::TransportMode::TlsTcp).then(|| conn.stable_id()),
-    };
-
-    let mut _registration = None;
-    if let Some(ref reg) = registry.as_ref().filter(|_| member.is_none()) {
-        let gate = gate.unwrap_or_else(AuthGate::allow_any);
-        let (mut send, mut recv) = accept_control_bi(&conn, "session").await?;
-        match tokio::time::timeout(
-            CONTROL_ACCEPT_TIMEOUT,
-            register_session(&mut send, &mut recv, reg, &gate, &remote, &conn),
-        )
-        .await
-        .context("AUTH body timeout")?
-        {
-            Ok(registration) => _registration = Some(registration),
-            Err(e) => {
-                warn!(error = %e, "session rejected");
-                conn.close(1u32.into(), b"session rejected");
-                return Ok(());
-            }
-        }
-    }
 
     let mut streams = tokio::task::JoinSet::new();
     let local_streams = std::sync::Arc::new(tokio::sync::Semaphore::new(
@@ -438,13 +563,7 @@ pub async fn handle_session(
     Ok(())
 }
 
-async fn accept_control_bi(
-    conn: &Connection,
-    stage: &'static str,
-) -> Result<(SendStream, RecvStream)> {
-    accept_control_bi_for(CONTROL_ACCEPT_TIMEOUT, conn, stage).await
-}
-
+#[cfg(test)]
 async fn accept_control_bi_for(
     budget: Duration,
     conn: &Connection,
@@ -468,9 +587,18 @@ async fn accept_control_bi_for(
                 remote = %conn.remote_address(),
                 "control accept_bi timed out; closing half-open"
             );
-            conn.close(1u32.into(), b"control accept timeout");
+            conn.close(0u32.into(), b"");
             anyhow::bail!("accept_bi {stage} timed out")
         }
+    }
+}
+
+async fn send_auth_error(send: &mut SendStream, msg: &[u8]) {
+    if send.write_all(msg).await.is_ok() {
+        let _ = send.finish();
+        // Allow transport drivers (e.g. H2) to flush the rejection frame before
+        // handle_session_with_preauth tears down the unauthenticated connection.
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -481,25 +609,39 @@ async fn register_session(
     gate: &AuthGate,
     remote: &str,
     conn: &Connection,
+    runtime: &ServerRuntime,
 ) -> Result<Registration> {
-    let data = recv.read_to_end(64 * 1024).await.context("read session")?;
+    let data = recv
+        .read_to_end(PREAUTH_BODY_LIMIT)
+        .await
+        .context("read session")?;
     let text = String::from_utf8_lossy(&data);
-    let line = text.lines().next().unwrap_or("").trim();
+    let line = text
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['\r', '\n']);
+    let peer_ip = conn.remote_address().ip();
 
     let session_key = if let Some(rest) = line.strip_prefix("AUTH ") {
         let mut parts = rest.splitn(2, ' ');
-        let user = parts.next().unwrap_or("").trim();
-        let pass = parts.next().unwrap_or("").trim();
-        if user.is_empty() || pass.is_empty() {
-            let _ = send.write_all(b"AUTH_ERR bad_request\n").await;
-            let _ = send.finish();
+        let user = parts.next().unwrap_or("");
+        let pass = parts.next().unwrap_or("");
+        if user.is_empty() || user.chars().any(char::is_whitespace) || pass.is_empty() {
+            runtime.record_auth_failure(peer_ip);
+            send_auth_error(send, b"AUTH_ERR bad_request\n").await;
             anyhow::bail!("expected AUTH <user> <pass>");
         }
-        if !gate.check_password(user, pass) {
-            let _ = send.write_all(b"AUTH_ERR unauthorized\n").await;
-            let _ = send.finish();
+        if runtime.is_auth_rate_limited(peer_ip) {
+            send_auth_error(send, b"AUTH_ERR rate_limited\n").await;
+            anyhow::bail!("auth rate limited");
+        }
+        if !gate.check_password(user, pass).await {
+            runtime.record_auth_failure(peer_ip);
+            send_auth_error(send, b"AUTH_ERR unauthorized\n").await;
             anyhow::bail!("unauthorized");
         }
+        runtime.clear_auth_failures(peer_ip);
         // Session key is the username (unique per login).
         user.to_string()
     } else if let Some(tok) = line
@@ -507,15 +649,20 @@ async fn register_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if runtime.is_auth_rate_limited(peer_ip) {
+            send_auth_error(send, b"SESSION_ERR rate_limited\n").await;
+            anyhow::bail!("auth rate limited");
+        }
         if !gate.check_token(tok) {
-            let _ = send.write_all(b"SESSION_ERR unauthorized\n").await;
-            let _ = send.finish();
+            runtime.record_auth_failure(peer_ip);
+            send_auth_error(send, b"SESSION_ERR unauthorized\n").await;
             anyhow::bail!("unauthorized token");
         }
-        tok.to_string()
+        runtime.clear_auth_failures(peer_ip);
+        crate::session_registry::hash_session_token(tok)
     } else {
-        let _ = send.write_all(b"SESSION_ERR expected AUTH|SESSION\n").await;
-        let _ = send.finish();
+        runtime.record_auth_failure(peer_ip);
+        send_auth_error(send, b"SESSION_ERR expected AUTH|SESSION\n").await;
         anyhow::bail!("expected AUTH or SESSION");
     };
 
@@ -541,8 +688,7 @@ async fn register_session(
             } else {
                 format!("SESSION_ERR {e}\n")
             };
-            let _ = send.write_all(msg.as_bytes()).await;
-            let _ = send.finish();
+            send_auth_error(send, msg.as_bytes()).await;
             anyhow::bail!("{e}");
         }
     }
@@ -810,8 +956,9 @@ mod tests {
                 .await
             }
         );
+        let gate = registry.as_ref().map(|_| AuthGate::allow_any());
         tokio::spawn(async move {
-            handle_session(server.unwrap(), mode, registry, None, runtime).await
+            handle_session(server.unwrap(), mode, registry, gate, runtime).await
         });
         client.unwrap()
     }
@@ -1333,5 +1480,178 @@ mod tests {
         let conn = connect_client(addr).await;
         server.await.expect("server task");
         let _ = conn.closed().await;
+    }
+
+    #[tokio::test]
+    async fn auth_password_preserves_spaces_and_constant_time_token_and_rate_limiter() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let runtime = h2_test_runtime(4);
+        let password_with_spaces = " lead and trail ";
+        let hash = dodo_core::hash_password(password_with_spaces).unwrap();
+        let gate = AuthGate::from_profile(&dodo_core::ServerAuthSpec {
+            require_session: true,
+            users: vec![dodo_core::AuthUser {
+                name: "alice".into(),
+                password_hash: hash,
+            }],
+            tokens: vec!["raw-secret-bearer-token".into()],
+        });
+        let registry = SessionRegistry::new(4);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let spec = dodo_core::TlsSpec::default();
+        let srv_spec = spec.clone();
+        let reg_srv = registry.clone();
+        let gate_srv = gate.clone();
+        let rt_srv = runtime.clone();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..12 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let conn = dodo_transport::accept_h2(
+                    tcp,
+                    dodo_transport::server_tls(&srv_spec).unwrap(),
+                    dodo_transport::Limits::default(),
+                )
+                .await
+                .unwrap();
+                let reg = reg_srv.clone();
+                let gate = gate_srv.clone();
+                let rt = rt_srv.clone();
+                tokio::spawn(async move {
+                    let _ = handle_session(conn, DatapathMode::Echo, Some(reg), Some(gate), rt).await;
+                });
+            }
+        });
+
+        let dial_and_auth = |auth_line: String| {
+            let client_tls = dodo_transport::client_tls(&spec).unwrap();
+            async move {
+                let c = dodo_transport::dial_h2(
+                    addr,
+                    "localhost",
+                    client_tls,
+                    dodo_transport::Limits::default(),
+                )
+                .await
+                .unwrap();
+                let (mut ps, mut pr) = c.open_stream(StreamKind::Ping).await.unwrap();
+                ps.write_all(b"PING auth-test\n").await.unwrap();
+                ps.finish().unwrap();
+                let _ = pr.read_to_end(2048).await.unwrap();
+                let (mut s, mut r) = c.open_stream(StreamKind::Auth).await.unwrap();
+                s.write_all(auth_line.as_bytes()).await.unwrap();
+                s.finish().unwrap();
+                let reply = String::from_utf8(r.read_to_end(2048).await.unwrap()).unwrap();
+                (c, reply)
+            }
+        };
+
+        // 1) Password with leading and trailing spaces succeeds without .trim() corruption.
+        let (c_ok, reply) = dial_and_auth(format!("AUTH alice {password_with_spaces}\n")).await;
+        assert_eq!(reply, "AUTH_OK\n");
+        c_ok.close(0u32.into(), b"done");
+
+        // 2) Valid bearer token is hashed in SessionRegistry::list, and kick accepts both hash & raw.
+        let (c_tok, reply) = dial_and_auth("SESSION raw-secret-bearer-token\n".into()).await;
+        assert_eq!(reply, "SESSION_OK\n");
+        let list = registry.list();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].token.starts_with("tok:"), "{list:?}");
+        assert!(!list[0].token.contains("raw-secret-bearer-token"));
+        let kicked = registry.kick("raw-secret-bearer-token").unwrap();
+        assert_eq!(kicked.token, list[0].token);
+        assert_eq!(registry.len(), 0);
+        drop(c_tok);
+
+        let (c_tok2, reply2) = dial_and_auth("SESSION raw-secret-bearer-token\n".into()).await;
+        assert_eq!(reply2, "SESSION_OK\n");
+        let list2 = registry.list();
+        assert_eq!(list2.len(), 1);
+        let kicked2 = registry.kick(&list2[0].token).unwrap();
+        assert_eq!(kicked2.token, list2[0].token);
+        assert_eq!(registry.len(), 0);
+        drop(c_tok2);
+
+        // 3) 8 failed auth attempts trigger rate limiting for 60s before Argon2.
+        for _ in 0..8 {
+            let (_c, reply) = dial_and_auth("AUTH alice wrong\n".into()).await;
+            assert_eq!(reply, "AUTH_ERR unauthorized\n");
+        }
+        let (_c_blocked, reply) = dial_and_auth("AUTH alice  lead and trail \n".into()).await;
+        assert_eq!(reply, "AUTH_ERR rate_limited\n");
+
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preauth_timeout_closes_with_empty_reason_and_releases_preauth_permit() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dev = generate_dev_cert("localhost").expect("dev cert");
+        let mut tls = (*server_config(dev).expect("tls")).clone();
+        tls.alpn_protocols = dodo_core::quic_tls::server_alpns(false);
+        let server_cfg = QuinnServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls)).expect("quic"),
+        ));
+        let endpoint = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).expect("bind");
+        let addr = endpoint.local_addr().unwrap();
+
+        let runtime = h2_test_runtime(1);
+        let preauth_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let preauth_ips = crate::capacity::PreauthIpLimiter::new(1);
+        let sem_srv = preauth_sem.clone();
+        let ips_srv = preauth_ips.clone();
+        let rt_srv = runtime.clone();
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.unwrap();
+            let ip_guard = ips_srv.try_acquire(incoming.remote_address().ip()).unwrap();
+            let permit = PreauthPermit::new(sem_srv.try_acquire_owned().unwrap(), ip_guard);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+            let _ = handle_conn_with_preauth(
+                incoming,
+                DatapathMode::Echo,
+                Some(SessionRegistry::new(1)),
+                Some(AuthGate::allow_any()),
+                rt_srv,
+                deadline,
+                Some(permit),
+            )
+            .await;
+        });
+
+        let ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut client_tls = (*insecure_client_config()).clone();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let quic = ep
+            .connect_with(ClientConfig::new(Arc::new(client_cfg)), addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let probe = quic.clone();
+        let client = dodo_transport::connect_h3(quic, "localhost".into())
+            .await
+            .unwrap();
+        let (raw_err, close) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(probe.closed(), client.closed())
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                raw_err,
+                quinn::ConnectionError::ApplicationClosed(ref app)
+                    if app.error_code.into_inner() == 0x100 && app.reason.is_empty()
+            ),
+            "{raw_err:?}"
+        );
+        assert_eq!(close.application_code, Some(0));
+        assert!(
+            !close.message.contains("timeout") && !close.message.contains("rejected"),
+            "{close:?}"
+        );
+        server.await.unwrap();
+        assert_eq!(preauth_sem.available_permits(), 1);
+        assert!(preauth_ips.try_acquire("127.0.0.1".parse().unwrap()).is_some());
     }
 }

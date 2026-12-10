@@ -95,10 +95,12 @@ rm -rf "${STAGE}" "${DMG_PATH}" "${DMG_SIGNED_PATH}"
 mkdir -p "${STAGE}" "${OUT_DIR}"
 cp -R "${APP_SRC}" "${STAGE}/"
 ln -s /Applications "${STAGE}/Applications"
-install -m 0755 "${ROOT}/deploy/macos/fix-gatekeeper.command" \
-  "${STAGE}/如果提示已损坏请双击.command"
-install -m 0644 "${ROOT}/deploy/macos/OPEN-IF-DAMAGED.txt" \
-  "${STAGE}/打开说明.txt"
+if [[ "${DO_SIGN}" -ne 1 ]]; then
+  install -m 0755 "${ROOT}/deploy/macos/fix-gatekeeper.command" \
+    "${STAGE}/如果提示已损坏请双击.command"
+  install -m 0644 "${ROOT}/deploy/macos/OPEN-IF-DAMAGED.txt" \
+    "${STAGE}/打开说明.txt"
+fi
 
 hdiutil create \
   -volname "Dodo Plus" \

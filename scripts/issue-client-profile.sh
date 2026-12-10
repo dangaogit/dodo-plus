@@ -2,11 +2,10 @@
 # Issue a portable client profile from a server.yaml (OpenVPN .ovpn analogue).
 #
 # Examples:
-#   ./scripts/issue-client-profile.sh \
+#   DODO_PASSWORD='secret' ./scripts/issue-client-profile.sh \
 #     --profile /etc/dodo-plus/server.yaml \
 #     --remote vpn.example.com:443 \
 #     --username alice \
-#     --password 'secret' \
 #     --add-user \
 #     -o alice.dodo.yaml
 #
@@ -72,7 +71,12 @@ ARGS=(--profile "${PROFILE}" --issue-client-profile --remote "${REMOTE}" --helpe
 if [[ "${ADD_USER}" -eq 1 ]]; then
   [[ -n "${USERNAME}" ]] || { echo "error: --add-user needs --username" >&2; exit 1; }
   [[ -n "${PASSWORD}" ]] || { echo "error: --add-user needs --password or DODO_PASSWORD" >&2; exit 1; }
-  ARGS+=(--add-user --password "${PASSWORD}")
+  export DODO_PASSWORD="${PASSWORD}"
+  ARGS+=(--add-user)
+fi
+
+if [[ -n "${OUT}" ]]; then
+  umask 077
 fi
 
 exec "${BIN}" "${ARGS[@]}"

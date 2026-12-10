@@ -12,7 +12,7 @@ pub fn client_hello_sni(payload: &[u8]) -> Option<String> {
     if payload.len() < 5 + rec_len {
         return None;
     }
-    let hs = &payload[5..];
+    let hs = &payload[5..5 + rec_len];
     if hs.is_empty() || hs[0] != 0x01 {
         return None;
     }
@@ -70,20 +70,37 @@ fn parse_sni_list(list: &[u8]) -> Option<String> {
     if list.len() < 5 {
         return None;
     }
+    let list_len = u16::from_be_bytes([list[0], list[1]]) as usize;
+    let list_end = 2usize.checked_add(list_len)?;
+    if list_end != list.len() {
+        return None;
+    }
     let mut i = 2; // list length
-    while i + 3 <= list.len() {
+    while i + 3 <= list_end {
         let name_type = list[i];
         let nlen = u16::from_be_bytes([list[i + 1], list[i + 2]]) as usize;
         i += 3;
-        if i + nlen > list.len() {
+        if i + nlen > list_end {
             return None;
         }
         if name_type == 0 {
-            return String::from_utf8(list[i..i + nlen].to_vec()).ok();
+            let raw = &list[i..i + nlen];
+            if !is_valid_sni_hostname(raw) {
+                return None;
+            }
+            return String::from_utf8(raw.to_vec()).ok();
         }
         i += nlen;
     }
     None
+}
+
+fn is_valid_sni_hostname(raw: &[u8]) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 253
+        && raw
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 #[cfg(test)]
@@ -141,5 +158,32 @@ mod tests {
     #[test]
     fn rejects_non_handshake() {
         assert_eq!(client_hello_sni(&[0x17, 0x03, 0x03, 0, 1, 0]), None);
+    }
+
+    #[test]
+    fn rejects_cross_record_overread_and_invalid_sni() {
+        let mut rec = hello_example_com();
+        // Append a second fake record while shrinking first record length by 2 bytes so
+        // ClientHello handshake length would cross past the first TLS record boundary.
+        let orig_rec_len = u16::from_be_bytes([rec[3], rec[4]]);
+        rec[3..5].copy_from_slice(&(orig_rec_len - 2).to_be_bytes());
+        rec.extend_from_slice(&[0x17, 0x03, 0x03, 0, 4, 1, 2, 3, 4]);
+        assert_eq!(client_hello_sni(&rec), None);
+
+        // Invalid SNI chars (whitespace/control) rejected.
+        let mut bad_chars = hello_example_com();
+        let pos = bad_chars.windows(11).position(|w| w == b"example.com").unwrap();
+        bad_chars[pos] = b' ';
+        assert_eq!(client_hello_sni(&bad_chars), None);
+
+        // ServerNameList length mismatch rejected.
+        let mut bad_list = hello_example_com();
+        let ext_list_pos = bad_list
+            .windows(11)
+            .position(|w| w == b"example.com")
+            .unwrap()
+            - 5;
+        bad_list[ext_list_pos + 1] -= 1;
+        assert_eq!(client_hello_sni(&bad_list), None);
     }
 }

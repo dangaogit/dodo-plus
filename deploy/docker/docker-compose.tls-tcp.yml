@@ -1,5 +1,7 @@
 # Optional dual-transport deployment with a production profile and mounted certificates.
 # DODO_SERVER_CONFIG_DIR must contain server.yaml and certs/, with container paths /etc/dodo-plus/...
+# Container runs unprivileged (UID 10001, cap_drop: ALL), so server.yaml should use `listen: "0.0.0.0:4433"`
+# (map host port 443 via DODO_QUIC_PORT=443 if desired) and keep ca.key outside DODO_SERVER_CONFIG_DIR/certs.
 # docker compose -f deploy/docker/docker-compose.tls-tcp.yml up -d --build
 services:
   dodo-server:
@@ -7,12 +9,19 @@ services:
       context: ../..
       dockerfile: ${DODO_DOCKERFILE:-deploy/docker/Dockerfile.debian}
     image: ${DODO_SERVER_IMAGE:-dodo-server:tls-tcp}
-    command: [dodo-server, --profile, /etc/dodo-plus/server.yaml, --strict-files, --tls-tcp-listen, "0.0.0.0:8443"]
+    command: [dodo-server, --profile, /etc/dodo-plus/server.yaml, --strict-files, --require-session, --tls-tcp-listen, "0.0.0.0:8443", --admin-sock, /run/dodo-plus/server-admin.sock]
     volumes:
       - ${DODO_SERVER_CONFIG_DIR:?Set DODO_SERVER_CONFIG_DIR to an absolute config directory}:/etc/dodo-plus:ro
     ports:
-      - "${DODO_QUIC_PORT:-4433}:443/udp"
+      - "${DODO_QUIC_PORT:-4433}:4433/udp"
       - "${DODO_TCP_PORT:-8443}:8443/tcp"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run/dodo-plus:mode=0750,uid=10001,gid=10001
     environment:
       RUST_LOG: dodo_server=info
     ulimits:

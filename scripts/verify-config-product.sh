@@ -4,6 +4,20 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+STATE_DIR="$(mktemp -d)"
+export DODO_STATE_DIR="${STATE_DIR}"
+HPID=""
+CPID=""
+WATCH_CFG=""
+cleanup() {
+  for pid in "${CPID}" "${HPID}"; do
+    [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || true
+  done
+  [[ -n "${WATCH_CFG}" ]] && rm -f "${WATCH_CFG}"
+  rm -rf "${STATE_DIR}"
+}
+trap cleanup EXIT
+
 cargo build -q -p dodo-helper -p dodo-client
 
 HELPER_SOCK=/tmp/dodo-plus-helper-config-product.sock
@@ -23,11 +37,6 @@ HPID=$!
   --replace \
   >/tmp/dodo-client-config-product.log 2>&1 &
 CPID=$!
-cleanup() {
-  kill "${CPID}" "${HPID}" 2>/dev/null || true
-  rm -f "${WATCH_CFG}"
-}
-trap cleanup EXIT
 for _ in $(seq 1 40); do [[ -S "${CONTROL_SOCK}" ]] && break; sleep 0.05; done
 [[ -S "${CONTROL_SOCK}" ]] || { echo "control sock missing"; exit 1; }
 

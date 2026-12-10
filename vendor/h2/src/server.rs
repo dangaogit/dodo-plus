@@ -531,8 +531,13 @@ where
     /// handled.
     ///
     /// For graceful shutdowns, see [`graceful_shutdown`](Connection::graceful_shutdown).
-    /// Abrupt shutdown with standard GOAWAY debug data (bounded by the caller).
+    /// Abrupt shutdown with standard GOAWAY debug data (clamped to <= 256 bytes).
     pub fn abrupt_shutdown_with_debug_data(&mut self, reason: Reason, data: Bytes) {
+        let data = if data.len() > 256 {
+            data.slice(..256)
+        } else {
+            data
+        };
         self.connection.go_away_from_user_data(reason, data);
     }
 

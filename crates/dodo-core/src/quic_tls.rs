@@ -53,7 +53,7 @@ pub fn server_config_from_cert_key(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<ServerConfig>, rustls::Error> {
-    let mut cfg = ServerConfig::builder()
+    let mut cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)?;
     cfg.alpn_protocols = vec![ALPN_DODO_0.to_vec()];
@@ -133,7 +133,8 @@ fn read_pem_or_path(
 
 /// Resolve server TLS from profile (`dev` | `files` | `inline`).
 pub fn server_material_from_spec(tls: &TlsSpec) -> Result<ServerTlsMaterial, TlsMaterialError> {
-    match tls.mode {
+    let mode = tls.effective_mode().map_err(TlsMaterialError::Msg)?;
+    match mode {
         TlsMode::Dev => {
             let dev =
                 generate_dev_cert("localhost").map_err(|e| TlsMaterialError::Msg(e.to_string()))?;
@@ -155,7 +156,8 @@ pub fn server_material_from_spec(tls: &TlsSpec) -> Result<ServerTlsMaterial, Tls
 
 /// Resolve client CA roots from profile. `Dev` returns empty roots (caller uses skip-verify).
 pub fn client_material_from_spec(tls: &TlsSpec) -> Result<ClientTlsMaterial, TlsMaterialError> {
-    match tls.mode {
+    let mode = tls.effective_mode().map_err(TlsMaterialError::Msg)?;
+    match mode {
         TlsMode::Dev => Ok(ClientTlsMaterial {
             roots: RootCertStore::empty(),
         }),
@@ -222,7 +224,7 @@ pub fn insecure_client_config() -> Arc<ClientConfig> {
 }
 
 pub fn insecure_client_config_with(camouflage: &dyn CamouflageStrategy) -> Arc<ClientConfig> {
-    let mut cfg = ClientConfig::builder()
+    let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
         .with_no_client_auth();
@@ -235,7 +237,7 @@ pub fn verifying_client_config_with(
     roots: RootCertStore,
     camouflage: &dyn CamouflageStrategy,
 ) -> Arc<ClientConfig> {
-    let mut cfg = ClientConfig::builder()
+    let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = camouflage.alpn_list(ALPN_DODO_0);
@@ -254,7 +256,8 @@ pub fn build_client_config(
     ech_grease: bool,
     ech_config_list: Option<&[u8]>,
 ) -> Result<Arc<ClientConfig>, TlsMaterialError> {
-    match tls.mode {
+    let mode = tls.effective_mode().map_err(TlsMaterialError::Msg)?;
+    match mode {
         TlsMode::Dev => {
             let _ = (ech_grease, ech_config_list);
             Ok(insecure_client_config_with(camouflage))
@@ -263,11 +266,13 @@ pub fn build_client_config(
             let mat = client_material_from_spec(tls)?;
             let has_list = ech_config_list.map(|b| !b.is_empty()).unwrap_or(false);
             if has_list || ech_grease {
+                use rand_core::{OsRng, RngCore};
                 use rustls::client::{EchConfig, EchGreaseConfig, EchMode};
                 use rustls::crypto::hpke::HpkePublicKey;
                 use rustls::pki_types::EchConfigListBytes;
 
                 let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                // rustls `with_ech` requires `WantsVersions` and restricts to TLS 1.3 internally.
                 let builder = ClientConfig::builder_with_provider(provider);
                 let after_ech = if has_list {
                     let bytes = ech_config_list.unwrap();
@@ -279,7 +284,9 @@ pub fn build_client_config(
                         .map_err(|e| TlsMaterialError::Msg(e.to_string()))?
                 } else {
                     let suite = rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES[0];
-                    let placeholder = HpkePublicKey(vec![0u8; 32]);
+                    let mut placeholder_bytes = vec![0u8; 32];
+                    OsRng.fill_bytes(&mut placeholder_bytes);
+                    let placeholder = HpkePublicKey(placeholder_bytes);
                     let grease_cfg = EchGreaseConfig::new(suite, placeholder);
                     builder
                         .with_ech(EchMode::Grease(grease_cfg))
@@ -327,5 +334,17 @@ mod tests {
         };
         let cfg = build_client_config(&tls, &cam, true, None).unwrap();
         assert!(!cfg.alpn_protocols.is_empty());
+    }
+
+    #[test]
+    fn effective_mode_rejects_dev_with_material() {
+        let tls = crate::TlsSpec {
+            mode: crate::TlsMode::Dev,
+            ca_pem: Some("dummy".into()),
+            ..Default::default()
+        };
+        assert!(client_material_from_spec(&tls).is_err());
+        assert!(server_material_from_spec(&tls).is_err());
+        assert!(build_client_config(&tls, &crate::camouflage::NoOpCamouflage, false, None).is_err());
     }
 }

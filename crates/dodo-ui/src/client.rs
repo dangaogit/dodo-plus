@@ -2,8 +2,7 @@
 
 use dodo_bridge::control::{ControlRequest, ControlResponse};
 use oxiview::desktop::WindowWaker;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -211,7 +210,8 @@ pub fn send_control_request(
     sock_path: &PathBuf,
     req: &ControlRequest,
 ) -> Result<ControlResponse, String> {
-    let mut stream = UnixStream::connect(sock_path)
+    const MAX_CONTROL_REPLY_BYTES: usize = 4 * 1024 * 1024;
+    let mut stream = dodo_bridge::control::connect_same_uid(sock_path)
         .map_err(|e| format!("dodo-client unavailable ({}): {e}", sock_path.display()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -226,14 +226,21 @@ pub fn send_control_request(
         .flush()
         .map_err(|e| format!("flush control sock: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+    let reader = BufReader::new(stream);
+    let mut buf = Vec::new();
     let n = reader
-        .read_line(&mut line)
+        .take((MAX_CONTROL_REPLY_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)
         .map_err(|e| format!("read control sock: {e}"))?;
     if n == 0 {
         return Err("dodo-client closed control socket without reply".into());
     }
+    if buf.len() > MAX_CONTROL_REPLY_BYTES {
+        return Err(format!(
+            "dodo-client control reply exceeded {MAX_CONTROL_REPLY_BYTES} bytes"
+        ));
+    }
+    let line = String::from_utf8(buf).map_err(|e| format!("control reply utf-8: {e}"))?;
     let reply: ControlResponse =
         serde_json::from_str(&line).map_err(|e| format!("parse control reply: {e}"))?;
     Ok(reply)

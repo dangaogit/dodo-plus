@@ -37,6 +37,7 @@ pub enum TlsMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(from = "RawTlsSpec")]
 pub struct TlsSpec {
     #[serde(default)]
     pub mode: TlsMode,
@@ -54,6 +55,75 @@ pub struct TlsSpec {
     pub key_pem: Option<String>,
     #[serde(default)]
     pub ca_pem: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawTlsSpec {
+    #[serde(default)]
+    mode: Option<TlsMode>,
+    #[serde(default)]
+    cert: Option<PathBuf>,
+    #[serde(default)]
+    key: Option<PathBuf>,
+    #[serde(default)]
+    ca: Option<PathBuf>,
+    #[serde(default)]
+    cert_pem: Option<String>,
+    #[serde(default)]
+    key_pem: Option<String>,
+    #[serde(default)]
+    ca_pem: Option<String>,
+}
+
+fn non_empty_pem(opt: Option<&str>) -> bool {
+    opt.is_some_and(|s| !s.trim().is_empty())
+}
+
+impl From<RawTlsSpec> for TlsSpec {
+    fn from(raw: RawTlsSpec) -> Self {
+        let mode = match raw.mode {
+            Some(m) => m,
+            None => {
+                if non_empty_pem(raw.cert_pem.as_deref())
+                    || non_empty_pem(raw.key_pem.as_deref())
+                    || non_empty_pem(raw.ca_pem.as_deref())
+                {
+                    TlsMode::Inline
+                } else if raw.cert.is_some() || raw.key.is_some() || raw.ca.is_some() {
+                    TlsMode::Files
+                } else {
+                    TlsMode::Dev
+                }
+            }
+        };
+        Self {
+            mode,
+            cert: raw.cert,
+            key: raw.key,
+            ca: raw.ca,
+            cert_pem: raw.cert_pem,
+            key_pem: raw.key_pem,
+            ca_pem: raw.ca_pem,
+        }
+    }
+}
+
+impl TlsSpec {
+    pub fn has_any_material(&self) -> bool {
+        self.cert.is_some()
+            || self.key.is_some()
+            || self.ca.is_some()
+            || non_empty_pem(self.cert_pem.as_deref())
+            || non_empty_pem(self.key_pem.as_deref())
+            || non_empty_pem(self.ca_pem.as_deref())
+    }
+
+    pub fn effective_mode(&self) -> Result<TlsMode, String> {
+        if self.mode == TlsMode::Dev && self.has_any_material() {
+            return Err("tls.mode=dev cannot be combined with cert/key/ca material".into());
+        }
+        Ok(self.mode)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -234,6 +304,8 @@ pub struct ServerProfile {
     #[serde(default)]
     pub auth: ServerAuthSpec,
     #[serde(default)]
+    pub egress: crate::egress::ServerEgressSpec,
+    #[serde(default)]
     pub ech: EchSpec,
     /// Expected public hostname / SAN (documentation + pair checks).
     #[serde(default)]
@@ -399,6 +471,7 @@ impl ServerProfile {
             },
             alpn: default_alpn(),
             auth: ServerAuthSpec::default(),
+            egress: Default::default(),
             ech: EchSpec::default(),
             sni: None,
         }
@@ -419,6 +492,42 @@ impl ServerProfile {
     }
 
     pub fn verify(&self, opts: &VerifyOptions) -> Result<VerifyReport, ProfileError> {
+        self.verify_with_insecure_dev(opts, false)
+    }
+
+    /// Strict production verification: forbids `tls.mode=dev` even on loopback,
+    /// requires session auth, and rejects short (<16 chars) or placeholder tokens.
+    pub fn verify_production(&self, opts: &VerifyOptions) -> Result<VerifyReport, ProfileError> {
+        let report = self.verify_with_insecure_dev(opts, false)?;
+        let tls_mode = self.tls.effective_mode().map_err(ProfileError::msg)?;
+        if tls_mode == TlsMode::Dev {
+            return Err(ProfileError::msg(
+                "tls.mode=dev is not permitted in production profiles",
+            ));
+        }
+        if !self.auth.require_session {
+            return Err(ProfileError::msg(
+                "auth.require_session must be true in production profiles",
+            ));
+        }
+        if self
+            .auth
+            .tokens
+            .iter()
+            .any(|t| crate::auth::is_weak_production_token(t))
+        {
+            return Err(ProfileError::msg(
+                "auth.tokens contains weak (<16 chars) or placeholder token",
+            ));
+        }
+        Ok(report)
+    }
+
+    pub fn verify_with_insecure_dev(
+        &self,
+        opts: &VerifyOptions,
+        allow_insecure_dev: bool,
+    ) -> Result<VerifyReport, ProfileError> {
         if self.kind != "server" {
             return Err(ProfileError::msg(format!(
                 "expected kind: server, got {:?}",
@@ -426,26 +535,38 @@ impl ServerProfile {
             )));
         }
         let addr = self.listen_addr()?;
-        if let Some(tcp) = &self.tls_tcp {
-            let tcp_addr: SocketAddr = tcp
+        let tcp_addr = if let Some(tcp) = &self.tls_tcp {
+            let parsed: SocketAddr = tcp
                 .listen
                 .parse()
                 .map_err(|e| ProfileError::msg(format!("invalid tls_tcp.listen: {e}")))?;
-            if !tcp_addr.is_ipv4() || tcp_addr.port() == 0 {
+            if !parsed.is_ipv4() || parsed.port() == 0 {
                 return Err(ProfileError::msg(
                     "tls_tcp.listen requires IPv4 and a nonzero port",
                 ));
             }
-        }
+            Some(parsed)
+        } else {
+            None
+        };
         self.capacity
             .validate()
             .map_err(|e| ProfileError::msg(e.to_string()))?;
         if self.alpn.is_empty() {
             return Err(ProfileError::msg("alpn must not be empty"));
         }
+        let tls_mode = self.tls.effective_mode().map_err(ProfileError::msg)?;
         let mut notes = Vec::new();
-        match self.tls.mode {
-            TlsMode::Dev => notes.push("tls.mode=dev (ephemeral cert at runtime)".into()),
+        match tls_mode {
+            TlsMode::Dev => {
+                let tcp_non_loopback = tcp_addr.is_some_and(|a| !a.ip().is_loopback());
+                if !allow_insecure_dev && (!addr.ip().is_loopback() || tcp_non_loopback) {
+                    return Err(ProfileError::msg(
+                        "tls.mode=dev is only allowed on loopback listen addresses; configure tls.mode=files or tls.mode=inline",
+                    ));
+                }
+                notes.push("tls.mode=dev (ephemeral cert at runtime)".into());
+            }
             TlsMode::Files => {
                 let cert = self
                     .tls
@@ -486,6 +607,34 @@ impl ServerProfile {
                 }
                 notes.push("tls.mode=inline (PEM embedded)".into());
             }
+        }
+        if !self.auth.require_session
+            && (!self.auth.users.is_empty() || !self.auth.tokens.is_empty())
+        {
+            return Err(ProfileError::msg(
+                "auth.users or auth.tokens configured while auth.require_session is false",
+            ));
+        }
+        if self
+            .auth
+            .tokens
+            .iter()
+            .any(|t| crate::auth::is_placeholder_token(t))
+        {
+            return Err(ProfileError::msg(
+                "auth.tokens contains insecure placeholder token; remove or replace with a strong random secret",
+            ));
+        }
+        if !addr.ip().is_loopback()
+            && self
+                .auth
+                .tokens
+                .iter()
+                .any(|t| crate::auth::is_weak_production_token(t))
+        {
+            return Err(ProfileError::msg(
+                "auth.tokens contains weak (<16 chars) or placeholder token for non-loopback server",
+            ));
         }
         if self.auth.require_session && self.auth.users.is_empty() && self.auth.tokens.is_empty() {
             return Err(ProfileError::msg(
@@ -648,9 +797,10 @@ impl ClientProfile {
         if self.alpn.is_empty() {
             return Err(ProfileError::msg("alpn must not be empty"));
         }
+        let tls_mode = self.tls.effective_mode().map_err(ProfileError::msg)?;
         let mut notes = Vec::new();
         notes.push(format!("remote={}:{}", addr.0, addr.1));
-        match self.tls.mode {
+        match tls_mode {
             TlsMode::Dev => notes.push("tls.mode=dev (insecure skip-verify at runtime)".into()),
             TlsMode::Files => {
                 if opts.strict_files {
@@ -691,7 +841,17 @@ impl ClientProfile {
         ));
         notes.push(format!("camouflage={}", self.camouflage_spec()));
         if self.ech.enabled {
-            notes.push("ech.enabled".into());
+            if self
+                .ech
+                .config_list_b64
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(ProfileError::msg(
+                    "ech.config_list_b64 is not supported by current QUIC transport (cleartext SNI would be sent)",
+                ));
+            }
+            notes.push("warning: ech.enabled is ignored by QUIC transport (cleartext SNI sent)".into());
         }
         if self.apply_netcfg {
             notes.push(
@@ -1024,7 +1184,9 @@ pub fn client_profile_to_yaml(client: &ClientProfile) -> Result<String, ProfileE
     // Plain scalars with `:` confuse some paste paths; keep camouflage quoted.
     if let Some(ref c) = client.camouflage {
         let plain = format!("camouflage: {c}");
-        let quoted = format!("camouflage: \"{c}\"");
+        let escaped = serde_json::to_string(c)
+            .map_err(|e| ProfileError::msg(format!("quote camouflage: {e}")))?;
+        let quoted = format!("camouflage: {escaped}");
         if yaml.contains(&plain) {
             yaml = yaml.replace(&plain, &quoted);
         }
@@ -1188,10 +1350,10 @@ mod tests {
         let mut server = ServerProfile::example();
         assert!(verify_pair(&server, &client, &VerifyOptions::default()).is_err());
         server.tls_tcp = Some(TlsTcpListener {
-            listen: "0.0.0.0:8443".into(),
+            listen: "127.0.0.1:8443".into(),
         });
         verify_pair(&server, &client, &VerifyOptions::default()).unwrap();
-        server.tls_tcp.as_mut().unwrap().listen = "0.0.0.0:9443".into();
+        server.tls_tcp.as_mut().unwrap().listen = "127.0.0.1:9443".into();
         assert!(verify_pair(&server, &client, &VerifyOptions::default()).is_err());
     }
 
@@ -1320,6 +1482,100 @@ rules:
         .unwrap();
         assert_eq!(c.remote, "dodo.example.com:443");
         assert_eq!(parse_host_port(&c.remote).unwrap().0, "dodo.example.com");
+    }
+
+    #[test]
+    fn tls_spec_infers_effective_mode_and_rejects_dev_with_material() {
+        let omitted_inline: ClientProfile = ClientProfile::from_yaml_str(
+            "kind: client\nremote: 127.0.0.1:4433\ntls:\n  ca_pem: |\n    -----BEGIN CERTIFICATE-----\n    MIIB\n    -----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert_eq!(omitted_inline.tls.mode, TlsMode::Inline);
+        assert_eq!(
+            omitted_inline.tls.effective_mode().unwrap(),
+            TlsMode::Inline
+        );
+
+        let omitted_files: ClientProfile = ClientProfile::from_yaml_str(
+            "kind: client\nremote: 127.0.0.1:4433\ntls:\n  ca: /etc/dodo-plus/ca.crt\n",
+        )
+        .unwrap();
+        assert_eq!(omitted_files.tls.mode, TlsMode::Files);
+        assert_eq!(omitted_files.tls.effective_mode().unwrap(), TlsMode::Files);
+
+        let omitted_dev: ClientProfile =
+            ClientProfile::from_yaml_str("kind: client\nremote: 127.0.0.1:4433\n").unwrap();
+        assert_eq!(omitted_dev.tls.mode, TlsMode::Dev);
+        assert_eq!(omitted_dev.tls.effective_mode().unwrap(), TlsMode::Dev);
+
+        let explicit_dev_with_ca = ClientProfile::from_yaml_str(
+            "kind: client\nremote: 127.0.0.1:4433\ntls:\n  mode: dev\n  ca: /etc/dodo-plus/ca.crt\n",
+        )
+        .unwrap();
+        let err = explicit_dev_with_ca
+            .verify(&VerifyOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("tls.mode=dev cannot be combined with cert/key/ca material"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn server_verify_rejects_non_loopback_dev_placeholder_tokens_and_unauth_creds() {
+        let mut s = ServerProfile::example();
+        s.listen = "0.0.0.0:443".into();
+        assert!(s.verify(&VerifyOptions::default()).is_err());
+
+        let mut s = ServerProfile::example();
+        s.auth.require_session = false;
+        s.auth.tokens.push("alpha-token-0123456789".into());
+        assert!(
+            s.verify(&VerifyOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("auth.require_session is false")
+        );
+
+        let mut s = ServerProfile::example();
+        s.auth.require_session = true;
+        s.auth.tokens.push("replace-me-with-a-long-secret".into());
+        assert!(
+            s.verify(&VerifyOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("placeholder token")
+        );
+
+        // Fixture tokens used by verify-h3.py / verify-prod-tls.sh remain accepted on loopback.
+        let mut s = ServerProfile::example();
+        s.auth.require_session = true;
+        s.auth.tokens.push("m1-test-token".into());
+        assert!(s.verify(&VerifyOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn client_verify_ech_and_yaml_camouflage_escaping() {
+        let mut c = ClientProfile::example();
+        c.ech.enabled = true;
+        let report = c.verify(&VerifyOptions::default()).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("warning: ech.enabled is ignored by QUIC transport")),
+            "{:?}",
+            report.notes
+        );
+        c.ech.config_list_b64 = Some("AAAA".into());
+        assert!(c.verify(&VerifyOptions::default()).is_err());
+
+        let mut c = ClientProfile::example();
+        c.camouflage = Some(r#"chrome_quic_v1:a"b\c.example.com"#.into());
+        let yaml = client_profile_to_yaml(&c).unwrap();
+        let parsed = ClientProfile::from_yaml_str(&yaml).unwrap();
+        assert_eq!(parsed.camouflage, c.camouflage);
     }
 }
 

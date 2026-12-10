@@ -11,12 +11,24 @@ ExecStart=/usr/local/bin/dodo-server --profile /etc/dodo-plus/server.yaml --requ
 Restart=on-failure
 RestartSec=2
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
 ReadWritePaths=/run/dodo-plus /var/log/dodo-plus
 RuntimeDirectory=dodo-plus
+RuntimeDirectoryMode=0750
 LogsDirectory=dodo-plus
+LogsDirectoryMode=0750
+UMask=0027
 # Soft default is 1024; HTTP/3 + per-query DNS sockets hit EMFILE and look like a dead tunnel.
 LimitNOFILE=65536
 Environment=RUST_LOG=dodo_server=info

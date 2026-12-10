@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 mod version;
 
@@ -60,6 +60,10 @@ struct Args {
     /// Optional dodo-client control sock: after A answers, notify for rule-mode host-route pave.
     #[arg(long, value_name = "PATH")]
     control_sock: Option<PathBuf>,
+
+    /// Enable built-in `*.fixture.test` records even without `--records-file` or `--record`.
+    #[arg(long, default_value_t = false)]
+    test_fixtures: bool,
 }
 
 fn default_upstreams() -> Vec<SocketAddr> {
@@ -224,23 +228,6 @@ async fn main() -> Result<()> {
         fake_assigned: Mutex::new(HashMap::new()),
     };
 
-    // Built-in fixtures for route_decide stub demos.
-    for (n, ip) in [
-        ("tunnel.fixture.test", Ipv4Addr::new(198, 51, 100, 10)),
-        ("direct.fixture.test", Ipv4Addr::new(198, 51, 100, 20)),
-        ("example.com", Ipv4Addr::new(93, 184, 216, 34)),
-    ] {
-        zone.insert(n.into(), Rdata::A(ip));
-    }
-    zone.insert(
-        "ipv6.fixture.test".into(),
-        Rdata::Aaaa(Ipv6Addr::from_str("2001:db8::66").unwrap()),
-    );
-    zone.insert(
-        "txt.fixture.test".into(),
-        Rdata::Txt("dodo-plus-dns-stub".into()),
-    );
-
     if let Some(ref path) = args.records_file {
         load_records_file(path, &mut zone)?;
         info!(path = %path.display(), "loaded records-file");
@@ -249,6 +236,37 @@ async fn main() -> Result<()> {
         let (name, ip) = parse_record(r)?;
         info!(%name, %ip, "static A");
         zone.insert(name, Rdata::A(ip));
+    }
+
+    // Health-check record for LaunchDaemon install / UI reachability (unless overridden).
+    if zone.lookup_a("example.com").is_none() {
+        zone.insert("example.com".into(), Rdata::A(Ipv4Addr::new(93, 184, 216, 34)));
+    }
+
+    // Built-in `*.fixture.test` demos only when explicitly requested or test records are supplied.
+    let enable_fixtures =
+        args.test_fixtures || args.records_file.is_some() || !args.records.is_empty();
+    if enable_fixtures {
+        for (n, ip) in [
+            ("tunnel.fixture.test", Ipv4Addr::new(198, 51, 100, 10)),
+            ("direct.fixture.test", Ipv4Addr::new(198, 51, 100, 20)),
+        ] {
+            if zone.lookup_a(n).is_none() {
+                zone.insert(n.into(), Rdata::A(ip));
+            }
+        }
+        if zone.lookup_aaaa("ipv6.fixture.test").is_none() {
+            zone.insert(
+                "ipv6.fixture.test".into(),
+                Rdata::Aaaa(Ipv6Addr::from_str("2001:db8::66").unwrap()),
+            );
+        }
+        if zone.lookup_txt("txt.fixture.test").is_none() {
+            zone.insert(
+                "txt.fixture.test".into(),
+                Rdata::Txt("dodo-plus-dns-stub".into()),
+            );
+        }
     }
 
     let fake_base = args
@@ -375,7 +393,7 @@ async fn serve_one(
                         }
                         Ok(ClientDnsAnswer::Ips(ips)) if !ips.is_empty() => {
                             let resp = build_a_response(query, &ips);
-                            info!(%qname, ?ips, "dns_query via client");
+                            debug!(%qname, ?ips, "dns_query via client");
                             sock.send_to(&resp, peer).await.context("send dns_query")?;
                             return Ok(());
                         }
@@ -404,12 +422,12 @@ async fn serve_one(
             if no_forward || upstreams.is_empty() {
                 let resp = nxdomain_or_empty(query, 3);
                 let _ = sock.send_to(&resp, peer).await;
-                info!(%qname, qtype, "NXDOMAIN (no forward)");
+                debug!(%qname, qtype, "NXDOMAIN (no forward)");
                 return Ok(());
             }
             match forward_query(query, upstreams).await {
                 Ok(resp) => {
-                    info!(%qname, qtype, "forwarded");
+                    debug!(%qname, qtype, "forwarded");
                     maybe_notify_pave(control_sock, query, &resp).await;
                     if let Err(e) = sock.send_to(&resp, peer).await {
                         warn!(%peer, error = %e, "send forward reply failed");
@@ -453,11 +471,72 @@ async fn maybe_notify_pave(control_sock: Option<&PathBuf>, query: &[u8], resp: &
     }
 }
 
-async fn notify_dns_answers(control_sock: &PathBuf, domain: &str, ips: &[String]) -> Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
+fn active_console_uid() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata("/dev/console").ok()?;
+        let uid = meta.uid();
+        if uid == 0 { None } else { Some(uid) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
 
-    let mut stream = UnixStream::connect(control_sock)
+fn is_allowed_control_peer(peer_uid: u32, euid: u32, console_uid: Option<u32>) -> bool {
+    if peer_uid == euid {
+        return true;
+    }
+    if cfg!(target_os = "macos") && euid == 0 {
+        return peer_uid == 0 || console_uid.is_some_and(|u| peer_uid == u);
+    }
+    false
+}
+
+async fn connect_verified_control_sock(
+    control_sock: &std::path::Path,
+) -> std::io::Result<tokio::net::UnixStream> {
+    let stream = tokio::net::UnixStream::connect(control_sock).await?;
+    let cred = stream.peer_cred()?;
+    let peer_uid = cred.uid() as u32;
+    let euid = unsafe { libc::geteuid() } as u32;
+    let console_uid = active_console_uid();
+    if !is_allowed_control_peer(peer_uid, euid, console_uid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "control socket {} peer uid {peer_uid} denied",
+                control_sock.display()
+            ),
+        ));
+    }
+    Ok(stream)
+}
+
+async fn read_control_line_bounded(stream: tokio::net::UnixStream) -> Result<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    const MAX_CONTROL_REPLY: usize = 256 * 1024;
+    let mut reader = BufReader::new(stream).take((MAX_CONTROL_REPLY + 1) as u64);
+    let mut buf = Vec::new();
+    let n = reader
+        .read_until(b'\n', &mut buf)
+        .await
+        .context("read control reply")?;
+    if n == 0 {
+        bail!("control socket closed without reply");
+    }
+    if buf.len() > MAX_CONTROL_REPLY {
+        bail!("control reply exceeded {MAX_CONTROL_REPLY} bytes");
+    }
+    String::from_utf8(buf).context("control reply utf-8")
+}
+
+async fn notify_dns_answers(control_sock: &PathBuf, domain: &str, ips: &[String]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = connect_verified_control_sock(control_sock)
         .await
         .with_context(|| format!("connect control {}", control_sock.display()))?;
     let req = serde_json::json!({
@@ -470,12 +549,7 @@ async fn notify_dns_answers(control_sock: &PathBuf, domain: &str, ips: &[String]
         .write_all(line.as_bytes())
         .await
         .context("write notify")?;
-    let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    reader
-        .read_line(&mut resp)
-        .await
-        .context("read notify reply")?;
+    let resp = read_control_line_bounded(stream).await?;
     let v: serde_json::Value = serde_json::from_str(resp.trim()).context("parse notify reply")?;
     if v.get("op").and_then(|o| o.as_str()) == Some("error") {
         let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("?");
@@ -492,9 +566,9 @@ struct DnsPolicy {
 }
 
 async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     timeout(Duration::from_secs(1), async {
-        let mut stream = match tokio::net::UnixStream::connect(control_sock).await {
+        let mut stream = match connect_verified_control_sock(control_sock).await {
             Ok(stream) => stream,
             Err(e)
                 if matches!(
@@ -507,8 +581,7 @@ async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> 
             Err(e) => return Err(e.into()),
         };
         stream.write_all(b"{\"op\":\"get_dns_policy\"}\n").await?;
-        let mut reply = String::new();
-        BufReader::new(stream).read_line(&mut reply).await?;
+        let reply = read_control_line_bounded(stream).await?;
         let value: serde_json::Value = serde_json::from_str(&reply)?;
         anyhow::ensure!(value["op"] == "dns_policy", "unsupported DNS policy reply");
         let filter_aaaa = value["filter_aaaa"]
@@ -565,10 +638,9 @@ async fn client_dns_query(control_sock: &PathBuf, name: &str) -> Result<ClientDn
 }
 
 async fn client_dns_query_inner(control_sock: &PathBuf, name: &str) -> Result<ClientDnsAnswer> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
+    use tokio::io::AsyncWriteExt;
 
-    let mut stream = UnixStream::connect(control_sock)
+    let mut stream = connect_verified_control_sock(control_sock)
         .await
         .with_context(|| format!("connect control {}", control_sock.display()))?;
     let req = serde_json::json!({ "op": "dns_query", "name": name });
@@ -576,12 +648,7 @@ async fn client_dns_query_inner(control_sock: &PathBuf, name: &str) -> Result<Cl
         .write_all(format!("{req}\n").as_bytes())
         .await
         .context("write dns_query")?;
-    let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    reader
-        .read_line(&mut resp)
-        .await
-        .context("read dns_query reply")?;
+    let resp = read_control_line_bounded(stream).await?;
     let v: serde_json::Value = serde_json::from_str(resp.trim()).context("parse dns_query")?;
     if v.get("op").and_then(|o| o.as_str()) == Some("error") {
         let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("?");
@@ -771,24 +838,86 @@ enum LocalAnswer {
     Miss { qname: String, qtype: u16 },
 }
 
+fn random_upstream_txid() -> u16 {
+    use rand_core::{OsRng, RngCore};
+    loop {
+        let id = OsRng.next_u32() as u16;
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn validate_upstream_reply(
+    reply: &[u8],
+    upstream_id: u16,
+    qname: &str,
+    qtype: u16,
+    qclass: u16,
+) -> bool {
+    if reply.len() < 12 {
+        return false;
+    }
+    if u16::from_be_bytes([reply[0], reply[1]]) != upstream_id {
+        return false;
+    }
+    if (reply[2] & 0x80) == 0 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([reply[4], reply[5]]);
+    if qdcount < 1 {
+        return false;
+    }
+    let Ok((r_qname, r_qtype, r_qclass, _)) = parse_question(reply, 12) else {
+        return false;
+    };
+    r_qname.eq_ignore_ascii_case(qname) && r_qtype == qtype && r_qclass == qclass
+}
+
 async fn forward_query(pkt: &[u8], upstreams: &[SocketAddr]) -> Result<Vec<u8>> {
+    if pkt.len() < 12 {
+        bail!("truncated DNS query");
+    }
+    let (qname, qtype, qclass, _) = parse_question(pkt, 12)?;
+    let upstream_id = random_upstream_txid();
+    let mut fwd = pkt.to_vec();
+    fwd[0..2].copy_from_slice(&upstream_id.to_be_bytes());
+
     let sock = UdpSocket::bind("0.0.0.0:0")
         .await
         .context("bind upstream client")?;
-    // Fire all upstreams; first reply wins (avoids serial 1.2s × N under loss).
+    // Fire all upstreams; first validated reply wins (avoids serial 1.2s × N under loss).
     let mut last_send_err = None;
     for up in upstreams {
-        if let Err(e) = sock.send_to(pkt, *up).await {
+        if let Err(e) = sock.send_to(&fwd, *up).await {
             last_send_err = Some(anyhow::anyhow!("send {up}: {e}"));
         }
     }
     let mut buf = [0u8; 1500];
-    match timeout(Duration::from_millis(1200), sock.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => Ok(buf[..n].to_vec()),
-        Ok(Err(e)) => Err(last_send_err.unwrap_or_else(|| anyhow::anyhow!("recv: {e}"))),
-        Err(_) => {
-            Err(last_send_err
-                .unwrap_or_else(|| anyhow::anyhow!("timeout waiting for {:?}", upstreams)))
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Err(last_send_err
+                .unwrap_or_else(|| anyhow::anyhow!("timeout waiting for {:?}", upstreams)));
+        }
+        match timeout(remain, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, src))) => {
+                if !upstreams.contains(&src) {
+                    continue;
+                }
+                if !validate_upstream_reply(&buf[..n], upstream_id, &qname, qtype, qclass) {
+                    continue;
+                }
+                let mut reply = buf[..n].to_vec();
+                reply[0..2].copy_from_slice(&pkt[0..2]);
+                return Ok(reply);
+            }
+            Ok(Err(e)) => return Err(last_send_err.unwrap_or_else(|| anyhow::anyhow!("recv: {e}"))),
+            Err(_) => {
+                return Err(last_send_err
+                    .unwrap_or_else(|| anyhow::anyhow!("timeout waiting for {:?}", upstreams)));
+            }
         }
     }
 }
@@ -869,7 +998,7 @@ fn handle_query(pkt: &[u8], zone: &Zone) -> Result<LocalAnswer> {
             out.extend_from_slice(&60u32.to_be_bytes());
             out.extend_from_slice(&4u16.to_be_bytes());
             out.extend_from_slice(&ip.octets());
-            info!(qname = %name_key, %ip, "A answer");
+            debug!(qname = %name_key, %ip, "A answer");
         }
         Some(Answer::Aaaa(ip)) => {
             out.extend_from_slice(&[0xc0, 0x0c]);
@@ -878,7 +1007,7 @@ fn handle_query(pkt: &[u8], zone: &Zone) -> Result<LocalAnswer> {
             out.extend_from_slice(&60u32.to_be_bytes());
             out.extend_from_slice(&16u16.to_be_bytes());
             out.extend_from_slice(&ip.octets());
-            info!(qname = %name_key, %ip, "AAAA answer");
+            debug!(qname = %name_key, %ip, "AAAA answer");
         }
         Some(Answer::Txt(txt)) => {
             let bytes = txt.as_bytes();
@@ -893,7 +1022,7 @@ fn handle_query(pkt: &[u8], zone: &Zone) -> Result<LocalAnswer> {
             out.extend_from_slice(&rdlen.to_be_bytes());
             out.push(bytes.len() as u8);
             out.extend_from_slice(bytes);
-            info!(qname = %name_key, txt = %txt, "TXT answer");
+            debug!(qname = %name_key, txt = %txt, "TXT answer");
         }
         None => unreachable!(),
     }
@@ -1086,7 +1215,7 @@ mod tests {
         let forwarding = async {
             let mut bytes = [0; 1500];
             let (n, peer) = upstream.recv_from(&mut bytes).await.unwrap();
-            assert_eq!(&bytes[..n], &query);
+            assert_eq!(&bytes[2..n], &query[2..]);
             let reply = nxdomain_or_empty(&bytes[..n], 0);
             upstream.send_to(&reply, peer).await.unwrap();
         };
@@ -1259,5 +1388,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn control_peer_uid_policy_rejects_unprivileged_other_uid() {
+        assert!(is_allowed_control_peer(501, 501, Some(501)));
+        assert!(!is_allowed_control_peer(502, 501, Some(501)));
+        if cfg!(target_os = "macos") {
+            assert!(is_allowed_control_peer(0, 0, None));
+            assert!(is_allowed_control_peer(501, 0, Some(501)));
+            assert!(!is_allowed_control_peer(502, 0, Some(501)));
+            assert!(!is_allowed_control_peer(501, 0, None));
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_query_randomizes_txid_and_rejects_spoofed_replies() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let spoofer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let query = encode_query("real.example", 1); // TXID 0x1234
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+            let fwd_id = u16::from_be_bytes([buf[0], buf[1]]);
+            assert_eq!(&buf[2..n], &query[2..]);
+
+            // 1) Wrong source port with matching upstream TXID -> ignored.
+            let mut bad_src = buf[..n].to_vec();
+            bad_src[2] |= 0x80;
+            let _ = spoofer.send_to(&bad_src, peer).await;
+
+            // 2) Right source, QR=0 -> ignored.
+            let mut bad_qr = buf[..n].to_vec();
+            bad_qr[2] &= !0x80;
+            let _ = upstream.send_to(&bad_qr, peer).await;
+
+            // 3) Right source, wrong TXID -> ignored.
+            let mut bad_id = buf[..n].to_vec();
+            bad_id[0..2].copy_from_slice(&fwd_id.wrapping_add(1).to_be_bytes());
+            bad_id[2] |= 0x80;
+            let _ = upstream.send_to(&bad_id, peer).await;
+
+            // 4) Right source, wrong question -> ignored.
+            let mut bad_q = encode_query("evil.example", 1);
+            bad_q[0..2].copy_from_slice(&fwd_id.to_be_bytes());
+            bad_q[2] |= 0x80;
+            let _ = upstream.send_to(&bad_q, peer).await;
+
+            // 5) Genuine upstream reply with upstream TXID -> accepted and rewritten to client TXID.
+            let mut ok = build_a_response(&buf[..n], &[Ipv4Addr::new(9, 8, 7, 6)]);
+            ok[0..2].copy_from_slice(&fwd_id.to_be_bytes());
+            let _ = upstream.send_to(&ok, peer).await;
+        });
+
+        let reply = forward_query(&encode_query("real.example", 1), &[upstream_addr])
+            .await
+            .expect("genuine reply must succeed");
+        task.await.unwrap();
+        assert_eq!(&reply[0..2], &[0x12, 0x34]);
+        assert_eq!(extract_a_ips(&reply), vec![Ipv4Addr::new(9, 8, 7, 6)]);
     }
 }

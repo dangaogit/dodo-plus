@@ -1,7 +1,10 @@
 //! DNS hijack / host route bookkeeping and (optional) real macOS exec.
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::Ipv4Addr;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -37,6 +40,71 @@ impl NetcfgState {
     }
 }
 
+fn validate_dns_iface(iface: &str) -> Result<()> {
+    if iface.is_empty()
+        || iface.len() > 128
+        || iface.starts_with('-')
+        || iface.chars().any(|c| c.is_control() || c == '\0')
+    {
+        bail!("invalid DNS network service name: {iface:?}");
+    }
+    Ok(())
+}
+
+fn validate_tun_iface(mock: bool, tun: &str) -> Result<()> {
+    if !valid_iface(tun) {
+        bail!("invalid TUN interface name: {tun:?}");
+    }
+    if !mock {
+        #[cfg(target_os = "macos")]
+        if !tun.starts_with("utun") {
+            bail!("real TUN interface on macOS must start with utun, got {tun:?}");
+        }
+        #[cfg(target_os = "linux")]
+        if !tun.starts_with("tun") && !tun.starts_with("dodo") {
+            bail!("real TUN interface on Linux must start with tun or dodo, got {tun:?}");
+        }
+    }
+    Ok(())
+}
+
+fn parse_ipv4_addr(raw: &str, label: &str) -> Result<Ipv4Addr> {
+    if raw.is_empty() || raw.starts_with('-') {
+        bail!("invalid {label} IPv4 address: {raw:?}");
+    }
+    raw.parse::<Ipv4Addr>()
+        .with_context(|| format!("invalid {label} IPv4 address: {raw:?}"))
+}
+
+fn parse_ip_addr(raw: &str, label: &str) -> Result<IpAddr> {
+    if raw.is_empty() || raw.starts_with('-') {
+        bail!("invalid {label} IP address: {raw:?}");
+    }
+    raw.parse::<IpAddr>()
+        .with_context(|| format!("invalid {label} IP address: {raw:?}"))
+}
+
+fn parse_ipv4_cidr(raw: &str) -> Result<(Ipv4Addr, u8)> {
+    if raw.is_empty() || raw.starts_with('-') {
+        bail!("invalid IPv4 CIDR: {raw:?}");
+    }
+    let (addr_s, p) = match raw.split_once('/') {
+        Some((a, p)) => (
+            a,
+            p.parse::<u8>()
+                .with_context(|| format!("invalid CIDR prefix in {raw:?}"))?,
+        ),
+        None => (raw, 32u8),
+    };
+    if !(1..=32).contains(&p) {
+        bail!("CIDR prefix out of range (1..=32): {raw:?}");
+    }
+    let addr = parse_ipv4_addr(addr_s, "CIDR")?;
+    let mask = u32::MAX << (32 - p);
+    let network = Ipv4Addr::from(u32::from(addr) & mask);
+    Ok((network, p))
+}
+
 pub fn hijack_dns(state: &mut NetcfgState, ifaces: &[String], servers: &[String]) -> Result<()> {
     if ifaces.is_empty() {
         bail!("hijack_dns requires at least one iface");
@@ -44,13 +112,24 @@ pub fn hijack_dns(state: &mut NetcfgState, ifaces: &[String], servers: &[String]
     if servers.is_empty() {
         bail!("hijack_dns requires at least one DNS server");
     }
+    for iface in ifaces {
+        validate_dns_iface(iface)?;
+    }
+    let mut validated_servers = Vec::with_capacity(servers.len());
+    for s in servers {
+        let ip = parse_ip_addr(s, "hijack_dns server")?;
+        if !ip.is_loopback() {
+            bail!("hijack_dns refuses non-loopback DNS server {ip}");
+        }
+        validated_servers.push(ip.to_string());
+    }
 
     if state.mock {
         for iface in ifaces {
             state.prev_dns.entry(iface.clone()).or_insert_with(Vec::new);
-            state.dns.insert(iface.clone(), servers.to_vec());
+            state.dns.insert(iface.clone(), validated_servers.clone());
         }
-        info!(?ifaces, ?servers, "mock hijack_dns");
+        info!(?ifaces, servers = ?validated_servers, "mock hijack_dns");
         return Ok(());
     }
 
@@ -63,9 +142,9 @@ pub fn hijack_dns(state: &mut NetcfgState, ifaces: &[String], servers: &[String]
             state.prev_dns.insert(iface.clone(), prev);
         }
         let mut args = vec!["-setdnsservers".to_string(), iface.clone()];
-        args.extend(servers.iter().cloned());
+        args.extend(validated_servers.iter().cloned());
         run_networksetup(&args).with_context(|| format!("hijack dns {iface}"))?;
-        state.dns.insert(iface.clone(), servers.to_vec());
+        state.dns.insert(iface.clone(), validated_servers.clone());
     }
     persist_snapshot(state);
     flush_dns_cache();
@@ -79,6 +158,15 @@ pub fn restore_dns(state: &mut NetcfgState, restore: &BTreeMap<String, Vec<Strin
     } else {
         restore.clone()
     };
+
+    for (iface, servers) in &map {
+        validate_dns_iface(iface)?;
+        for s in servers {
+            if s != "Empty" {
+                let _ = parse_ip_addr(s, "restore_dns server")?;
+            }
+        }
+    }
 
     if state.mock {
         if map.is_empty() {
@@ -108,6 +196,9 @@ pub fn restore_dns(state: &mut NetcfgState, restore: &BTreeMap<String, Vec<Strin
             state.dns.clear();
             return Ok(());
         }
+        for iface in &hijacked {
+            validate_dns_iface(iface)?;
+        }
         warn!(
             ?hijacked,
             "restore_dns: no snapshot; setting hijacked ifaces to Empty"
@@ -125,7 +216,13 @@ pub fn restore_dns(state: &mut NetcfgState, restore: &BTreeMap<String, Vec<Strin
         if servers.is_empty() {
             args.push("Empty".into());
         } else {
-            args.extend(servers.iter().cloned());
+            for s in servers {
+                if s == "Empty" {
+                    args.push("Empty".into());
+                } else {
+                    args.push(parse_ip_addr(s, "restore_dns server")?.to_string());
+                }
+            }
         }
         run_networksetup(&args).with_context(|| format!("restore dns {iface}"))?;
         state.dns.remove(iface);
@@ -141,21 +238,29 @@ pub fn ensure_host_route(
     gateway: Option<&str>,
     iface: Option<&str>,
 ) -> Result<()> {
-    if dest.is_empty() {
-        bail!("ensure_host_route requires dest");
+    let dest_ip = parse_ipv4_addr(dest, "dest")?;
+    let dest_s = dest_ip.to_string();
+    let gw_s = gateway
+        .map(|g| parse_ipv4_addr(g, "gateway").map(|ip| ip.to_string()))
+        .transpose()?;
+    if let Some(ifn) = iface {
+        validate_tun_iface(state.mock, ifn)?;
+    }
+    if gw_s.is_none() && iface.is_none() {
+        bail!("ensure_host_route needs gateway or iface");
     }
 
     if state.mock {
-        if !state.routes.iter().any(|r| r == dest) {
-            state.routes.push(dest.to_string());
+        if !state.routes.iter().any(|r| r == &dest_s) {
+            state.routes.push(dest_s);
         }
         info!(%dest, ?gateway, ?iface, "mock ensure_host_route");
         return Ok(());
     }
 
-    let mut args = vec!["-n".into(), "add".into(), "-host".into(), dest.to_string()];
-    if let Some(gw) = gateway {
-        args.push(gw.to_string());
+    let mut args = vec!["-n".into(), "add".into(), "-host".into(), dest_s.clone()];
+    if let Some(ref gw) = gw_s {
+        args.push(gw.clone());
     } else if let Some(ifn) = iface {
         args.push("-interface".into());
         args.push(ifn.to_string());
@@ -170,18 +275,18 @@ pub fn ensure_host_route(
             if !msg.contains("File exists") && !msg.contains("exists") {
                 return Err(e);
             }
-            if state.routes.iter().any(|r| r == dest) {
+            if state.routes.iter().any(|r| r == &dest_s) {
                 args[1] = "change".into();
                 run_route(&args).context("refresh owned server exclusion gateway")?;
             } else {
                 bail!(
-                    "server exclusion {dest} already exists without ownership; refusing to replace it"
+                    "server exclusion {dest_s} already exists without ownership; refusing to replace it"
                 );
             }
         }
     }
-    if !state.routes.iter().any(|r| r == dest) {
-        state.routes.push(dest.to_string());
+    if !state.routes.iter().any(|r| r == &dest_s) {
+        state.routes.push(dest_s);
     }
     persist_snapshot(state);
     Ok(())
@@ -191,21 +296,23 @@ pub fn remove_host_route(state: &mut NetcfgState, dest: &str) -> Result<()> {
     if dest.is_empty() {
         bail!("remove_host_route requires dest");
     }
-
-    if state.mock {
-        state.routes.retain(|r| r != dest);
-        info!(%dest, "mock remove_host_route");
-        return Ok(());
+    if !state.routes.iter().any(|r| r == dest) {
+        bail!("refusing to remove unowned route {dest}");
     }
 
     if dest.starts_with("v6-") {
+        if state.mock {
+            state.routes.retain(|r| r != dest);
+            info!(%dest, "mock remove_host_route");
+            return Ok(());
+        }
         return remove_ipv6_owned(state, dest);
     }
     let args = if let Some(rest) = dest.strip_prefix("ifscope:") {
         // Bookkeeping key `ifscope:<iface>:default`.
-        let iface = rest.split(':').next().unwrap_or("");
-        if iface.is_empty() {
-            bail!("ifscope route missing iface: {dest}");
+        let iface = rest.strip_suffix(":default").unwrap_or("");
+        if !valid_iface(iface) {
+            bail!("ifscope route invalid iface: {dest}");
         }
         vec![
             "-n".into(),
@@ -215,7 +322,7 @@ pub fn remove_host_route(state: &mut NetcfgState, dest: &str) -> Result<()> {
             "default".into(),
         ]
     } else if let Some(local) = dest.strip_prefix(TUN_LOCAL_PREFIX) {
-        let local: Ipv4Addr = local.parse().context("invalid TUN local route address")?;
+        let local = parse_ipv4_addr(local, "TUN local route")?;
         vec![
             "-n".into(),
             "delete".into(),
@@ -229,8 +336,8 @@ pub fn remove_host_route(state: &mut NetcfgState, dest: &str) -> Result<()> {
         .or_else(|| dest.strip_prefix(TUN_CIDR_PREFIX))
     {
         // Only delete CIDRs we recorded under bypass: / tun-cidr:. Never a raw 192.168/16.
-        route_delete_cidr_args(cidr)
-    } else if dest.ends_with("/1") {
+        route_delete_cidr_args(cidr)?
+    } else if dest == "0.0.0.0/1" || dest == "128.0.0.0/1" {
         let base = if dest.starts_with("128.") {
             "128.0.0.0"
         } else {
@@ -245,16 +352,40 @@ pub fn remove_host_route(state: &mut NetcfgState, dest: &str) -> Result<()> {
             "128.0.0.0".into(),
         ]
     } else if dest.contains('/') {
-        let net = dest.split('/').next().unwrap_or(dest);
-        vec!["-n".into(), "delete".into(), "-net".into(), net.to_string()]
+        let (net, prefix) = parse_ipv4_cidr(dest)?;
+        if prefix == 32 {
+            vec![
+                "-n".into(),
+                "delete".into(),
+                "-host".into(),
+                net.to_string(),
+            ]
+        } else {
+            vec![
+                "-n".into(),
+                "delete".into(),
+                "-net".into(),
+                net.to_string(),
+                "-netmask".into(),
+                ipv4_netmask(prefix).to_string(),
+            ]
+        }
     } else {
+        let ip = parse_ipv4_addr(dest, "dest")?;
         vec![
             "-n".into(),
             "delete".into(),
             "-host".into(),
-            dest.to_string(),
+            ip.to_string(),
         ]
     };
+
+    if state.mock {
+        state.routes.retain(|r| r != dest);
+        info!(%dest, "mock remove_host_route");
+        return Ok(());
+    }
+
     match run_route(&args) {
         Ok(()) => {}
         Err(e) => {
@@ -272,45 +403,36 @@ pub fn remove_host_route(state: &mut NetcfgState, dest: &str) -> Result<()> {
 
 /// OpenVPN-style split default via TUN (`0.0.0.0/1` + `128.0.0.0/1`).
 pub fn ensure_net_route(state: &mut NetcfgState, cidr: &str, iface: &str) -> Result<()> {
-    if cidr.is_empty() || iface.is_empty() {
-        bail!("ensure_net_route requires cidr and iface");
-    }
+    validate_tun_iface(state.mock, iface)?;
+    let (net_ip, prefix) = parse_ipv4_cidr(cidr)?;
+    let key = format!("{net_ip}/{prefix}");
     if state.mock {
-        if !state.routes.iter().any(|r| r == cidr) {
-            state.routes.push(cidr.to_string());
+        if !state.routes.iter().any(|r| r == &key) {
+            state.routes.push(key);
         }
         info!(%cidr, %iface, "mock ensure_net_route");
         return Ok(());
     }
-    let net = cidr.split('/').next().unwrap_or(cidr);
-    let args = vec![
-        "-n".into(),
-        "add".into(),
-        "-net".into(),
-        net.to_string(),
-        "-interface".into(),
-        iface.to_string(),
-    ];
-    // For /1 we need the netmask; macOS `route add -net 0.0.0.0/1` accepts CIDR on newer OS —
-    // fall back to explicit -net 0.0.0.0 -netmask 128.0.0.0.
-    let args = if cidr.ends_with("/1") {
-        let base = if cidr.starts_with("128.") {
-            "128.0.0.0"
-        } else {
-            "0.0.0.0"
-        };
+    let args = if prefix == 32 {
         vec![
             "-n".into(),
             "add".into(),
-            "-net".into(),
-            base.into(),
-            "-netmask".into(),
-            "128.0.0.0".into(),
+            "-host".into(),
+            net_ip.to_string(),
             "-interface".into(),
             iface.to_string(),
         ]
     } else {
-        args
+        vec![
+            "-n".into(),
+            "add".into(),
+            "-net".into(),
+            net_ip.to_string(),
+            "-netmask".into(),
+            ipv4_netmask(prefix).to_string(),
+            "-interface".into(),
+            iface.to_string(),
+        ]
     };
     match run_route(&args) {
         Ok(()) => {}
@@ -319,11 +441,11 @@ pub fn ensure_net_route(state: &mut NetcfgState, cidr: &str, iface: &str) -> Res
             if !msg.contains("File exists") && !msg.contains("exists") {
                 return Err(e);
             }
-            warn!(%cidr, "net route already exists");
+            warn!(%key, "net route already exists");
         }
     }
-    if !state.routes.iter().any(|r| r == cidr) {
-        state.routes.push(cidr.to_string());
+    if !state.routes.iter().any(|r| r == &key) {
+        state.routes.push(key);
     }
     persist_snapshot(state);
     Ok(())
@@ -351,11 +473,13 @@ pub fn resolve_tun_mtu(requested: Option<u32>) -> u32 {
 
 /// `ifconfig <tun> inet <local> <peer> up` so split-default routes can bind to the iface.
 pub fn configure_tun_ipv4(state: &NetcfgState, tun: &str, local: &str, peer: &str) -> Result<()> {
-    if tun.is_empty() || local.is_empty() || peer.is_empty() {
-        bail!("configure_tun_ipv4 requires tun/local/peer");
-    }
+    validate_tun_iface(state.mock, tun)?;
+    let local_ip = parse_ipv4_addr(local, "tun local")?;
+    let peer_ip = parse_ipv4_addr(peer, "tun peer")?;
+    let local_s = local_ip.to_string();
+    let peer_s = peer_ip.to_string();
     if state.mock {
-        info!(%tun, %local, %peer, "mock configure_tun_ipv4");
+        info!(%tun, local = %local_s, peer = %peer_s, "mock configure_tun_ipv4");
         return Ok(());
     }
     let out = run_with_timeout(
@@ -363,8 +487,8 @@ pub fn configure_tun_ipv4(state: &NetcfgState, tun: &str, local: &str, peer: &st
         &[
             tun.to_string(),
             "inet".into(),
-            local.to_string(),
-            peer.to_string(),
+            local_s.clone(),
+            peer_s.clone(),
             "up".into(),
         ],
         CMD_TIMEOUT,
@@ -372,7 +496,7 @@ pub fn configure_tun_ipv4(state: &NetcfgState, tun: &str, local: &str, peer: &st
     .context("exec /sbin/ifconfig")?;
     if !out.status.success() {
         bail!(
-            "ifconfig {tun} inet {local} {peer} up: {}",
+            "ifconfig {tun} inet {local_s} {peer_s} up: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
@@ -393,19 +517,20 @@ pub fn configure_tun_ipv4(state: &NetcfgState, tun: &str, local: &str, peer: &st
     } else {
         info!(%tun, mtu, "tun mtu set");
     }
-    info!(%tun, %local, %peer, "tun ipv4 configured");
+    info!(%tun, local = %local_s, peer = %peer_s, "tun ipv4 configured");
     Ok(())
 }
 
 fn route_uses_iface(dest: &str, iface: &str) -> Result<bool> {
+    let dest_ip = parse_ip_addr(dest, "route get dest")?;
     let out = run_with_timeout(
         "/sbin/route",
-        &["-n".into(), "get".into(), dest.to_string()],
+        &["-n".into(), "get".into(), dest_ip.to_string()],
         CMD_TIMEOUT,
     )
     .context("exec route get")?;
     if !out.status.success() {
-        bail!("route get {dest}: {}", String::from_utf8_lossy(&out.stderr));
+        bail!("route get {dest_ip}: {}", String::from_utf8_lossy(&out.stderr));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     Ok(stdout.lines().any(|l| {
@@ -422,15 +547,17 @@ fn ifscope_default_key(iface: &str) -> String {
 /// Keep DIRECT egress working after split-default: `IP_BOUND_IF` sockets on the
 /// physical iface otherwise get ENETUNREACH because 8.8.8.8's best route is utun.
 fn ensure_ifscope_default(state: &mut NetcfgState, iface: &str, gateway: &str) -> Result<()> {
-    if iface.is_empty() || gateway.is_empty() {
-        bail!("ensure_ifscope_default requires iface and gateway");
+    if !valid_iface(iface) {
+        bail!("invalid physical interface name: {iface:?}");
     }
+    let gw_ip = parse_ipv4_addr(gateway, "ifscope gateway")?;
+    let gw_s = gw_ip.to_string();
     let key = ifscope_default_key(iface);
     if state.mock {
         if !state.routes.iter().any(|r| r == &key) {
             state.routes.push(key);
         }
-        info!(%iface, %gateway, "mock ensure_ifscope_default");
+        info!(%iface, gateway = %gw_s, "mock ensure_ifscope_default");
         return Ok(());
     }
     let mut args = vec![
@@ -439,7 +566,7 @@ fn ensure_ifscope_default(state: &mut NetcfgState, iface: &str, gateway: &str) -
         "-ifscope".into(),
         iface.to_string(),
         "default".into(),
-        gateway.to_string(),
+        gw_s.clone(),
     ];
     match run_route(&args) {
         Ok(()) => {}
@@ -461,19 +588,23 @@ fn ensure_ifscope_default(state: &mut NetcfgState, iface: &str, gateway: &str) -
         state.routes.push(key);
     }
     persist_snapshot(state);
-    info!(%iface, %gateway, "ifscope default applied");
+    info!(%iface, gateway = %gw_s, "ifscope default applied");
     Ok(())
 }
 
 fn iface_for_dest(dest: &str) -> Result<String> {
+    let dest_ip = parse_ip_addr(dest, "iface_for_dest")?;
     let out = run_with_timeout(
         "/sbin/route",
-        &["-n".into(), "get".into(), dest.to_string()],
+        &["-n".into(), "get".into(), dest_ip.to_string()],
         CMD_TIMEOUT,
     )
     .context("exec route get dest")?;
     if !out.status.success() {
-        bail!("route get {dest}: {}", String::from_utf8_lossy(&out.stderr));
+        bail!(
+            "route get {dest_ip}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let line = line.trim();
@@ -484,7 +615,7 @@ fn iface_for_dest(dest: &str) -> Result<String> {
             }
         }
     }
-    bail!("no interface in route get {dest}")
+    bail!("no interface in route get {dest_ip}")
 }
 
 fn ipv4_netmask(prefix: u8) -> Ipv4Addr {
@@ -521,27 +652,25 @@ fn normalize_cidrs(raw: &[String]) -> HashSet<String> {
         .collect()
 }
 
-fn route_delete_cidr_args(cidr: &str) -> Vec<String> {
-    if let Some((addr, prefix)) = parse_safe_ipv4_cidr(cidr) {
-        if prefix == 32 {
-            return vec![
-                "-n".into(),
-                "delete".into(),
-                "-host".into(),
-                addr.to_string(),
-            ];
-        }
-        return vec![
+fn route_delete_cidr_args(cidr: &str) -> Result<Vec<String>> {
+    let (addr, prefix) = parse_safe_ipv4_cidr(cidr)
+        .with_context(|| format!("invalid owned CIDR route: {cidr:?}"))?;
+    if prefix == 32 {
+        return Ok(vec![
             "-n".into(),
             "delete".into(),
-            "-net".into(),
+            "-host".into(),
             addr.to_string(),
-            "-netmask".into(),
-            ipv4_netmask(prefix).to_string(),
-        ];
+        ]);
     }
-    let net = cidr.split('/').next().unwrap_or(cidr);
-    vec!["-n".into(), "delete".into(), "-net".into(), net.to_string()]
+    Ok(vec![
+        "-n".into(),
+        "delete".into(),
+        "-net".into(),
+        addr.to_string(),
+        "-netmask".into(),
+        ipv4_netmask(prefix).to_string(),
+    ])
 }
 
 fn route_add_cidr_args(addr: Ipv4Addr, prefix: u8, via: RouteVia<'_>) -> Vec<String> {
@@ -571,9 +700,10 @@ enum RouteVia<'a> {
 }
 
 fn route_gateway_of(dest: &str) -> Option<String> {
+    let dest_ip = parse_ip_addr(dest, "route_gateway_of").ok()?;
     let out = run_with_timeout(
         "/sbin/route",
-        &["-n".into(), "get".into(), dest.to_string()],
+        &["-n".into(), "get".into(), dest_ip.to_string()],
         CMD_TIMEOUT,
     )
     .ok()?;
@@ -624,16 +754,21 @@ fn ensure_bypass_route(state: &mut NetcfgState, cidr: &str, gateway: &str) {
         warn!(%cidr, "skip invalid DIRECT bypass cidr");
         return;
     };
+    let Ok(gw_ip) = parse_ipv4_addr(gateway, "bypass gateway") else {
+        warn!(%gateway, "skip DIRECT bypass with invalid gateway");
+        return;
+    };
+    let gw_s = gw_ip.to_string();
     let key = format!("{BYPASS_PREFIX}{addr}/{prefix}");
     if state.routes.iter().any(|r| r == &key) {
         return;
     }
     if state.mock {
         remember_route(state, key);
-        info!(%cidr, %gateway, "mock ensure_bypass_route");
+        info!(%cidr, gateway = %gw_s, "mock ensure_bypass_route");
         return;
     }
-    let args = route_add_cidr_args(addr, prefix, RouteVia::Gateway(gateway));
+    let args = route_add_cidr_args(addr, prefix, RouteVia::Gateway(&gw_s));
     match run_route(&args) {
         Ok(()) => remember_route(state, key),
         Err(e) => {
@@ -643,13 +778,13 @@ fn ensure_bypass_route(state: &mut NetcfgState, cidr: &str, gateway: &str) {
                 // Connected /24s and the explicit TUN local host route stay more
                 // specific and are never booked here.
                 let sample = addr.to_string();
-                if route_gateway_of(&sample).as_deref() == Some(gateway) {
-                    warn!(%cidr, %gateway, "bypass exists via our gateway; taking ownership");
+                if route_gateway_of(&sample).as_deref() == Some(gw_s.as_str()) {
+                    warn!(%cidr, gateway = %gw_s, "bypass exists via our gateway; taking ownership");
                     remember_route(state, key);
                 } else {
                     warn!(
                         %cidr,
-                        %gateway,
+                        gateway = %gw_s,
                         "bypass already exists via another nexthop; not taking ownership"
                     );
                 }
@@ -661,6 +796,10 @@ fn ensure_bypass_route(state: &mut NetcfgState, cidr: &str, gateway: &str) {
 }
 
 fn ensure_tun_cidr_route(state: &mut NetcfgState, cidr: &str, tun: &str) {
+    if validate_tun_iface(state.mock, tun).is_err() {
+        warn!(%tun, "skip tun-cidr for invalid tun");
+        return;
+    }
     let Some((addr, prefix)) = parse_safe_ipv4_cidr(cidr) else {
         warn!(%cidr, "skip invalid tun-cidr");
         return;
@@ -770,25 +909,31 @@ pub fn apply_global_routes(
     direct_cidrs: &[String],
     tunnel_cidrs: &[String],
 ) -> Result<()> {
+    validate_tun_iface(state.mock, tun)?;
+    let server_ip = parse_ipv4_addr(server, "server")?;
+    let gw_ip = parse_ipv4_addr(gateway, "gateway")?;
+    let server_s = server_ip.to_string();
+    let gw_s = gw_ip.to_string();
+
     let (local, peer) = default_tun_ipv4();
     configure_tun_ipv4(state, tun, &local, &peer)?;
     ensure_tun_local_route(state, &local)?;
-    ensure_host_route(state, server, Some(gateway), None)?;
+    ensure_host_route(state, &server_s, Some(&gw_s), None)?;
     // Scoped default must exist *before* /1 capture, otherwise `route get <gw>`
     // may already list utun and DIRECT bind stays black-holed.
     if state.mock {
-        ensure_ifscope_default(state, "mock-en0", gateway)?;
-    } else if let Ok(ifn) = iface_for_dest(gateway) {
+        ensure_ifscope_default(state, "mock-en0", &gw_s)?;
+    } else if let Ok(ifn) = iface_for_dest(&gw_s) {
         if ifn != tun {
-            if let Err(e) = ensure_ifscope_default(state, &ifn, gateway) {
+            if let Err(e) = ensure_ifscope_default(state, &ifn, &gw_s) {
                 warn!(error = %e, %ifn, "ifscope default failed; DIRECT public IPs will be unreachable");
             }
         }
     } else {
-        warn!(%gateway, "no physical iface for ifscope default");
+        warn!(gateway = %gw_s, "no physical iface for ifscope default");
     }
     // Bypass before /1 so LAN already has a more-specific physical route.
-    sync_bypass_routes(state, gateway, direct_cidrs);
+    sync_bypass_routes(state, &gw_s, direct_cidrs);
     sync_tun_cidr_routes(state, tun, tunnel_cidrs);
     ensure_net_route(state, "0.0.0.0/1", tun)?;
     ensure_net_route(state, "128.0.0.0/1", tun)?;
@@ -881,14 +1026,23 @@ pub fn ensure_ipv6_capture(
     gateway: &str,
     lan_bypass: bool,
 ) -> Result<()> {
-    if !valid_iface(tun) || (!state.mock && !tun.starts_with("utun")) {
-        bail!("invalid IPv6 TUN interface");
-    }
+    validate_tun_iface(state.mock, tun)?;
+    let gw_for_real = if state.mock {
+        if gateway.is_empty()
+            || gateway.starts_with('-')
+            || gateway.chars().any(|c| c.is_control() || c == '\0')
+        {
+            bail!("invalid IPv6 capture gateway");
+        }
+        gateway.to_string()
+    } else {
+        parse_ipv4_addr(gateway, "IPv6 capture gateway")?.to_string()
+    };
     let physical = if lan_bypass {
         let iface = if state.mock {
             "mock-en0".to_owned()
         } else {
-            iface_for_dest(gateway)?
+            iface_for_dest(&gw_for_real)?
         };
         if !valid_iface(&iface) || iface == tun || iface.starts_with("utun") {
             bail!("IPv6 LAN bypass requires physical interface");
@@ -1005,6 +1159,9 @@ pub fn clear_ipv6_capture(state: &mut NetcfgState) -> Result<()> {
 
 /// Remove split-default, booked bypass / tun-cidr routes, and optional server exclude.
 pub fn clear_global_routes(state: &mut NetcfgState, server: Option<&str>) -> Result<()> {
+    let server_ip = server
+        .map(|s| parse_ipv4_addr(s, "server").map(|ip| ip.to_string()))
+        .transpose()?;
     let owned: Vec<String> = state
         .routes
         .iter()
@@ -1021,12 +1178,30 @@ pub fn clear_global_routes(state: &mut NetcfgState, server: Option<&str>) -> Res
     }
     let _ = remove_host_route(state, "0.0.0.0/1");
     let _ = remove_host_route(state, "128.0.0.0/1");
-    if let Some(s) = server {
+    if let Some(ref s) = server_ip {
         let _ = remove_host_route(state, s);
     }
     persist_snapshot(state);
     info!(?server, "global routes cleared");
     Ok(())
+}
+
+/// Best-effort cleanup of the two fixed split-default routes when helper lost
+/// bookkeeping (crash/replace before first snapshot). Never accepts arbitrary destinations.
+fn remove_split_default_leftover(cidr: &str) {
+    let base = match cidr {
+        "0.0.0.0/1" => "0.0.0.0",
+        "128.0.0.0/1" => "128.0.0.0",
+        _ => return,
+    };
+    let _ = run_route(&[
+        "-n".into(),
+        "delete".into(),
+        "-net".into(),
+        base.into(),
+        "-netmask".into(),
+        "128.0.0.0".into(),
+    ]);
 }
 
 /// Restore every recorded DNS iface and delete every recorded host route.
@@ -1042,7 +1217,7 @@ pub fn reset_all(state: &mut NetcfgState) -> Result<()> {
     // Always try the Capture leftovers even if bookkeeping was lost (helper replace).
     if !state.mock {
         for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
-            let _ = remove_host_route(state, cidr);
+            remove_split_default_leftover(cidr);
         }
     }
     // Empty map → restore from prev_dns snapshot (or clear mock).
@@ -1092,7 +1267,7 @@ pub fn recover_leftover_capture(state: &mut NetcfgState) -> Result<()> {
         }
     }
     for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
-        let _ = remove_host_route(state, cidr);
+        remove_split_default_leftover(cidr);
     }
     Ok(())
 }
@@ -1119,17 +1294,31 @@ pub(crate) fn snapshot_prev_dns(current: Vec<String>, stored: Option<Vec<String>
     }
 }
 
-fn snapshot_path() -> PathBuf {
-    if let Ok(p) = std::env::var("DODO_NETCFG_SNAPSHOT") {
+const VAR_RUN_SNAPSHOT_PATH: &str = "/var/run/dodo-plus/netcfg-snapshot.json";
+
+fn snapshot_path_for(euid: u32, env_override: Option<&str>, sys_dir_exists: bool) -> PathBuf {
+    if euid == 0 {
+        return PathBuf::from(VAR_RUN_SNAPSHOT_PATH);
+    }
+    if let Some(p) = env_override {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
     }
-    let sys = PathBuf::from("/var/run/dodo-plus/netcfg-snapshot.json");
-    if sys.parent().is_some_and(|p| p.is_dir()) {
+    let sys = PathBuf::from(VAR_RUN_SNAPSHOT_PATH);
+    if sys_dir_exists {
         return sys;
     }
     PathBuf::from("/tmp/dodo-plus-netcfg-snapshot.json")
+}
+
+fn snapshot_path() -> PathBuf {
+    let euid = unsafe { libc::geteuid() } as u32;
+    let env_override = std::env::var("DODO_NETCFG_SNAPSHOT").ok();
+    let sys_dir_exists = Path::new(VAR_RUN_SNAPSHOT_PATH)
+        .parent()
+        .is_some_and(|p| p.is_dir());
+    snapshot_path_for(euid, env_override.as_deref(), sys_dir_exists)
 }
 
 fn persist_snapshot(state: &NetcfgState) {
@@ -1140,7 +1329,13 @@ fn persist_snapshot(state: &NetcfgState) {
 }
 
 fn clear_snapshot() {
-    let _ = std::fs::remove_file(snapshot_path());
+    let p = snapshot_path();
+    let euid = unsafe { libc::geteuid() } as u32;
+    if let Ok(meta) = fs::symlink_metadata(&p) {
+        if !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.uid() == euid {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 fn read_snapshot() -> Option<NetcfgSnapshot> {
@@ -1148,22 +1343,73 @@ fn read_snapshot() -> Option<NetcfgSnapshot> {
 }
 
 fn write_snapshot_to(path: &Path, state: &NetcfgState) -> Result<()> {
+    let euid = unsafe { libc::geteuid() } as u32;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && parent != Path::new("/") {
-            let _ = std::fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create snapshot parent {}", parent.display()))?;
+            if euid == 0 && parent == Path::new("/var/run/dodo-plus") {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    if let Ok(lmeta) = fs::symlink_metadata(path) {
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+            bail!("refusing symlink or non-regular snapshot path {}", path.display());
         }
     }
     let v = serde_json::json!({
         "prev_dns": state.prev_dns,
         "routes": state.routes,
     });
-    std::fs::write(path, serde_json::to_vec_pretty(&v)?)
+    let bytes = serde_json::to_vec_pretty(&v)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open netcfg snapshot {}", path.display()))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != euid {
+        bail!(
+            "refusing snapshot {} with unexpected type or owner (uid {}, expected {euid})",
+            path.display(),
+            meta.uid()
+        );
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(&bytes)
         .with_context(|| format!("write netcfg snapshot {}", path.display()))?;
+    file.sync_all()?;
     Ok(())
 }
 
 fn read_snapshot_from(path: &Path) -> Option<NetcfgSnapshot> {
-    let raw = std::fs::read(path).ok()?;
+    let euid = unsafe { libc::geteuid() } as u32;
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        warn!(path = %path.display(), "refusing symlink or non-regular netcfg snapshot");
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.uid() != euid || (fmeta.mode() & 0o022) != 0 {
+        warn!(
+            path = %path.display(),
+            uid = fmeta.uid(),
+            mode = format!("{:o}", fmeta.mode() & 0o777),
+            "refusing untrusted netcfg snapshot"
+        );
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut raw).ok()?;
     let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     Some(NetcfgSnapshot {
         prev_dns: serde_json::from_value(v.get("prev_dns")?.clone()).ok()?,
@@ -1206,12 +1452,13 @@ pub(crate) fn run_with_timeout(
 
 /// Read current DNS servers for a network service (`networksetup -getdnsservers`).
 pub fn get_dnsservers(iface: &str) -> Result<Vec<String>> {
+    validate_dns_iface(iface)?;
     let out = run_with_timeout(
-        "networksetup",
+        "/usr/sbin/networksetup",
         &["-getdnsservers".into(), iface.to_string()],
         CMD_TIMEOUT,
     )
-    .context("exec networksetup -getdnsservers")?;
+    .context("exec /usr/sbin/networksetup -getdnsservers")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         bail!(
@@ -1256,7 +1503,8 @@ pub fn detect_default_gateway() -> Result<String> {
 }
 
 fn run_networksetup(args: &[String]) -> Result<()> {
-    let out = run_with_timeout("networksetup", args, CMD_TIMEOUT).context("exec networksetup")?;
+    let out = run_with_timeout("/usr/sbin/networksetup", args, CMD_TIMEOUT)
+        .context("exec /usr/sbin/networksetup")?;
     if !out.status.success() {
         bail!(
             "networksetup {:?}: {}",
@@ -1287,12 +1535,12 @@ pub fn flush_system_dns_cache(state: &NetcfgState) {
 
 fn flush_dns_cache() {
     let _ = run_with_timeout(
-        "dscacheutil",
+        "/usr/bin/dscacheutil",
         &["-flushcache".into()],
         Duration::from_secs(2),
     );
     let _ = run_with_timeout(
-        "killall",
+        "/usr/bin/killall",
         &["-HUP".into(), "mDNSResponder".into()],
         Duration::from_secs(2),
     );
@@ -1534,5 +1782,88 @@ mod tests {
             .expect_err("sleep must time out");
         let msg = err.to_string();
         assert!(msg.contains("timed out"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn rejects_non_tun_ifaces_in_real_mode() {
+        let mut real = NetcfgState::new(false);
+        assert!(configure_tun_ipv4(&real, "en0", "10.8.0.2", "10.8.0.1").is_err());
+        assert!(ensure_net_route(&mut real, "0.0.0.0/1", "en0").is_err());
+        assert!(apply_global_routes(&mut real, "en0", "1.1.1.1", "192.168.1.1", &[], &[]).is_err());
+        assert!(ensure_host_route(&mut real, "1.1.1.1", None, Some("en0")).is_err());
+        assert!(ensure_ipv6_capture(&mut real, "en0", "192.168.1.1", true).is_err());
+    }
+
+    #[test]
+    fn rejects_flag_injected_routes_and_gateways() {
+        let mut st = NetcfgState::new(true);
+        assert!(ensure_host_route(&mut st, "-blackhole", Some("1.1.1.1"), None).is_err());
+        assert!(ensure_host_route(&mut st, "1.1.1.1", Some("-iface"), None).is_err());
+        assert!(ensure_net_route(&mut st, "-blackhole", "mock0").is_err());
+        assert!(ensure_net_route(&mut st, "0.0.0.0/0", "mock0").is_err());
+        assert!(apply_global_routes(&mut st, "mock0", "-host", "1.1.1.1", &[], &[]).is_err());
+        assert!(apply_global_routes(&mut st, "mock0", "1.1.1.1", "-gw", &[], &[]).is_err());
+        assert!(clear_global_routes(&mut st, Some("-blackhole")).is_err());
+    }
+
+    #[test]
+    fn hijack_dns_requires_loopback_and_restore_validates_entries() {
+        let mut st = NetcfgState::new(true);
+        assert!(hijack_dns(&mut st, &["Wi-Fi".into()], &["8.8.8.8".into()]).is_err());
+        assert!(hijack_dns(&mut st, &["-Wi-Fi".into()], &["127.0.0.1".into()]).is_err());
+        assert!(hijack_dns(&mut st, &["".into()], &["127.0.0.1".into()]).is_err());
+        assert!(hijack_dns(&mut st, &["Wi\0Fi".into()], &["127.0.0.1".into()]).is_err());
+        assert!(hijack_dns(&mut st, &["Wi-Fi".into()], &["::1".into()]).is_ok());
+
+        let mut bad_restore = BTreeMap::new();
+        bad_restore.insert("-Wi-Fi".into(), vec!["Empty".into()]);
+        assert!(restore_dns(&mut st, &bad_restore).is_err());
+
+        let mut bad_server = BTreeMap::new();
+        bad_server.insert("Wi-Fi".into(), vec!["-bad".into()]);
+        assert!(restore_dns(&mut st, &bad_server).is_err());
+
+        let mut ok_restore = BTreeMap::new();
+        ok_restore.insert("Wi-Fi".into(), vec!["Empty".into()]);
+        assert!(restore_dns(&mut st, &ok_restore).is_ok());
+    }
+
+    #[test]
+    fn remove_host_route_refuses_unowned_route() {
+        let mut mock = NetcfgState::new(true);
+        assert!(remove_host_route(&mut mock, "8.8.8.8").is_err());
+
+        let mut real = NetcfgState::new(false);
+        assert!(remove_host_route(&mut real, "192.168.1.1").is_err());
+        assert!(remove_host_route(&mut real, "0.0.0.0/1").is_err());
+    }
+
+    #[test]
+    fn root_snapshot_path_never_falls_back_to_tmp_and_read_rejects_untrusted() {
+        assert_eq!(
+            snapshot_path_for(0, Some("/tmp/evil.json"), false),
+            PathBuf::from(VAR_RUN_SNAPSHOT_PATH)
+        );
+        assert_eq!(
+            snapshot_path_for(0, None, false),
+            PathBuf::from(VAR_RUN_SNAPSHOT_PATH)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join("snap.json");
+        let mut st = NetcfgState::new(true);
+        hijack_dns(&mut st, &["Wi-Fi".into()], &["127.0.0.1".into()]).unwrap();
+        write_snapshot_to(&snap_path, &st).unwrap();
+        assert!(read_snapshot_from(&snap_path).is_some());
+
+        // Group/world-writable snapshot must be rejected.
+        fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read_snapshot_from(&snap_path).is_none());
+
+        // Symlink snapshot must be rejected for both read and write.
+        let link_path = dir.path().join("snap-link.json");
+        std::os::unix::fs::symlink(&snap_path, &link_path).unwrap();
+        assert!(read_snapshot_from(&link_path).is_none());
+        assert!(write_snapshot_to(&link_path, &st).is_err());
     }
 }

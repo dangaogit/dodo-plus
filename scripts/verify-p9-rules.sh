@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 CONTROL_SOCK="/tmp/dodo-plus-client-p9-verify.sock"
+STATE_DIR="$(mktemp -d)"
 CLIENT_PID=""
 
 cleanup() {
@@ -14,6 +15,7 @@ cleanup() {
     wait "${CLIENT_PID}" 2>/dev/null || true
   fi
   rm -f "${CONTROL_SOCK}"
+  rm -rf "${STATE_DIR}"
 }
 trap cleanup EXIT
 
@@ -24,7 +26,7 @@ echo "==> build dodo-client"
 cargo build -q -p dodo-client
 
 rm -f "${CONTROL_SOCK}"
-./target/debug/dodo-client \
+DODO_STATE_DIR="${STATE_DIR}" ./target/debug/dodo-client \
   --control-sock "${CONTROL_SOCK}" \
   --no-helper \
   >/tmp/dodo-client-p9-verify.log 2>&1 &
@@ -64,7 +66,7 @@ cases = [
     ({"op": "eval_rule", "domain": "ads.foo.bad"}, "REJECT"),
     ({"op": "eval_rule", "ip": "10.1.2.3"}, "DIRECT"),
     ({"op": "eval_rule", "ip": "1.2.3.4", "country": "CN"}, "DIRECT"),
-    ({"op": "eval_rule", "domain": "no.match.example"}, "DIRECT"),
+    ({"op": "eval_rule", "domain": "no.match.example"}, "TUNNEL"),
 ]
 
 for req, want in cases:
@@ -74,20 +76,36 @@ for req, want in cases:
         sys.exit(1)
     print(f"ok: {req.get('domain') or req.get('ip')} -> {want}")
 
-# Mode Global forces TUNNEL even for private CIDR.
+res = request({"op": "load_config", "path": "fixtures/stub-rules.yaml"})
+if res.get("op") != "ok":
+    print(f"error: load_config stub-rules.yaml failed: {res}", file=sys.stderr)
+    sys.exit(1)
+res = request({"op": "eval_rule", "domain": "no.match.example"})
+if res.get("op") != "rule_result" or res.get("outbound") != "DIRECT":
+    print(f"error: stub-rules.yaml expected DIRECT, got {res}", file=sys.stderr)
+    sys.exit(1)
+print("ok: stub-rules.yaml no.match.example -> DIRECT")
+
+# Mode Global overrides unmatched fallback to TUNNEL while preserving LAN bypass.
 ok = request({"op": "set_mode", "mode": "global"})
 if ok.get("op") not in ("ok", "state"):
     # set_mode returns ok; some bridges map to state — accept either via raw sock
     pass
-res = request({"op": "eval_rule", "ip": "10.1.2.3"})
-if res.get("outbound") != "TUNNEL":
-    print(f"error: global mode expected TUNNEL, got {res}", file=sys.stderr)
+res = request({"op": "eval_rule", "domain": "no.match.example"})
+if res.get("op") != "rule_result" or res.get("outbound") != "TUNNEL":
+    print(f"error: global mode unmatched expected TUNNEL, got {res}", file=sys.stderr)
     sys.exit(1)
-print("ok: mode=global -> TUNNEL")
+print("ok: mode=global no.match.example -> TUNNEL")
+
+res = request({"op": "eval_rule", "ip": "10.1.2.3"})
+if res.get("op") != "rule_result" or res.get("outbound") != "DIRECT":
+    print(f"error: global mode private LAN expected DIRECT, got {res}", file=sys.stderr)
+    sys.exit(1)
+print("ok: mode=global 10.1.2.3 -> DIRECT")
 
 request({"op": "set_mode", "mode": "off"})
 res = request({"op": "eval_rule", "domain": "www.example.com"})
-if res.get("outbound") != "DIRECT":
+if res.get("op") != "rule_result" or res.get("outbound") != "DIRECT":
     print(f"error: off mode expected DIRECT, got {res}", file=sys.stderr)
     sys.exit(1)
 print("ok: mode=off -> DIRECT")

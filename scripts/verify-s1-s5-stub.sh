@@ -22,6 +22,8 @@ HELPER_PID=""
 CLIENT_PID=""
 STUB_PID=""
 ECHO_PID=""
+STATE_DIR="$(mktemp -d)"
+export DODO_STATE_DIR="${STATE_DIR}"
 
 cleanup() {
   set +e
@@ -33,6 +35,7 @@ cleanup() {
     fi
   done
   rm -f "${CONTROL_SOCK}" "${HELPER_SOCK}"
+  rm -rf "${STATE_DIR}"
 }
 trap cleanup EXIT
 
@@ -63,7 +66,7 @@ PY
 ECHO_PID=$!
 
 rm -f "${HELPER_SOCK}" "${CONTROL_SOCK}"
-./target/debug/dodo-server --listen "${QUIC_ADDR}" --datapath udp \
+./target/debug/dodo-server --listen "${QUIC_ADDR}" --datapath udp --allow-local-egress \
   >/tmp/dodo-server-s15.log 2>&1 &
 SERVER_PID=$!
 ./target/debug/dodo-helper --sock "${HELPER_SOCK}" --mock-tun \

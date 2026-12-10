@@ -4,6 +4,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+STATE_DIR="$(mktemp -d)"
+export DODO_STATE_DIR="${STATE_DIR}"
+HPID=""
+CPID=""
+cleanup() {
+  for pid in "${CPID}" "${HPID}"; do
+    [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || true
+  done
+  rm -rf "${STATE_DIR}"
+}
+trap cleanup EXIT
+
 echo "==> S2/S8 unit: dodo-core (rules + camouflage + profile)"
 cargo test -q -p dodo-core
 
@@ -38,8 +50,6 @@ HPID=$!
   --replace \
   >/tmp/dodo-client-stub-suite.log 2>&1 &
 CPID=$!
-cleanup() { kill "${CPID}" "${HPID}" 2>/dev/null || true; }
-trap cleanup EXIT
 for _ in $(seq 1 40); do [[ -S "${CONTROL_SOCK}" ]] && break; sleep 0.05; done
 
 CONTROL_SOCK="${CONTROL_SOCK}" python3 - <<'PY'

@@ -258,10 +258,11 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("DODO_PASSWORD").ok());
     let mut initial_config_path: Option<PathBuf> = args.config.clone();
 
-    // Prefer explicit --profile; else restore last imported profile from state dir.
+    // Prefer explicit --profile; only restore saved profile when --server is not set.
     let profile_arg = args.profile.clone().or_else(|| {
-        let p = persist::default_profile_path();
-        p.exists().then_some(p)
+        (args.server.is_none())
+            .then(persist::default_profile_path)
+            .filter(|p| p.exists())
     });
 
     let startup_profile = profile_arg
@@ -321,13 +322,15 @@ async fn main() -> Result<()> {
         loaded_profile = Some(profile);
     }
 
-    // Restore saved AUTH credentials (not stored inside profile YAML).
-    if let Ok(Some(creds)) = persist::load_credentials() {
-        if username.is_none() && !creds.username.is_empty() {
-            username = Some(creds.username);
-        }
-        if password.is_none() && !creds.password.is_empty() {
-            password = Some(creds.password);
+    // Restore saved AUTH credentials (not stored inside profile YAML), unless dialing an ad-hoc --server without --profile.
+    if args.profile.is_some() || args.server.is_none() {
+        if let Ok(Some(creds)) = persist::load_credentials() {
+            if username.is_none() && !creds.username.is_empty() {
+                username = Some(creds.username);
+            }
+            if password.is_none() && !creds.password.is_empty() {
+                password = Some(creds.password);
+            }
         }
     }
 
@@ -386,6 +389,7 @@ async fn main() -> Result<()> {
     if args.ping {
         if selected == dodo_core::profile::TransportMode::TlsTcp {
             let addr = tcp_server.context("missing TCP endpoint")?;
+            quic::ensure_safe_client_tls(addr, &tls)?;
             let name = sni.as_deref().unwrap_or("localhost");
             let conn = quic::await_stage(
                 "TLS/H2 handshake",

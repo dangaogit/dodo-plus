@@ -15,11 +15,12 @@ tls:
   ca: /etc/dodo-plus/certs/ca.crt
 auth:
   require_session: true
-  tokens:
-    - replace-me-with-a-long-secret
-  # users:
-  #   - name: alice
-  #     password_hash: "$argon2id$..."
+  # tokens:
+  #   - <generate-with-openssl-rand-hex-32>
+  # Add users via `DODO_PASSWORD=... dodo-server --profile /etc/dodo-plus/server.yaml --add-user --username alice`
+  users: []
 ech:
   enabled: true
-alpn: dodo/0
+alpn: h3
+quic:
+  legacy_dodo0: false

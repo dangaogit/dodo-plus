@@ -132,7 +132,7 @@ pub fn config_from_clash_yaml(s: &str) -> Result<Config, ConfigError> {
                 if parts.len() < 3 {
                     continue;
                 }
-                let kw = parts[1].replace('\\', "\\\\").replace('.', "\\.");
+                let kw = regex::escape(parts[1]);
                 rules.push(RuleSpec::DomainRegex {
                     pattern: format!(".*{kw}.*"),
                     outbound: map_policy(policy_token(parts[2])),
@@ -283,5 +283,35 @@ rules:
                 .any(|l| l.starts_with("DOMAIN-SUFFIX,example.com,"))
         );
         assert!(lines.iter().any(|l| l == "MATCH,Direct"));
+    }
+
+    #[test]
+    fn domain_keyword_escapes_regex_metacharacters() {
+        let yaml = r#"
+mode: rule
+rules:
+  - DOMAIN-KEYWORD,ads.example|evil.com,Reject
+  - MATCH,Direct
+"#;
+        let cfg = parse_config_yaml(yaml).unwrap();
+        let eng = RuleEngine::from_config(&cfg).unwrap();
+        assert_eq!(
+            eng.match_route(&MatchInput {
+                ip: None,
+                domain: Some("evil.com"),
+                country: None,
+            })
+            .outbound,
+            "DIRECT"
+        );
+        assert_eq!(
+            eng.match_route(&MatchInput {
+                ip: None,
+                domain: Some("sub.ads.example|evil.com.test"),
+                country: None,
+            })
+            .outbound,
+            "REJECT"
+        );
     }
 }

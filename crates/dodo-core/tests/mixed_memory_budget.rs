@@ -38,7 +38,7 @@ async fn mixed_connect_udp_and_legacy_tcp_share_weighted_memory_until_owner_drop
     })
     .unwrap();
     udp.handle_ip(&packet).await.unwrap();
-    assert_eq!(memory.available_permits(), 0);
+    assert_eq!(memory.available_permits(), 1024 - 128);
     let syn = build_tcp_v4(&TcpV4Packet {
         src: "10.8.0.2".parse().unwrap(),
         dst: "127.0.0.1".parse().unwrap(),

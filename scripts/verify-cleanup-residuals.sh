@@ -6,6 +6,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+STATE_DIR="$(mktemp -d)"
+export DODO_STATE_DIR="${STATE_DIR}"
+
 CLIENT_SOCK="/tmp/dodo-plus-client-cleanup-verify.sock"
 HELPER_SOCK="/tmp/dodo-plus-helper-cleanup-verify.sock"
 CLIENT_LOG="/tmp/dodo-client-cleanup-verify.log"
@@ -81,6 +84,7 @@ cleanup_verify() {
     "${CLIENT_SOCK}" "${CLIENT_SOCK}.lock" "${CLIENT_SOCK}.pid" \
     "${HELPER_SOCK}" "${HELPER_SOCK}.lock" "${HELPER_SOCK}.pid" \
     2>/dev/null || true
+  rm -rf "${STATE_DIR}"
 }
 trap cleanup_verify EXIT
 

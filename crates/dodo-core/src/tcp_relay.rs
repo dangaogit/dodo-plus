@@ -29,7 +29,10 @@ use tokio::time::{Instant, timeout};
 use tracing::debug;
 
 use crate::bind_device::bind_ipv4_ifindex;
-use crate::ipv4_tcp::{TCP_ACK, TCP_RST, TCP_SYN, TcpV4Packet, build_tcp_v4, offer_mss};
+use crate::egress::EgressPolicy;
+use crate::ipv4_tcp::{
+    TCP_ACK, TCP_RST, TCP_SYN, TcpV4Packet, build_tcp_v4, offer_mss, verify_tcp_v4_checksums,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -203,6 +206,7 @@ pub struct TcpRelay {
     admission_drops: AtomicU64,
     idle_timeout: Duration,
     egress: Egress,
+    egress_policy: EgressPolicy,
     shutdown: watch::Sender<bool>,
     connection_budget: Option<Arc<Semaphore>>,
     socket_budget: Option<Arc<Semaphore>>,
@@ -265,7 +269,7 @@ impl TcpRelay {
         let mut relay = Self::with_maintenance(
             reply_tx,
             DEFAULT_MAX_FLOWS,
-            Duration::from_secs(u64::MAX / 4),
+            idle_timeout_from_env(),
             false,
         );
         relay.connection_budget = Some(budget);
@@ -274,6 +278,15 @@ impl TcpRelay {
         let relay = Arc::new(relay);
         sweeper.register(&relay);
         relay
+    }
+
+    pub fn set_egress_policy(&mut self, policy: EgressPolicy) {
+        self.egress_policy = policy;
+    }
+
+    pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.egress_policy = policy;
+        self
     }
 
     pub fn with_egress(reply_tx: mpsc::Sender<Vec<u8>>, egress: Egress) -> Self {
@@ -340,6 +353,7 @@ impl TcpRelay {
             admission_drops: AtomicU64::new(0),
             idle_timeout,
             egress: Egress::System,
+            egress_policy: EgressPolicy::client_direct(),
             shutdown,
             connection_budget: None,
             socket_budget: None,
@@ -371,9 +385,9 @@ impl TcpRelay {
         if pkt.src.is_unspecified()
             || pkt.src.is_multicast()
             || pkt.src.is_broadcast()
-            || pkt.dst.is_unspecified()
-            || pkt.dst.is_multicast()
-            || pkt.dst.is_broadcast()
+            || !self
+                .egress_policy
+                .allows(SocketAddrV4::new(pkt.dst, pkt.dst_port))
         {
             return Ok(());
         }
@@ -408,6 +422,9 @@ impl TcpRelay {
             return Ok(());
         }
         if pkt.flags & (TCP_SYN | TCP_ACK | TCP_RST) != TCP_SYN {
+            return Ok(());
+        }
+        if !verify_tcp_v4_checksums(ip_packet) {
             return Ok(());
         }
         if self
@@ -785,6 +802,14 @@ async fn run_flow(
         if previous_state == tcp::State::SynReceived && socket.state() == tcp::State::Listen {
             // A passive listener normally reopens after a valid handshake RST.
             // This socket belongs to one flow and its already-open egress only.
+            return Ok(());
+        }
+        if !established
+            && !device.blocked
+            && device.inbound.is_empty()
+            && socket.state() == tcp::State::Listen
+        {
+            // Initial SYN was consumed and rejected by smoltcp; avoid waiting 30s.
             return Ok(());
         }
         established |= !matches!(socket.state(), tcp::State::Listen | tcp::State::SynReceived);
@@ -1567,5 +1592,80 @@ mod tests {
         relay.handle_ip(&build_tcp_v4(&syn).unwrap()).await.unwrap();
         let syn_ack = parse_tcp_v4(&rx.recv().await.expect("SYN-ACK")).unwrap();
         assert_eq!(syn_ack.flags & (TCP_SYN | TCP_ACK), TCP_SYN | TCP_ACK);
+    }
+
+    #[tokio::test]
+    async fn bad_checksum_syn_is_rejected_before_flow_admission() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let relay = TcpRelay::new(tx);
+        let mut bad_syn = build_tcp_v4(&TcpV4Packet {
+            src: Ipv4Addr::new(10, 0, 0, 2),
+            dst: Ipv4Addr::LOCALHOST,
+            src_port: 41_111,
+            dst_port: addr.port(),
+            seq: 1,
+            ack: 0,
+            flags: TCP_SYN,
+            window: DEFAULT_WINDOW,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        bad_syn[36] ^= 0xff; // corrupt TCP checksum
+        relay.try_handle(&bad_syn).unwrap();
+        assert_eq!(relay.flow_count().await, 0);
+        assert!(rx.try_recv().is_err());
+
+        // Also corrupt IPv4 header checksum.
+        let mut bad_ip = build_tcp_v4(&TcpV4Packet {
+            src: Ipv4Addr::new(10, 0, 0, 2),
+            dst: Ipv4Addr::LOCALHOST,
+            src_port: 41_112,
+            dst_port: addr.port(),
+            seq: 1,
+            ack: 0,
+            flags: TCP_SYN,
+            window: DEFAULT_WINDOW,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        bad_ip[10] ^= 0x01;
+        relay.try_handle(&bad_ip).unwrap();
+        assert_eq!(relay.flow_count().await, 0);
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn server_egress_policy_blocks_ssrf_targets() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let relay = TcpRelay::new(tx).with_egress_policy(EgressPolicy::server_public_only());
+        for (dst, port) in [
+            ("127.0.0.1", listener.local_addr().unwrap().port()),
+            ("169.254.169.254", 80),
+            ("10.0.0.1", 80),
+            ("0.0.0.1", 80),
+            ("1.1.1.1", 0),
+        ] {
+            let syn = build_tcp_v4(&TcpV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: dst.parse().unwrap(),
+                src_port: 42_000,
+                dst_port: port,
+                seq: 1,
+                ack: 0,
+                flags: TCP_SYN,
+                window: DEFAULT_WINDOW,
+                payload: Vec::new(),
+            })
+            .unwrap();
+            relay.try_handle(&syn).unwrap();
+        }
+        assert_eq!(relay.flow_count().await, 0);
     }
 }

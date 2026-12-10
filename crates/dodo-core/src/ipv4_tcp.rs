@@ -109,8 +109,7 @@ pub fn parse_tcp_v4(ip_packet: &[u8]) -> Result<TcpV4Packet, PacketError> {
     view_tcp_v4(ip_packet).map(TcpView::to_owned)
 }
 
-/// Parse an IPv4 packet carrying TCP. Rejects non-IPv4 and non-TCP.
-pub fn view_tcp_v4(ip_packet: &[u8]) -> Result<TcpView<'_>, PacketError> {
+fn slice_tcp_v4(ip_packet: &[u8]) -> Result<(Ipv4Addr, Ipv4Addr, &[u8], usize), PacketError> {
     if crate::ipv4_frag::ipv4_frag(ip_packet).is_some() {
         return Err(PacketError::Fragment);
     }
@@ -143,12 +142,17 @@ pub fn view_tcp_v4(ip_packet: &[u8]) -> Result<TcpView<'_>, PacketError> {
 
     let src = Ipv4Addr::new(ip_packet[12], ip_packet[13], ip_packet[14], ip_packet[15]);
     let dst = Ipv4Addr::new(ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]);
-
     let tcp = &ip_packet[ip_hdr_len..total_len];
     let data_off = ((tcp[12] >> 4) as usize) * 4;
     if data_off < TCP_MIN_HEADER || data_off > tcp.len() {
         return Err(PacketError::BadHeader);
     }
+    Ok((src, dst, tcp, data_off))
+}
+
+/// Parse an IPv4 packet carrying TCP. Rejects non-IPv4 and non-TCP.
+pub fn view_tcp_v4(ip_packet: &[u8]) -> Result<TcpView<'_>, PacketError> {
+    let (src, dst, tcp, data_off) = slice_tcp_v4(ip_packet)?;
     let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
     let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
     let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
@@ -170,21 +174,37 @@ pub fn view_tcp_v4(ip_packet: &[u8]) -> Result<TcpView<'_>, PacketError> {
     })
 }
 
-/// MSS / window-scale from the TCP header (ignore unknown options).
-pub fn parse_tcp_options(ip_packet: &[u8]) -> Result<TcpOptions, PacketError> {
-    if ip_packet.len() < IPV4_MIN_HEADER + TCP_MIN_HEADER {
-        return Err(PacketError::Truncated);
+/// Verify IPv4 header checksum and TCP transport checksum over `&ip_packet[..total_len]`.
+pub fn verify_tcp_v4_checksums(ip_packet: &[u8]) -> bool {
+    if ip_packet.len() < IPV4_MIN_HEADER + TCP_MIN_HEADER || ip_packet[0] >> 4 != 4 {
+        return false;
     }
     let ihl = (ip_packet[0] & 0x0f) as usize;
+    if ihl < IPV4_MIN_IHL {
+        return false;
+    }
     let ip_hdr_len = ihl * 4;
     if ip_packet.len() < ip_hdr_len + TCP_MIN_HEADER {
-        return Err(PacketError::Truncated);
+        return false;
     }
-    let tcp = &ip_packet[ip_hdr_len..];
-    let data_off = ((tcp[12] >> 4) as usize) * 4;
-    if data_off < TCP_MIN_HEADER || data_off > tcp.len() {
-        return Err(PacketError::BadHeader);
+    let total_len = u16::from_be_bytes([ip_packet[2], ip_packet[3]]) as usize;
+    if total_len < ip_hdr_len + TCP_MIN_HEADER || total_len > ip_packet.len() {
+        return false;
     }
+    if ip_packet[9] != IP_PROTO_TCP {
+        return false;
+    }
+    if internet_checksum(&ip_packet[..ip_hdr_len]) != 0 {
+        return false;
+    }
+    let src = Ipv4Addr::new(ip_packet[12], ip_packet[13], ip_packet[14], ip_packet[15]);
+    let dst = Ipv4Addr::new(ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]);
+    transport_checksum_v4(src, dst, IP_PROTO_TCP, &ip_packet[ip_hdr_len..total_len]) == 0
+}
+
+/// MSS / window-scale from the TCP header (ignore unknown options).
+pub fn parse_tcp_options(ip_packet: &[u8]) -> Result<TcpOptions, PacketError> {
+    let (_src, _dst, tcp, data_off) = slice_tcp_v4(ip_packet)?;
     Ok(parse_option_bytes(&tcp[TCP_MIN_HEADER..data_off]))
 }
 
@@ -385,6 +405,38 @@ mod tests {
         let bytes = build_tcp_v4(&p).unwrap();
         assert_eq!(bytes[20 + 12] >> 4, 5);
         assert_eq!(parse_tcp_options(&bytes).unwrap(), TcpOptions::default());
+    }
+
+    #[test]
+    fn parse_tcp_options_validates_ip_header_and_fragments() {
+        let mut bytes = build_tcp_v4_opts(
+            &sample(),
+            &TcpOptions {
+                mss: Some(1340),
+                wscale: Some(8),
+            },
+        )
+        .unwrap();
+        assert!(verify_tcp_v4_checksums(&bytes));
+
+        let mut bad_ver = bytes.clone();
+        bad_ver[0] = 0x65;
+        assert_eq!(parse_tcp_options(&bad_ver), Err(PacketError::NotIpv4));
+
+        let mut bad_ihl = bytes.clone();
+        bad_ihl[0] = 0x43;
+        assert_eq!(parse_tcp_options(&bad_ihl), Err(PacketError::BadHeader));
+
+        let mut frag = bytes.clone();
+        frag[6] = 0x20;
+        assert_eq!(parse_tcp_options(&frag), Err(PacketError::Fragment));
+
+        let mut udp = bytes.clone();
+        udp[9] = 17;
+        assert_eq!(parse_tcp_options(&udp), Err(PacketError::NotTcp));
+
+        bytes[2..4].copy_from_slice(&40u16.to_be_bytes());
+        assert_eq!(parse_tcp_options(&bytes), Err(PacketError::BadHeader));
     }
 
     fn verify_internet_checksum(data: &[u8]) -> u16 {

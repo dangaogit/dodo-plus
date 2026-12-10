@@ -32,7 +32,7 @@ impl FdSnapshot {
 }
 
 pub fn is_emfile(err: &io::Error) -> bool {
-    err.raw_os_error() == Some(libc::EMFILE)
+    matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
 }
 
 pub fn process_fd_snapshot() -> FdSnapshot {
@@ -143,6 +143,8 @@ mod tests {
     fn emfile_detects_raw_os_code() {
         let err = io::Error::from_raw_os_error(libc::EMFILE);
         assert!(is_emfile(&err));
+        let enfile = io::Error::from_raw_os_error(libc::ENFILE);
+        assert!(is_emfile(&enfile));
         assert!(!is_emfile(&io::Error::from(
             io::ErrorKind::ConnectionRefused
         )));

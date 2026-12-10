@@ -60,11 +60,16 @@ pub async fn lookup_a_at(resolver: SocketAddr, name: &str, wait: Duration) -> Re
                 bail!("DNS recv timeout ({resolver})");
             }
             Ok(Err(e)) => return Err(e).context("DNS recv"),
-            Ok(Ok((n, _))) => match match_a_answer(&buf[..n], id, &name) {
-                Ok(DnsAMatch::Answer(ip)) => return Ok(ip),
-                Ok(DnsAMatch::Finished(why)) => bail!("{why}"),
-                Err(_) => continue,
-            },
+            Ok(Ok((n, src))) => {
+                if src != resolver {
+                    continue;
+                }
+                match match_a_answer(&buf[..n], id, &name) {
+                    Ok(DnsAMatch::Answer(ip)) => return Ok(ip),
+                    Ok(DnsAMatch::Finished(why)) => bail!("{why}"),
+                    Err(_) => continue,
+                }
+            }
         }
     }
 }
@@ -148,14 +153,12 @@ pub fn build_a_query_with_id(name: &str, id: u16) -> Result<Vec<u8>> {
 }
 
 pub fn fresh_dns_id() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(1);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    if n == 0 {
-        NEXT.fetch_add(1, Ordering::Relaxed);
-        1
-    } else {
-        n
+    use rand_core::{OsRng, RngCore};
+    loop {
+        let id = OsRng.next_u32() as u16;
+        if id != 0 {
+            return id;
+        }
     }
 }
 
@@ -189,6 +192,9 @@ pub enum DnsAMatch {
 pub fn match_a_answer(resp: &[u8], id: u16, name: &str) -> Result<DnsAMatch> {
     if resp.len() < 12 {
         bail!("DNS response truncated");
+    }
+    if (resp[2] & 0x80) == 0 {
+        bail!("DNS packet is not a response (QR=0)");
     }
     let got_id = u16::from_be_bytes([resp[0], resp[1]]);
     if got_id != id {
@@ -422,9 +428,14 @@ mod tests {
 
     #[test]
     fn build_a_query_ids_differ() {
-        let a = build_a_query("www.baidu.com").unwrap();
-        let b = build_a_query("www.baidu.com").unwrap();
-        assert_ne!(&a[..2], &b[..2]);
+        let ids: std::collections::HashSet<[u8; 2]> = (0..8)
+            .map(|_| {
+                let q = build_a_query("www.baidu.com").unwrap();
+                [q[0], q[1]]
+            })
+            .collect();
+        assert!(ids.len() > 1, "DNS query IDs must be randomized, got {ids:?}");
+        assert!(!ids.contains(&[0, 0]));
     }
 
     #[test]
@@ -593,5 +604,41 @@ mod tests {
             "fast primary waited for hedge {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn rejects_dns_query_packet_with_qr_zero() {
+        let mut pkt = a_response(0x4242, "example.com", Ipv4Addr::new(93, 184, 216, 34));
+        pkt[2] &= !0x80; // clear QR bit (query, not response)
+        let err = parse_a_answer_for(&pkt, 0x4242, "example.com").unwrap_err();
+        assert!(err.to_string().contains("QR=0"), "got {err:#}");
+    }
+
+    #[tokio::test]
+    async fn lookup_a_at_ignores_spoofed_source_and_wrong_txid() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver_addr = resolver.local_addr().unwrap();
+        let spoofer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = resolver.recv_from(&mut buf).await.unwrap();
+            let id = u16::from_be_bytes([buf[0], buf[1]]);
+            let qname = question_name(&buf[..n]).unwrap();
+            // 1) Spoofed packet from a different source IP/port with matching TXID.
+            let spoof_src = a_response(id, &qname, Ipv4Addr::new(6, 6, 6, 6));
+            let _ = spoofer.send_to(&spoof_src, peer).await;
+            // 2) Spoofed packet from resolver address with wrong TXID.
+            let wrong_id = a_response(id.wrapping_add(1), &qname, Ipv4Addr::new(7, 7, 7, 7));
+            let _ = resolver.send_to(&wrong_id, peer).await;
+            // 3) Real valid response from resolver.
+            let genuine = a_response(id, &qname, Ipv4Addr::new(1, 2, 3, 4));
+            let _ = resolver.send_to(&genuine, peer).await;
+        });
+
+        let ip = lookup_a_at(resolver_addr, "example.com", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(ip, Ipv4Addr::new(1, 2, 3, 4));
     }
 }

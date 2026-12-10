@@ -427,6 +427,103 @@ pub struct DnsLogEntry {
     pub pinned_outbound: Option<String>,
 }
 
+pub fn is_allowed_peer_uid(peer_uid: u32, my_euid: u32, allow_root: bool) -> bool {
+    peer_uid == my_euid || (allow_root && peer_uid == 0)
+}
+
+/// Read the peer's effective UID from a connected Unix domain stream socket.
+pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    use std::os::unix::io::AsRawFd;
+    peer_uid_raw(stream.as_raw_fd())
+}
+
+pub fn peer_uid_raw(fd: std::os::unix::io::RawFd) -> std::io::Result<u32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
+    {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(uid as u32)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(cred.uid as u32)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "linux"
+    )))]
+    {
+        let _ = fd;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "peer credentials unsupported on this OS",
+        ))
+    }
+}
+
+/// Verify the peer UID on a connected Unix stream socket matches `geteuid()` (or `0` if `allow_root`).
+pub fn verify_peer_uid(
+    stream: &std::os::unix::net::UnixStream,
+    allow_root: bool,
+) -> std::io::Result<u32> {
+    let uid = peer_uid(stream)?;
+    let euid = unsafe { libc::geteuid() } as u32;
+    if !is_allowed_peer_uid(uid, euid, allow_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "unexpected Unix socket peer uid {uid} (expected {euid}{})",
+                if allow_root { " or 0" } else { "" }
+            ),
+        ));
+    }
+    Ok(uid)
+}
+
+/// Connect to a Unix control/helper socket and verify peer UID is `geteuid()` or `0` (root).
+pub fn connect_verified(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let stream = std::os::unix::net::UnixStream::connect(path)?;
+    verify_peer_uid(&stream, true)?;
+    Ok(stream)
+}
+
+/// Connect to a Unix control socket and verify peer UID strictly equals `geteuid()`.
+pub fn connect_same_uid(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let stream = std::os::unix::net::UnixStream::connect(path)?;
+    verify_peer_uid(&stream, false)?;
+    Ok(stream)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TransportStatus {
     #[serde(default)]
@@ -440,4 +537,32 @@ pub struct TransportStatus {
     pub configured: dodo_core::profile::TransportMode,
     pub active: Option<dodo_core::profile::TransportMode>,
     pub state: String,
+}
+
+#[cfg(test)]
+mod peer_auth_tests {
+    use super::*;
+
+    #[test]
+    fn allowed_peer_uid_matrix() {
+        assert!(is_allowed_peer_uid(501, 501, false));
+        assert!(is_allowed_peer_uid(501, 501, true));
+        assert!(!is_allowed_peer_uid(0, 501, false));
+        assert!(is_allowed_peer_uid(0, 501, true));
+        assert!(!is_allowed_peer_uid(502, 501, false));
+        assert!(!is_allowed_peer_uid(502, 501, true));
+    }
+
+    #[test]
+    fn connect_verified_and_same_uid_succeed_for_current_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ctrl.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let _accept = std::thread::spawn(move || {
+            let _ = listener.accept();
+            let _ = listener.accept();
+        });
+        assert!(connect_same_uid(&sock).is_ok());
+        assert!(connect_verified(&sock).is_ok());
+    }
 }

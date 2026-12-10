@@ -17,6 +17,23 @@ use tracing::info;
 /// Each dial stage (handshake / ping / auth / open_tunnel) gets its own budget.
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Refuse `tls.mode=dev` (which disables certificate verification) for non-loopback
+/// peers unless `DODO_INSECURE_ALLOW_DEV_TLS` is explicitly set.
+pub fn ensure_safe_client_tls(server: SocketAddr, tls_spec: &TlsSpec) -> Result<()> {
+    let mode = tls_spec
+        .effective_mode()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if mode == dodo_core::TlsMode::Dev
+        && !server.ip().is_loopback()
+        && std::env::var_os("DODO_INSECURE_ALLOW_DEV_TLS").is_none()
+    {
+        anyhow::bail!(
+            "refusing to dial non-loopback server {server} with tls.mode=dev (SkipServerVerification); configure tls.mode=files or tls.mode=inline"
+        );
+    }
+    Ok(())
+}
+
 /// Wait for one connect stage. Timeout does not consume leftover time from earlier stages.
 pub async fn await_stage<T, F>(stage: &'static str, server: SocketAddr, fut: F) -> Result<T>
 where
@@ -179,6 +196,7 @@ pub async fn dial_profile(
     limits: Option<&dodo_core::capacity::ClientLimits>,
     protocol: QuicProtocol,
 ) -> Result<(Endpoint, Connection)> {
+    ensure_safe_client_tls(server, tls_spec)?;
     let tls = quic_tls::build_client_config(tls_spec, camouflage, false, None)
         .context("build client tls")?;
     let server_name = server_name_override
@@ -401,5 +419,26 @@ mod capacity_tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("ping"), "{msg}");
         assert!(msg.contains("boom"), "{msg}");
+    }
+
+    #[test]
+    fn ensure_safe_client_tls_refuses_non_loopback_dev_tls() {
+        let dev = dodo_core::TlsSpec {
+            mode: dodo_core::TlsMode::Dev,
+            ..Default::default()
+        };
+        assert!(super::ensure_safe_client_tls("127.0.0.1:4433".parse().unwrap(), &dev).is_ok());
+        assert!(super::ensure_safe_client_tls("[::1]:4433".parse().unwrap(), &dev).is_ok());
+        if std::env::var_os("DODO_INSECURE_ALLOW_DEV_TLS").is_none() {
+            assert!(
+                super::ensure_safe_client_tls("203.0.113.1:4433".parse().unwrap(), &dev).is_err()
+            );
+        }
+        let inline = dodo_core::TlsSpec {
+            mode: dodo_core::TlsMode::Inline,
+            ca_pem: Some("dummy".into()),
+            ..Default::default()
+        };
+        assert!(super::ensure_safe_client_tls("203.0.113.1:4433".parse().unwrap(), &inline).is_ok());
     }
 }

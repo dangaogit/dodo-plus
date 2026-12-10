@@ -9,7 +9,7 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.debian
     image: dodo-server:debian
-    command: ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "udp"]
+    command: ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "udp", "--insecure-allow-unauthenticated", "--allow-local-egress"]
     ports:
       - "4433:4433/udp"
     restart: unless-stopped

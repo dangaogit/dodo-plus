@@ -12,20 +12,21 @@
 
 ```bash
 # 1) On server: register user into server.yaml + emit portable client YAML
-./scripts/issue-client-profile.sh \
+#    Keep the Root CA signing key at /etc/dodo-plus/ca.key (0600 root:root), never inside /etc/dodo-plus/certs/.
+DODO_PASSWORD='change-me-strong-password' ./scripts/issue-client-profile.sh \
   --profile /etc/dodo-plus/server.yaml \
   --remote vpn.example.com:443 \
   --username alice \
-  --password 'secret' \
   --add-user \
   --ca /etc/dodo-plus/certs/ca.crt \   # if not already tls.ca in server.yaml
   -o alice.dodo.yaml
+chmod 0600 alice.dodo.yaml
 
 # 2) Restart / reload server if it was already running (picks up new user)
 sudo systemctl restart dodo-server
 
-# 3) On client: import alice.dodo.yaml in App → login alice/secret → Connect
-#    or: dodo-client --profile alice.dodo.yaml --username alice --password secret
+# 3) On client: import alice.dodo.yaml in App → login alice → Connect
+#    or: DODO_PASSWORD='change-me-strong-password' dodo-client --profile alice.dodo.yaml --username alice
 ```
 
 Server profile should expose the CA clients trust via `tls.ca` / `tls.ca_pem` (distribution material; leaf `cert`/`key` still used to terminate TLS).

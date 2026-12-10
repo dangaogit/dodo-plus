@@ -1,8 +1,10 @@
-# Production compose: Debian or Alma image + require-session + admin metrics.
+# Production compose: Debian or Alma image + profile + strict-files + require-session + admin metrics.
+# DODO_SERVER_CONFIG_DIR defaults to /etc/dodo-plus and must contain server.yaml (with `listen: "0.0.0.0:4433"`)
+# and certs/ readable by container UID/GID 10001 (keep ca.key outside DODO_SERVER_CONFIG_DIR/certs).
 # From repo root:
-#   docker compose -f deploy/docker/docker-compose.prod.yml up -d --build
+#   DODO_SERVER_CONFIG_DIR=/etc/dodo-plus docker compose -f deploy/docker/docker-compose.prod.yml up -d --build
 #   docker compose -f deploy/docker/docker-compose.prod.yml exec dodo-server \
-#     sh -c 'echo metrics | socat - UNIX-CONNECT:/tmp/dodo-plus-server-admin.sock'
+#     sh -c 'echo metrics | socat - UNIX-CONNECT:/run/dodo-plus/server-admin.sock'
 
 services:
   dodo-server:
@@ -12,17 +14,25 @@ services:
     image: ${DODO_SERVER_IMAGE:-dodo-server:prod}
     command:
       - dodo-server
-      - --listen
-      - 0.0.0.0:4433
-      - --datapath
-      - udp
+      - --profile
+      - /etc/dodo-plus/server.yaml
+      - --strict-files
       - --require-session
       - --max-clients
       - "64"
       - --admin-sock
-      - /tmp/dodo-plus-server-admin.sock
+      - /run/dodo-plus/server-admin.sock
+    volumes:
+      - ${DODO_SERVER_CONFIG_DIR:-/etc/dodo-plus}:/etc/dodo-plus:ro
     ports:
-      - "4433:4433/udp"
+      - "${DODO_QUIC_PORT:-4433}:4433/udp"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run/dodo-plus:mode=0750,uid=10001,gid=10001
     environment:
       RUST_LOG: dodo_server=info
     ulimits:
@@ -30,4 +40,4 @@ services:
         soft: 65536
         hard: 65536
     restart: unless-stopped
-    # Admin sock health/metrics: `echo health | socat - UNIX-CONNECT:…` from a debug sidecar.
+    # Admin sock health/metrics: `echo health | socat - UNIX-CONNECT:/run/dodo-plus/server-admin.sock` from a debug sidecar.

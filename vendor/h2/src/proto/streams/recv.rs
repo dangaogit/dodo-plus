@@ -149,6 +149,17 @@ impl Recv {
         self.next_stream_id = id.next_id();
 
         if !counts.can_inc_num_recv_streams() {
+            if !counts.can_inc_num_local_error_resets() {
+                tracing::warn!(
+                    "recv::open; refused streams reached limit ({:?})",
+                    counts.max_local_error_resets().unwrap(),
+                );
+                return Err(Error::library_go_away_data(
+                    Reason::ENHANCE_YOUR_CALM,
+                    "too_many_refused_streams",
+                ));
+            }
+            counts.inc_num_local_error_resets();
             self.refused = Some(id);
             return Ok(None);
         }

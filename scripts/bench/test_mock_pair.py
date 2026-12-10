@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the real client CLI, SCM_RIGHTS handoff, pump and server over loopback."""
 import array
+import errno
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
@@ -44,7 +46,13 @@ def check(transport):
         listener.listen(1)
         listener.settimeout(15)
         tun, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-        peer.settimeout(15)
+        for sock in (tun, peer):
+            for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, opt, 65536)
+                except OSError:
+                    pass
+        peer.setblocking(False)
         # Echo datapath returns the DNS query unchanged; no external resolver is used.
         try:
             (out / 'rules.yaml').write_text('mode: global\ndefault_outbound: TUNNEL\noutbounds:\n  - name: TUNNEL\n    type: tunnel\n')
@@ -74,7 +82,21 @@ def check(transport):
             while total >> 16:
                 total = (total & 65535) + (total >> 16)
             ip[10:12] = struct.pack('!H', ~total & 65535)
-            peer.send(struct.pack('!I', socket.AF_INET) + ip + udp)
+            frame = struct.pack('!I', socket.AF_INET) + ip + udp
+            deadline = time.monotonic() + 15.0
+            while True:
+                try:
+                    peer.send(frame)
+                    break
+                except OSError as e:
+                    if not (isinstance(e, BlockingIOError) or e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS)):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('mock pair send timed out') from e
+                    time.sleep(0.01)
+            readable, _, _ = select.select([peer], [], [], 15.0)
+            if not readable:
+                raise TimeoutError('mock pair recv timed out')
             packet = peer.recv(65536)
             assert packet[32:] == query, packet.hex()
             status = rpc('get_status')

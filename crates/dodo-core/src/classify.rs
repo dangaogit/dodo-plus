@@ -52,10 +52,15 @@ pub fn is_reserved_dest(ip: IpAddr, server_peer: Option<IpAddr>) -> bool {
     }
 }
 
+static TUN_LOCAL: std::sync::OnceLock<Option<Ipv4Addr>> = std::sync::OnceLock::new();
+
 fn tun_p2p(v: Ipv4Addr) -> bool {
-    let local: Ipv4Addr = std::env::var("DODO_TUN_LOCAL")
-        .ok()
-        .and_then(|s| s.parse().ok())
+    let local = TUN_LOCAL
+        .get_or_init(|| {
+            std::env::var("DODO_TUN_LOCAL")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
         .unwrap_or_else(|| Ipv4Addr::new(10, 8, 0, 2));
     let oct = local.octets();
     v.octets()[0] == oct[0] && v.octets()[1] == oct[1] && v.octets()[2] == oct[2]

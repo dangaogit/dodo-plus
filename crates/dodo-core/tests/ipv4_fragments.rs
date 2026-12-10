@@ -70,8 +70,9 @@ fn overlap_poison_and_timeout_release_slots() {
     let mut r = Reassembler::new();
     let now = Instant::now();
     let first = fragment(&packet(), 0, 16, true);
+    let overlapping = fragment(&packet(), 8, 16, true);
     assert!(r.push(&first, now).is_none());
-    assert!(r.push(&first, now).is_none());
+    assert!(r.push(&overlapping, now).is_none());
     assert!(r.push(&fragment(&packet(), 16, 32, false), now).is_none());
     assert_eq!(r.stats().dropped, 1);
     r.expire(now + Duration::from_secs(3));
@@ -80,6 +81,22 @@ fn overlap_poison_and_timeout_release_slots() {
     r.push(&first, later);
     r.expire(later + Duration::from_secs(3));
     assert_eq!(r.stats().timeout, 1);
+    assert_eq!(r.buffered_bytes(), 0);
+}
+
+#[test]
+fn exact_duplicate_fragment_is_ignored_without_poisoning() {
+    let full = packet();
+    let first = fragment(&full, 0, 16, true);
+    let tail = fragment(&full, 16, 32, false);
+    let mut r = Reassembler::new();
+    let now = Instant::now();
+    assert!(r.push(&first, now).is_none());
+    assert!(r.push(&first, now).is_none());
+    let joined = r.push(&tail, now).expect("duplicate must not poison slot");
+    assert_eq!(dodo_core::parse_udp_v4(&joined).unwrap().payload, vec![7; 40]);
+    assert_eq!(r.stats().dropped, 0);
+    assert_eq!(r.stats().reassembled, 1);
     assert_eq!(r.buffered_bytes(), 0);
 }
 

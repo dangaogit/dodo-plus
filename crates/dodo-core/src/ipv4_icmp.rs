@@ -72,6 +72,9 @@ pub struct IcmpEchoV4Packet {
 
 /// Parse IPv4 packet carrying ICMP Echo Request or Reply.
 pub fn parse_icmp_echo_v4(ip_packet: &[u8]) -> Result<IcmpEchoV4Packet, PacketError> {
+    if crate::ipv4_frag::ipv4_frag(ip_packet).is_some() {
+        return Err(PacketError::Fragment);
+    }
     if ip_packet.len() < IPV4_MIN_HEADER + ICMP_HEADER {
         return Err(PacketError::Truncated);
     }
@@ -99,6 +102,9 @@ pub fn parse_icmp_echo_v4(ip_packet: &[u8]) -> Result<IcmpEchoV4Packet, PacketEr
     let icmp_type = icmp[0];
     if icmp_type != ICMP_ECHO_REQUEST && icmp_type != ICMP_ECHO_REPLY {
         return Err(PacketError::NotIcmp);
+    }
+    if internet_checksum(icmp) != 0 {
+        return Err(PacketError::BadHeader);
     }
     let code = icmp[1];
     let identifier = u16::from_be_bytes([icmp[4], icmp[5]]);
@@ -212,5 +218,25 @@ mod tests {
         fake[8] = 64;
         fake[9] = 17; // UDP
         assert!(echo_reply_v4(&fake).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_fragmented_and_bad_checksum_icmp() {
+        let req = IcmpEchoV4Packet {
+            src: Ipv4Addr::new(10, 0, 0, 2),
+            dst: Ipv4Addr::new(1, 2, 3, 4),
+            icmp_type: ICMP_ECHO_REQUEST,
+            code: 0,
+            identifier: 1,
+            sequence: 1,
+            payload: b"ping".to_vec(),
+        };
+        let mut bad_sum = build_icmp_echo_v4(&req).unwrap();
+        bad_sum[22] ^= 0xff;
+        assert_eq!(parse_icmp_echo_v4(&bad_sum), Err(PacketError::BadHeader));
+
+        let mut frag = build_icmp_echo_v4(&req).unwrap();
+        frag[6] = 0x20; // MF=1
+        assert_eq!(parse_icmp_echo_v4(&frag), Err(PacketError::Fragment));
     }
 }

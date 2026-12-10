@@ -14,7 +14,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::UdpSocket;
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -141,7 +141,7 @@ impl ClientSupervisor {
             self.shutdown();
         }
 
-        if unix_sock_connectable(&self.sock_path) {
+        if control_sock_connectable(&self.sock_path) {
             return Ok(());
         }
 
@@ -219,7 +219,21 @@ impl ClientSupervisor {
     }
 
     fn spawn_client(&mut self, bin: &Path, helper_sock: &str) -> Result<(), String> {
-        if self.sock_path.exists() {
+        let euid = unsafe { libc::geteuid() } as u32;
+        if let Ok(meta) = fs::symlink_metadata(&self.sock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink at control socket {}",
+                    self.sock_path.display()
+                ));
+            }
+            if meta.uid() != euid {
+                return Err(format!(
+                    "refusing control socket {} owned by uid {} (expected {euid})",
+                    self.sock_path.display(),
+                    meta.uid()
+                ));
+            }
             let _ = fs::remove_file(&self.sock_path);
         }
 
@@ -286,7 +300,7 @@ impl ClientSupervisor {
         // Wait up to 5s for the Unix control socket to accept connections.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if unix_sock_connectable(&self.sock_path) {
+            if control_sock_connectable(&self.sock_path) {
                 self.owned_child = Some(child);
                 self.spawned_helper_sock = Some(helper_sock.to_string());
                 return Ok(());
@@ -531,9 +545,26 @@ fn run_privileged_bash(args: &[String]) -> Result<(bool, String), String> {
 fn save_install_report(report: &str) {
     let path = state_dir().join("diagnostics").join("privileged-install.log");
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if fs::create_dir_all(parent).is_ok() {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
-    let _ = fs::write(path, report.as_bytes());
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return;
+    }
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        let _ = f.write_all(report.as_bytes());
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
 }
 
 pub(crate) fn state_dir() -> PathBuf {
@@ -549,26 +580,44 @@ pub(crate) fn state_dir() -> PathBuf {
 fn open_log_pair(path: &Path) -> Option<(fs::File, fs::File)> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok()?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return None;
     }
     let out = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .ok()?;
+    let meta = out.metadata().ok()?;
+    let euid = unsafe { libc::geteuid() } as u32;
+    if !meta.is_file() || meta.uid() != euid {
+        return None;
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     let err = out.try_clone().ok()?;
     Some((out, err))
 }
 
 fn send_one_way(sock: &Path, line: &str) -> Result<(), String> {
-    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let mut stream = dodo_bridge::control::connect_same_uid(sock).map_err(|e| e.to_string())?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     stream
         .write_all(line.as_bytes())
         .map_err(|e| e.to_string())
 }
 
+pub fn control_sock_connectable(path: &Path) -> bool {
+    dodo_bridge::control::connect_same_uid(path).is_ok()
+}
+
 pub fn unix_sock_connectable(path: &Path) -> bool {
-    UnixStream::connect(path).is_ok()
+    dodo_bridge::control::connect_verified(path).is_ok()
 }
 
 pub fn dns_stub_reachable(host: &str, port: u16) -> bool {
@@ -672,6 +721,34 @@ mod tests {
 
         let found = BundledDaemons::from_contents_dir(&dir).expect("should discover bundle");
         assert!(found.stamp.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_log_pair_sets_strict_permissions_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("dodo-ui-log-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let logs = dir.join("logs");
+        let log_file = logs.join("dodo-client.log");
+
+        let pair = open_log_pair(&log_file).expect("open_log_pair");
+        drop(pair);
+        assert_eq!(
+            fs::metadata(&logs).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&log_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let target = dir.join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        let symlink_log = logs.join("symlink.log");
+        std::os::unix::fs::symlink(&target, &symlink_log).unwrap();
+        assert!(open_log_pair(&symlink_log).is_none());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

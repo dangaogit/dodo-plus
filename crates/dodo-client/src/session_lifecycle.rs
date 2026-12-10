@@ -370,6 +370,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
     } else {
         quic::STAGE_TIMEOUT
     };
+    quic::ensure_safe_client_tls(server, &tls)?;
     let (endpoint, conn) = quic::await_stage_for(handshake_budget, "handshake", server, async {
         if transport_mode == dodo_core::profile::TransportMode::TlsTcp {
             let name = sni

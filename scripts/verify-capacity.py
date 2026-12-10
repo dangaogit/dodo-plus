@@ -58,7 +58,7 @@ def main():
         tcp = f'tls_tcp:\n  listen: 127.0.0.1:{port}\n' if args.transport == 'tls_tcp' else ''
         profile.write_text(profile.read_text() + tcp)
         server = spawn(f'{name}-server', [str(args.bin_dir / 'dodo-server'), '--profile', str(profile),
-                                        '--max-clients', str(args.max_clients)],
+                                        '--allow-local-egress', '--max-clients', str(args.max_clients)],
                        {'RUST_LOG': 'warn,dodo_server=info'}, fd_limit=fd_limit)
         # The client control socket can start before the server finishes TLS
         # setup. Wait for the post-bind readiness log, without consuming a

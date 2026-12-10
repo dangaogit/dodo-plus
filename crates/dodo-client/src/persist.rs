@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -91,7 +91,10 @@ pub fn write_prefs(prefs: &ClientPrefs) -> Result<()> {
 }
 
 pub fn ensure_state_dir() -> Result<()> {
-    fs::create_dir_all(state_dir()).context("create DODO state dir")?;
+    let dir = state_dir();
+    fs::create_dir_all(&dir).context("create DODO state dir")?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .context("chmod 0700 DODO state dir")?;
     Ok(())
 }
 
@@ -177,14 +180,25 @@ pub fn load_profile_if_present() -> Result<Option<(PathBuf, String)>> {
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let tmp = path.with_extension("tmp");
+    if let Ok(meta) = fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            anyhow::bail!("refusing symlink or non-regular temp file {}", tmp.display());
+        }
+    }
     {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
             .with_context(|| format!("open {}", tmp.display()))?;
+        let meta = f.metadata()?;
+        let euid = unsafe { libc::geteuid() } as u32;
+        if !meta.is_file() || meta.uid() != euid {
+            anyhow::bail!("unexpected owner on temp file {}", tmp.display());
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
     }

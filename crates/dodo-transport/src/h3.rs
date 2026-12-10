@@ -19,6 +19,8 @@ pub struct H3Session {
     driver: tokio::task::AbortHandle,
     authority: String,
     datagrams: Arc<Datagrams>,
+    pub(crate) authenticated: Arc<AtomicBool>,
+    preauth_unmatched: Arc<AtomicUsize>,
 }
 type SettingsObserver =
     h3_datagram::datagram_handler::DatagramSender<h3_quinn::datagram::SendDatagramHandler, Bytes>;
@@ -162,8 +164,8 @@ impl Drop for H3Session {
 }
 
 /// Future website fallback seam; request validation and unmatched stages share it.
-pub fn on_unmatched_request(_request: &http::Request<()>) -> http::Response<()> {
-    http::Response::builder().status(404).body(()).unwrap()
+pub fn on_unmatched_request(request: &http::Request<()>) -> (http::Response<()>, Bytes) {
+    super::not_found_response(request)
 }
 
 const UDP_PROTECTION: http::HeaderName = http::HeaderName::from_static("dodo-udp-protection");
@@ -196,6 +198,11 @@ fn request_kind(request: &http::Request<()>) -> Option<StreamKind> {
             .get("content-type")
             .and_then(|h| h.to_str().ok())
             == Some("application/octet-stream")
+        && request
+            .headers()
+            .get("x-dodo-close")
+            .and_then(|h| h.to_str().ok())
+            == Some("reason-v1")
     {
         return request
             .uri()
@@ -234,6 +241,8 @@ pub async fn connect_h3(quic: quinn::Connection, authority: String) -> Result<Co
         driver: task.abort_handle(),
         authority,
         datagrams,
+        authenticated: Arc::new(AtomicBool::new(false)),
+        preauth_unmatched: Arc::new(AtomicUsize::new(0)),
     })))
 }
 
@@ -254,6 +263,11 @@ pub async fn accept_h3(quic: quinn::Connection, limits: Limits) -> Result<Connec
         runtime: tokio::runtime::Handle::current(),
         stats: DatagramCounters::default(),
     });
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let preauth_unmatched = Arc::new(AtomicUsize::new(0));
+    let driver_authenticated = authenticated.clone();
+    let driver_preauth_unmatched = preauth_unmatched.clone();
+    let driver_quic = quic.clone();
     let task = tokio::spawn(async move {
         // Header resolution is independent of the control/QPACK driver. Slow
         // request headers cannot stop SETTINGS or other requests from progressing.
@@ -265,10 +279,20 @@ pub async fn accept_h3(quic: quinn::Connection, limits: Limits) -> Result<Connec
                     let Ok(Some(resolver)) = request else { break };
                     if requests.len() >= capacity { drop(resolver); continue; }
                     let tx = tx.clone();
+                    let authenticated = driver_authenticated.clone();
+                    let preauth_unmatched = driver_preauth_unmatched.clone();
+                    let quic = driver_quic.clone();
                     requests.spawn(async move {
                         let _ = tokio::time::timeout(Duration::from_secs(8), async {
                             let Ok((request, mut stream)) = resolver.resolve_request().await else { return };
                             if let Some((headers, body)) = super::home_response(&request) {
+                                if !authenticated.load(Ordering::Acquire)
+                                    && preauth_unmatched.fetch_add(1, Ordering::Relaxed)
+                                        >= super::MAX_PREAUTH_UNMATCHED_REQUESTS
+                                {
+                                    quic.close(0x100u32.into(), b"");
+                                    return;
+                                }
                                 if stream.send_response(headers).await.is_ok() {
                                     if !body.is_empty() {
                                         let _ = stream.send_data(body).await;
@@ -279,8 +303,20 @@ pub async fn accept_h3(quic: quinn::Connection, limits: Limits) -> Result<Connec
                             }
                             let kind = request_kind(&request);
                             if kind.is_none() || kind == Some(StreamKind::Pool) {
-                                let _ = stream.send_response(on_unmatched_request(&request)).await;
-                                let _ = stream.finish().await;
+                                if !authenticated.load(Ordering::Acquire)
+                                    && preauth_unmatched.fetch_add(1, Ordering::Relaxed)
+                                        >= super::MAX_PREAUTH_UNMATCHED_REQUESTS
+                                {
+                                    quic.close(0x100u32.into(), b"");
+                                    return;
+                                }
+                                let (headers, body) = on_unmatched_request(&request);
+                                if stream.send_response(headers).await.is_ok() {
+                                    if !body.is_empty() {
+                                        let _ = stream.send_data(body).await;
+                                    }
+                                    let _ = stream.finish().await;
+                                }
                                 return;
                             }
                             if let Err(e) = tx.try_send((request, stream)) {
@@ -300,6 +336,8 @@ pub async fn accept_h3(quic: quinn::Connection, limits: Limits) -> Result<Connec
         driver: task.abort_handle(),
         authority: String::new(),
         datagrams,
+        authenticated,
+        preauth_unmatched,
     })))
 }
 
@@ -504,6 +542,7 @@ impl H3Session {
                 .method("POST")
                 .uri(format!("https://{}/dodo/v1/tcp?dst={dst}", self.authority))
                 .header("content-type", "application/octet-stream")
+                .header("x-dodo-close", "reason-v1")
                 .body(())?,
             _ => kind.request(&self.authority)?,
         };
@@ -553,8 +592,19 @@ impl H3Session {
             };
             let kind = request_kind(&request).context("invalid request")?;
             if !kind.allowed_at(expected) {
+                if !self.authenticated.load(Ordering::Acquire)
+                    && self.preauth_unmatched.fetch_add(1, Ordering::Relaxed)
+                        >= super::MAX_PREAUTH_UNMATCHED_REQUESTS
+                {
+                    self.quic.close(0x100u32.into(), b"");
+                    bail!("too many unmatched pre-auth requests");
+                }
+                let (headers, body) = on_unmatched_request(&request);
                 tokio::time::timeout(Duration::from_secs(8), async {
-                    stream.send_response(on_unmatched_request(&request)).await?;
+                    stream.send_response(headers).await?;
+                    if !body.is_empty() {
+                        stream.send_data(body).await?;
+                    }
                     stream.finish().await
                 })
                 .await??;

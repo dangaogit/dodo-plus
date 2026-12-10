@@ -88,7 +88,7 @@ def main():
         }
         sp = root / 'server.json'
         sp.write_text(json.dumps(server_profile))
-        server = spawn('server', [args.bin_dir / 'dodo-server', '--profile', sp, '--admin-sock', root / 'admin.sock'])
+        server = spawn('server', [args.bin_dir / 'dodo-server', '--profile', sp, '--allow-local-egress', '--admin-sock', root / 'admin.sock'])
         wait_socket(root / 'admin.sock', server)
         profile = {
             'kind': 'client', 'remote': f'127.0.0.1:{udp_port}',

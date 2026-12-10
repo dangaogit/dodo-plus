@@ -11,6 +11,8 @@ TCP_ECHO_PORT=23457
 SERVER_PID=""
 CLIENT_PID=""
 ECHO_PID=""
+STATE_DIR="$(mktemp -d)"
+export DODO_STATE_DIR="${STATE_DIR}"
 
 cleanup() {
   for pid in "${CLIENT_PID}" "${SERVER_PID}" "${ECHO_PID}"; do
@@ -20,6 +22,7 @@ cleanup() {
     fi
   done
   rm -f "${CONTROL_SOCK}"
+  rm -rf "${STATE_DIR}"
 }
 trap cleanup EXIT
 
@@ -52,13 +55,13 @@ PY
 ECHO_PID=$!
 
 rm -f "${CONTROL_SOCK}"
-./target/debug/dodo-server --listen "${QUIC_ADDR}" --datapath udp \
+./target/debug/dodo-server --listen "${QUIC_ADDR}" --datapath udp --allow-local-egress \
   >/tmp/dodo-server-p11-verify.log 2>&1 &
 SERVER_PID=$!
 
 ready=0
 for _ in $(seq 1 40); do
-  if cargo run -q -p dodo-client -- --ping --server "${QUIC_ADDR}" >/dev/null 2>&1; then
+  if ./target/debug/dodo-client --ping --server "${QUIC_ADDR}" >/dev/null 2>&1; then
     ready=1
     break
   fi

@@ -56,7 +56,7 @@ def main():
         address = f'127.0.0.1:{s.getsockname()[1]}'
     try:
         server = spawn('server', ['dodo-server', '--listen', address, '--require-session',
-            '--max-clients', '32', '--admin-sock', root / 'admin.sock'])
+            '--dev-allow-any-token', '--max-clients', '32', '--admin-sock', root / 'admin.sock'])
         ready(root / 'admin.sock', server)
         controls = []
         for n in range(32):

@@ -144,10 +144,11 @@ See upstream docs: \`docs/prod-tls.md\`, \`docs/production-server.md\`.
 On a build host / the server (with \`dodo-server\` binary):
 
 \`\`\`bash
-dodo-server --profile /etc/dodo-plus/server.yaml \\
-  --add-user --username alice --password 'secret' \\
+DODO_PASSWORD='change-me-strong-password' dodo-server --profile /etc/dodo-plus/server.yaml \\
+  --add-user --username alice \\
   --issue-client-profile --remote vpn.example.com:443 \\
   --ca /etc/dodo-plus/certs/ca.crt -o alice.dodo.yaml
+chmod 0600 alice.dodo.yaml
 \`\`\`
 
 Ship \`alice.dodo.yaml\` to the user; App → Import profile → Login → Connect.

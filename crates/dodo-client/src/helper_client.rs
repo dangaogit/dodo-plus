@@ -10,7 +10,7 @@ use dodo_bridge::helper::{HelperRequest, HelperResponse};
 /// Receive a benchmark socket without invoking the privileged helper.
 pub async fn receive_mock_tun(path: PathBuf) -> Result<OwnedFd> {
     tokio::task::spawn_blocking(move || {
-        let stream = std::os::unix::net::UnixStream::connect(&path)
+        let stream = dodo_bridge::control::connect_verified(&path)
             .with_context(|| format!("connect mock TUN {}", path.display()))?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
         dodo_helper::recv_fd(&stream).context("receive mock TUN fd")

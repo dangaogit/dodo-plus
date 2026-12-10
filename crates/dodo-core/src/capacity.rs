@@ -13,6 +13,8 @@ pub const MAX_PROXY_FLOWS: u32 = MAX_BIDI - CONTROL_STREAMS;
 /// bounded DNS transaction state. Kernel/autotuning costs use the separate
 /// unallocated half of RAM; this is an admission model, not an RSS guarantee.
 pub const OUTBOUND_SOCKET_BYTES: u64 = MIB;
+/// Realistic per-UDP-NAT-socket reservation (no 512 KiB smoltcp TCP buffers).
+pub const UDP_SOCKET_BYTES: u64 = 128 * 1024;
 /// CONNECT's two 16 KiB splice buffers plus task/adapter state. Transport
 /// receive/send windows are already reserved at the physical connection level.
 pub const CONNECT_FLOW_BYTES: u64 = 64 * 1024;

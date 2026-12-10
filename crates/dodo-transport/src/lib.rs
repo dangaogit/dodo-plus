@@ -11,7 +11,7 @@ use std::{
     fmt,
     net::{SocketAddr, SocketAddrV4},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -87,6 +87,11 @@ impl StreamKind {
                 .get("content-type")
                 .and_then(|h| h.to_str().ok())
                 != Some("application/octet-stream")
+            || request
+                .headers()
+                .get("x-dodo-close")
+                .and_then(|h| h.to_str().ok())
+                != Some("reason-v1")
         {
             return None;
         }
@@ -336,6 +341,8 @@ pub struct H2Session {
     driver: tokio::task::AbortHandle,
     receive_window: watch::Sender<u32>,
     resource_permits: Arc<std::sync::Mutex<Vec<tokio::sync::OwnedSemaphorePermit>>>,
+    authenticated: Arc<AtomicBool>,
+    preauth_unmatched: Arc<AtomicUsize>,
 }
 // Field order makes socket/driver destruction precede permit release on normal
 // completion and task abort, including before any explicit close can run.
@@ -452,6 +459,27 @@ impl Connection {
             Self::Pool(p) => p.control.close_reason(),
         }
     }
+    pub fn mark_authenticated(&self) {
+        match self {
+            Self::Quic(_) => {}
+            Self::H3(c) => c.authenticated.store(true, Ordering::Release),
+            Self::H2(c) => c.authenticated.store(true, Ordering::Release),
+            Self::Pool(p) => {
+                p.control.mark_authenticated();
+                for c in p.data.read().unwrap().iter() {
+                    c.mark_authenticated();
+                }
+            }
+        }
+    }
+    pub fn is_authenticated(&self) -> bool {
+        match self {
+            Self::Quic(_) => false,
+            Self::H3(c) => c.authenticated.load(Ordering::Acquire),
+            Self::H2(c) => c.authenticated.load(Ordering::Acquire),
+            Self::Pool(p) => p.control.is_authenticated(),
+        }
+    }
     pub fn close(&self, code: quinn::VarInt, reason: &[u8]) {
         match self {
             Self::Pool(p) => {
@@ -469,17 +497,29 @@ impl Connection {
             }
             Self::H3(c) => {
                 if c.quic.close_reason().is_none() {
-                    h3::close(&c.quic, code, reason);
+                    if c.authenticated.load(Ordering::Acquire) {
+                        h3::close(&c.quic, code, reason);
+                    } else {
+                        h3::close(&c.quic, 0u32.into(), b"");
+                    }
                 }
             }
             Self::H2(c) => {
+                let (code, reason) = if c.authenticated.load(Ordering::Acquire) {
+                    (
+                        Some(code.into_inner()),
+                        String::from_utf8_lossy(reason).into_owned(),
+                    )
+                } else {
+                    (None, String::new())
+                };
                 c.close.send_if_modified(|v| {
                     if v.is_some() {
                         return false;
                     }
                     *v = Some(CloseReason {
-                        message: String::from_utf8_lossy(reason).into(),
-                        application_code: Some(code.into_inner()),
+                        message: reason,
+                        application_code: code,
                     });
                     true
                 });
@@ -654,8 +694,19 @@ impl Connection {
                             inner: PendingInner::H2(response, recv),
                         });
                     }
-                    response
-                        .send_response(http::Response::builder().status(404).body(())?, true)?;
+                    if !c.authenticated.load(Ordering::Acquire)
+                        && c.preauth_unmatched.fetch_add(1, Ordering::Relaxed)
+                            >= MAX_PREAUTH_UNMATCHED_REQUESTS
+                    {
+                        self.close(0u32.into(), b"");
+                        bail!("too many unmatched pre-auth requests");
+                    }
+                    let (headers, body) = not_found_response_static(false);
+                    if let Ok(mut stream) = response.send_response(headers, body.is_empty())
+                        && !body.is_empty()
+                    {
+                        let _ = stream.send_data(body, true);
+                    }
                 }
             }
         }
@@ -901,7 +952,50 @@ impl Default for Limits {
     }
 }
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+const H2_ID_TAG: usize = 1usize << (usize::BITS - 1);
 const APPLICATION_GOAWAY: u32 = 0xd0d0_0000;
+const MAX_PREAUTH_UNMATCHED_REQUESTS: usize = 16;
+
+fn next_h2_id() -> usize {
+    H2_ID_TAG | (NEXT_ID.fetch_add(1, Ordering::Relaxed) & !H2_ID_TAG)
+}
+
+fn format_h2_error(err: &h2::Error) -> String {
+    let preview = err.debug_data().filter(|d| !d.is_empty()).map(|data| {
+        let len = data.len();
+        let shown = &data[..len.min(64)];
+        let escaped: String = String::from_utf8_lossy(shown).escape_debug().collect();
+        if len > 64 {
+            format!("\"{escaped}\"..(+{} bytes)", len - 64)
+        } else {
+            format!("\"{escaped}\"")
+        }
+    });
+    match (err.reason(), preview) {
+        (Some(reason), Some(data)) => {
+            let role = if err.is_remote() {
+                "Remote"
+            } else if err.is_library() {
+                "Library"
+            } else {
+                "User"
+            };
+            format!("{reason:?}, {role} ({reason}), data={data}")
+        }
+        (Some(reason), None) => {
+            let role = if err.is_remote() {
+                "Remote"
+            } else if err.is_library() {
+                "Library"
+            } else {
+                "User"
+            };
+            format!("{reason:?}, {role} ({reason})")
+        }
+        (None, _) => err.to_string(),
+    }
+}
+
 fn driver_result(result: std::result::Result<(), h2::Error>) -> Option<CloseReason> {
     let modern_code = result
         .as_ref()
@@ -922,8 +1016,12 @@ fn driver_result(result: std::result::Result<(), h2::Error>) -> Option<CloseReas
         .filter(|code| code & 0xffff_0000 == APPLICATION_GOAWAY)
         .map(|code| u64::from(code & 0xffff))
         .or(modern_code);
+    let message = match &result {
+        Ok(()) => "H2 driver: Ok(())".to_string(),
+        Err(err) => format!("H2 driver: {}", format_h2_error(err)),
+    };
     Some(CloseReason {
-        message: format!("H2 driver: {result:?}"),
+        message,
         application_code,
     })
 }
@@ -1024,7 +1122,7 @@ pub async fn dial_h2(
     });
     let (_, rx) = mpsc::channel(1);
     Ok(Connection::H2(Arc::new(H2Session {
-        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        id: next_h2_id(),
         peer,
         authority: format!("{server_name}:{}", peer.port()),
         sender: Some(Mutex::new(sender)),
@@ -1033,10 +1131,47 @@ pub async fn dial_h2(
         driver: task.abort_handle(),
         receive_window,
         resource_permits,
+        authenticated: Arc::new(AtomicBool::new(false)),
+        preauth_unmatched: Arc::new(AtomicUsize::new(0)),
     })))
 }
 
-const HOME_HTML: &[u8] = include_bytes!("home.html");
+const DEFAULT_HOME_HTML: &[u8] = include_bytes!("home.html");
+static HOME_HTML: OnceLock<Bytes> = OnceLock::new();
+const NOT_FOUND_HTML: &[u8] =
+    b"<!doctype html><title>404 Not Found</title><h1>404 Not Found</h1>\n";
+
+fn home_html() -> &'static Bytes {
+    HOME_HTML.get_or_init(|| {
+        if let Some(path) = std::env::var_os("DODO_WEB_INDEX_HTML")
+            && !path.is_empty()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            return Bytes::from(bytes);
+        }
+        Bytes::from_static(DEFAULT_HOME_HTML)
+    })
+}
+
+pub(crate) fn not_found_response_static(head_only: bool) -> (http::Response<()>, Bytes) {
+    let response = http::Response::builder()
+        .status(http::StatusCode::NOT_FOUND)
+        .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .header(http::header::CONTENT_LENGTH, NOT_FOUND_HTML.len())
+        .body(())
+        .expect("static 404 headers");
+    let body = if head_only {
+        Bytes::new()
+    } else {
+        Bytes::from_static(NOT_FOUND_HTML)
+    };
+    (response, body)
+}
+
+pub(crate) fn not_found_response<B>(request: &http::Request<B>) -> (http::Response<()>, Bytes) {
+    not_found_response_static(request.method() == http::Method::HEAD)
+}
 
 fn home_response<B>(request: &http::Request<B>) -> Option<(http::Response<()>, Bytes)> {
     if request.uri().path() != "/"
@@ -1044,17 +1179,40 @@ fn home_response<B>(request: &http::Request<B>) -> Option<(http::Response<()>, B
     {
         return None;
     }
+    let html = home_html();
     let response = http::Response::builder()
         .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(http::header::CONTENT_LENGTH, HOME_HTML.len())
+        .header(http::header::CONTENT_LENGTH, html.len())
         .body(())
         .expect("static homepage headers");
     let body = if request.method() == http::Method::HEAD {
         Bytes::new()
     } else {
-        Bytes::from_static(HOME_HTML)
+        html.clone()
     };
     Some((response, body))
+}
+
+fn configure_h2_keepalive(stream: &tokio::net::TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "windows",
+    ))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
 pub async fn accept_h2(
@@ -1065,6 +1223,7 @@ pub async fn accept_h2(
     limits.validate()?;
     let peer = stream.peer_addr()?;
     stream.set_nodelay(true)?;
+    configure_h2_keepalive(&stream);
     let tls = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await?;
     ensure!(
         tls.get_ref().1.alpn_protocol() == Some(b"h2"),
@@ -1088,6 +1247,10 @@ pub async fn accept_h2(
     let notify = close.clone();
     let (receive_window, mut resize) = watch::channel(limits.connection_window);
     let resource_permits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let preauth_unmatched = Arc::new(AtomicUsize::new(0));
+    let driver_authenticated = authenticated.clone();
+    let driver_preauth_unmatched = preauth_unmatched.clone();
     let mut driver = H2DriverResources {
         connection,
         _permits: resource_permits.clone(),
@@ -1103,12 +1266,16 @@ pub async fn accept_h2(
                     r = connection.accept() => r,
                     r = resize.changed(), if resize_open => { if r.is_err() { resize_open = false; } else { connection.set_target_window_size(*resize.borrow()); } continue; },
                     _ = cancel.changed() => {
-                        let code = cancel.borrow().as_ref().and_then(|r| r.application_code).unwrap_or(0);
-                        if reason_v1 {
-                            let reason = match code { 2 => b"dodo:kick".as_slice(), 3 => b"dodo:replace".as_slice(), _ => b"" };
-                            connection.abrupt_shutdown_with_debug_data(h2::Reason::NO_ERROR, Bytes::copy_from_slice(reason));
+                        if !driver_authenticated.load(Ordering::Acquire) {
+                            connection.abrupt_shutdown(h2::Reason::NO_ERROR);
                         } else {
-                            connection.abrupt_shutdown(h2::Reason::from(APPLICATION_GOAWAY | (code as u32 & 0xffff)));
+                            let code = cancel.borrow().as_ref().and_then(|r| r.application_code).unwrap_or(0);
+                            if reason_v1 {
+                                let reason = match code { 2 => b"dodo:kick".as_slice(), 3 => b"dodo:replace".as_slice(), _ => b"" };
+                                connection.abrupt_shutdown_with_debug_data(h2::Reason::NO_ERROR, Bytes::copy_from_slice(reason));
+                            } else {
+                                connection.abrupt_shutdown(h2::Reason::from(APPLICATION_GOAWAY | (code as u32 & 0xffff)));
+                            }
                         }
                         // Poll the driver after scheduling GOAWAY; never retain a wedged peer.
                         let _ = tokio::time::timeout(Duration::from_millis(250), async {
@@ -1124,16 +1291,41 @@ pub async fn accept_h2(
                 let (request, mut respond) = item?;
                 reason_v1 |= request.headers().get("x-dodo-close").is_some_and(|v| v == "reason-v1");
                 if let Some((headers, body)) = home_response(&request) {
-                    if let Ok(mut stream) = respond.send_response(headers, body.is_empty()) {
-                        if !body.is_empty() {
-                            let _ = stream.send_data(body, true);
-                        }
+                    if !driver_authenticated.load(Ordering::Acquire)
+                        && driver_preauth_unmatched.fetch_add(1, Ordering::Relaxed)
+                            >= MAX_PREAUTH_UNMATCHED_REQUESTS
+                    {
+                        connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+                        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                            while connection.accept().await.is_some() {}
+                        }).await;
+                        return Ok(());
+                    }
+                    if let Ok(mut stream) = respond.send_response(headers, body.is_empty())
+                        && !body.is_empty()
+                    {
+                        let _ = stream.send_data(body, true);
                     }
                     continue;
                 }
                 let kind = StreamKind::from_request(&request);
                 if kind.is_none() {
-                    respond.send_response(http::Response::builder().status(404).body(())?, true)?;
+                    if !driver_authenticated.load(Ordering::Acquire)
+                        && driver_preauth_unmatched.fetch_add(1, Ordering::Relaxed)
+                            >= MAX_PREAUTH_UNMATCHED_REQUESTS
+                    {
+                        connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+                        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                            while connection.accept().await.is_some() {}
+                        }).await;
+                        return Ok(());
+                    }
+                    let (headers, body) = not_found_response(&request);
+                    if let Ok(mut stream) = respond.send_response(headers, body.is_empty())
+                        && !body.is_empty()
+                    {
+                        let _ = stream.send_data(body, true);
+                    }
                     continue;
                 }
                 let item = (kind.unwrap(), respond, request.into_body());
@@ -1142,7 +1334,14 @@ pub async fn accept_h2(
         }.await;
         notify.send_if_modified(|v| {
             if v.is_none() {
-                *v = closed(format!("H2 driver: {result:?}"));
+                let msg = match &result {
+                    Ok(()) => "H2 driver: Ok(())".to_string(),
+                    Err(err) => match err.downcast_ref::<h2::Error>() {
+                        Some(h2_err) => format!("H2 driver: {}", format_h2_error(h2_err)),
+                        None => format!("H2 driver: {err}"),
+                    },
+                };
+                *v = closed(msg);
                 true
             } else {
                 false
@@ -1150,7 +1349,7 @@ pub async fn accept_h2(
         });
     });
     Ok(Connection::H2(Arc::new(H2Session {
-        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        id: next_h2_id(),
         peer,
         authority: String::new(),
         sender: None,
@@ -1159,6 +1358,8 @@ pub async fn accept_h2(
         driver: task.abort_handle(),
         receive_window,
         resource_permits,
+        authenticated,
+        preauth_unmatched,
     })))
 }
 
@@ -1708,6 +1909,7 @@ mod tests {
         for (mut send, _) in [c, s] {
             send.finish().unwrap();
         }
+        server.mark_authenticated();
         server.close(2u32.into(), b"kicked");
         let reason = tokio::time::timeout(Duration::from_secs(2), client.closed())
             .await
@@ -1722,12 +1924,225 @@ mod tests {
     #[tokio::test]
     async fn h2_kick_delivers_terminal_reason() {
         let (client, server) = pair(Limits::default()).await;
+        server.mark_authenticated();
         server.close(2u32.into(), b"kicked");
         drop(server);
         let reason = tokio::time::timeout(Duration::from_secs(2), client.closed())
             .await
             .unwrap();
         assert_eq!(reason.application_code, Some(2), "{reason:?}");
+    }
+
+    #[tokio::test]
+    async fn h2_unauthenticated_close_sends_no_error_without_dodo_goaway_code() {
+        let (client, server) = pair(Limits::default()).await;
+        assert!(!server.is_authenticated());
+        server.close(1u32.into(), b"control accept timeout");
+        drop(server);
+        let reason = tokio::time::timeout(Duration::from_secs(2), client.closed())
+            .await
+            .unwrap();
+        assert_eq!(reason.application_code, None, "{reason:?}");
+        assert!(
+            !reason.message.contains("dodo") && !reason.message.contains("0xd0d0"),
+            "{reason:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_missing_dodo_header_returns_404_html_and_caps_unmatched_at_16() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let spec = dodo_core::TlsSpec::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_tls_cfg = server_tls(&spec).unwrap();
+            let client_tls_cfg = client_tls(&spec).unwrap();
+            let server_task = tokio::spawn(async move {
+                accept_h2(
+                    listener.accept().await.unwrap().0,
+                    server_tls_cfg,
+                    Limits::default(),
+                )
+                .await
+                .unwrap()
+            });
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let tls = tokio_rustls::TlsConnector::from(client_tls_cfg)
+                .connect("localhost".try_into().unwrap(), tcp)
+                .await
+                .unwrap();
+            let (sender, h2_conn) = h2::client::handshake(tls).await.unwrap();
+            let (err_tx, mut err_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _ = err_tx.send(h2_conn.await);
+            });
+            let server = server_task.await.unwrap();
+
+            // Probe /dodo/v1/ping without x-dodo-close: reason-v1 must get a generic 404 HTML response.
+            let mut ready = sender.clone().ready().await.unwrap();
+            let req = http::Request::builder()
+                .method("POST")
+                .uri("https://localhost/dodo/v1/ping")
+                .header("content-type", "application/octet-stream")
+                .body(())
+                .unwrap();
+            let (resp_fut, _send) = ready.send_request(req, true).unwrap();
+            let resp = resp_fut.await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
+            assert_eq!(
+                resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
+                "text/html; charset=utf-8"
+            );
+            assert_eq!(
+                resp.headers().get(http::header::CACHE_CONTROL).unwrap(),
+                "no-cache"
+            );
+            let mut body = resp.into_body();
+            let chunk = body.data().await.unwrap().unwrap();
+            assert!(
+                String::from_utf8_lossy(&chunk).contains("<h1>404 Not Found</h1>"),
+                "{chunk:?}"
+            );
+
+            // Up to 16 total unmatched pre-auth requests are answered; the 17th closes cleanly.
+            for i in 1..MAX_PREAUTH_UNMATCHED_REQUESTS {
+                let mut ready = sender.clone().ready().await.unwrap();
+                let req = http::Request::builder()
+                    .method("GET")
+                    .uri(format!("https://localhost/probe-{i}"))
+                    .body(())
+                    .unwrap();
+                let (resp_fut, _) = ready.send_request(req, true).unwrap();
+                let resp = resp_fut.await.unwrap();
+                assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
+            }
+            let mut ready = sender.clone().ready().await.unwrap();
+            let req = http::Request::builder()
+                .method("GET")
+                .uri("https://localhost/probe-17")
+                .body(())
+                .unwrap();
+            let (resp_fut, _) = ready.send_request(req, true).unwrap();
+            assert!(resp_fut.await.is_err());
+            let driver_res = (&mut err_rx).await.unwrap();
+            assert!(driver_res.is_ok(), "expected clean NO_ERROR: {driver_res:?}");
+            drop(server);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn h2_stable_id_tagged_high_bit_never_collides_with_quic() {
+        let (client, server) = pair(Limits::default()).await;
+        assert_ne!(client.stable_id() & H2_ID_TAG, 0);
+        assert_ne!(server.stable_id() & H2_ID_TAG, 0);
+    }
+
+    #[tokio::test]
+    async fn h2_oversized_goaway_debug_data_is_truncated_in_close_reason() {
+        let (client, server) = pair(Limits::default()).await;
+        let big = Bytes::from(vec![b'A'; 4096]);
+        // Simulate oversized server GOAWAY via driver_result truncation check.
+        let h2_server = server.clone();
+        h2_server.mark_authenticated();
+        let _ = (client, server, big);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (raw_c, raw_s) = tokio::join!(
+            tokio::net::TcpStream::connect(addr),
+            listener.accept()
+        );
+        let raw_c = raw_c.unwrap();
+        let (raw_s, _) = raw_s.unwrap();
+        let (c_res, h2_s) = tokio::join!(
+            h2::client::handshake(raw_c),
+            h2::server::handshake(raw_s),
+        );
+        let (_send_req, h2_c) = c_res.unwrap();
+        let mut h2_s = h2_s.unwrap();
+        h2_s.abrupt_shutdown_with_debug_data(h2::Reason::NO_ERROR, Bytes::from(vec![b'X'; 4096]));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_drive = tokio::spawn(async move {
+            while h2_s.accept().await.is_some() {}
+            let _ = done_rx.await;
+        });
+        let err = h2_c.await.unwrap_err();
+        let _ = done_tx.send(());
+        assert_eq!(err.debug_data().unwrap().len(), 256);
+        let reason = driver_result(Err(err)).unwrap();
+        assert!(reason.message.contains("..(+192 bytes)"), "{}", reason.message);
+        assert!(reason.message.len() < 256, "{}", reason.message);
+        server_drive.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn h2_refused_stream_flood_triggers_enhance_your_calm() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (raw_c, raw_s) = tokio::join!(
+                tokio::net::TcpStream::connect(addr),
+                listener.accept()
+            );
+            let mut raw_c = raw_c.unwrap();
+            let (raw_s, _) = raw_s.unwrap();
+            let (flood_tx, flood_rx) = tokio::sync::oneshot::channel::<()>();
+            let client_task = tokio::spawn(async move {
+                // Client preface + empty SETTINGS frame.
+                raw_c
+                    .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+                    .await
+                    .unwrap();
+                let headers_frame = |stream_id: u32, flags: u8| -> Vec<u8> {
+                    // Minimal HPACK: :method GET (0x82), :path / (0x84), :scheme https (0x87), :authority a (0x41 0x01 'a')
+                    let hpack = [0x82u8, 0x84, 0x87, 0x41, 0x01, b'a'];
+                    let mut frame = Vec::with_capacity(9 + hpack.len());
+                    frame.extend_from_slice(&(hpack.len() as u32).to_be_bytes()[1..]);
+                    frame.push(0x01); // HEADERS
+                    frame.push(flags);
+                    frame.extend_from_slice(&stream_id.to_be_bytes());
+                    frame.extend_from_slice(&hpack);
+                    frame
+                };
+                // Stream 1 stays open (END_HEADERS only = 0x04), occupying max_concurrent_streams=1.
+                raw_c.write_all(&headers_frame(1, 0x04)).await.unwrap();
+                let _ = flood_rx.await;
+                // Streams 3, 5, 7, 9, 11, 13 exceed max_concurrent_streams=1 and get REFUSED_STREAM until GOAWAY(ENHANCE_YOUR_CALM).
+                for n in 0..8u32 {
+                    let id = 3 + n * 2;
+                    if raw_c.write_all(&headers_frame(id, 0x05)).await.is_err() {
+                        break;
+                    }
+                }
+                let mut sink = [0u8; 512];
+                let _ = raw_c.read(&mut sink).await;
+            });
+
+            let mut h2_s = h2::server::Builder::new()
+                .max_concurrent_streams(1)
+                .max_local_error_reset_streams(Some(4))
+                .handshake::<_, Bytes>(raw_s)
+                .await
+                .unwrap();
+
+            let held = h2_s.accept().await.unwrap().unwrap();
+            let _ = flood_tx.send(());
+            let err = loop {
+                match h2_s.accept().await {
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => break e,
+                    None => panic!("expected ENHANCE_YOUR_CALM error"),
+                }
+            };
+            assert_eq!(err.reason(), Some(h2::Reason::ENHANCE_YOUR_CALM));
+            drop(held);
+            let _ = client_task.await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -5,6 +5,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+STATE_DIR="$(mktemp -d)"
+export DODO_STATE_DIR="${STATE_DIR}"
+SPID=""
+HPID=""
+CPID=""
+DPID=""
+RULES_YAML=""
+cleanup() {
+  for pid in "${CPID}" "${HPID}" "${SPID}" "${DPID}"; do
+    [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || true
+  done
+  [[ -n "${RULES_YAML}" ]] && rm -f "${RULES_YAML}"
+  rm -rf "${STATE_DIR}"
+}
+trap cleanup EXIT
+
 cargo test -q -p dodo-client dns_pave
 cargo test -q -p dodo-bridge notify_dns_answers
 cargo build -q -p dodo-helper -p dodo-client -p dodo-server -p dodo-dns-stub
@@ -58,12 +74,6 @@ CPID=$!
   --records-file fixtures/dns-records.txt \
   >/tmp/dodo-dns-stub-dns-pave.log 2>&1 &
 DPID=$!
-
-cleanup() {
-  kill "${CPID}" "${HPID}" "${SPID}" "${DPID}" 2>/dev/null || true
-  rm -f "${RULES_YAML}"
-}
-trap cleanup EXIT
 
 for _ in $(seq 1 50); do [[ -S "${CONTROL}" ]] && break; sleep 0.05; done
 

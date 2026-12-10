@@ -20,6 +20,7 @@ rm -f "${ADMIN}"
 ./target/debug/dodo-server \
   --listen "${LISTEN}" \
   --require-session \
+  --dev-allow-any-token \
   --admin-sock "${ADMIN}" \
   >/tmp/dodo-server-prod-verify.log 2>&1 &
 SPID=$!

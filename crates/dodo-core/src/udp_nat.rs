@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
@@ -25,6 +25,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{debug, warn};
 
+use crate::egress::EgressPolicy;
 use crate::fd_pressure::{self, process_fd_snapshot};
 #[cfg(test)]
 use crate::ipv4_udp::parse_udp_v4;
@@ -32,11 +33,13 @@ use crate::ipv4_udp::{UdpV4Packet, UdpView, build_udp_v4, view_udp_v4};
 use crate::lru::LruMap;
 
 const DEFAULT_MAX: usize = 4096;
+const DEFAULT_SESSION_MAX_SOCKETS: usize = 256;
 const PEERS_PER_BINDING: usize = 256;
 const DEFAULT_IDLE: Duration = Duration::from_secs(60);
 const DNS_PENDING_TTL: Duration = Duration::from_secs(5);
 const MAX_DNS_PENDING_PER_RESOLVER: usize = 128;
 const MAX_DNS_PENDING: usize = 4096;
+const MAX_DNS_SHARES: usize = 64;
 const MAX_SHARED_DNS_QUERY_LEN: usize = 512;
 /// Grace period for UDP replies already in flight when a tunnel input closes.
 pub const REPLY_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -207,6 +210,7 @@ pub struct UdpNat {
     memory_budget: Option<Arc<Semaphore>>,
     dns_pending_slots: Arc<Semaphore>,
     global_dns_pending_slots: Option<Arc<Semaphore>>,
+    egress_policy: EgressPolicy,
     next_generation: AtomicU64,
     idle: Duration,
 }
@@ -227,6 +231,7 @@ impl UdpNat {
             memory_budget: None,
             dns_pending_slots: Arc::new(Semaphore::new(MAX_DNS_PENDING)),
             global_dns_pending_slots: None,
+            egress_policy: EgressPolicy::client_direct(),
             next_generation: AtomicU64::new(1),
             idle: DEFAULT_IDLE,
         }
@@ -262,12 +267,27 @@ impl UdpNat {
         sweeper: &crate::sweep::SessionSweeper,
         memory_budget: Option<Arc<Semaphore>>,
     ) -> Arc<Self> {
-        let mut nat = Self::with_resource_budgets(reply_tx, socket_slots, dns_pending_slots);
+        let mut nat = Self::with_resource_budgets(reply_tx, socket_slots, dns_pending_slots)
+            .with_max_sockets(DEFAULT_SESSION_MAX_SOCKETS);
         nat.shared_sweeper = true;
         nat.memory_budget = memory_budget;
         let nat = Arc::new(nat);
         sweeper.register(&nat);
         nat
+    }
+
+    pub fn set_egress_policy(&mut self, policy: EgressPolicy) {
+        self.egress_policy = policy;
+    }
+
+    pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.egress_policy = policy;
+        self
+    }
+
+    pub fn with_max_sockets(mut self, max: usize) -> Self {
+        self.socket_slots = Arc::new(Semaphore::new(max));
+        self
     }
 
     /// Reject new sends and stop receivers after at most a short reply drain.
@@ -347,6 +367,12 @@ impl UdpNat {
             Ok(p) => p,
             Err(_) => return Ok(()),
         };
+        if !self
+            .egress_policy
+            .allows(SocketAddrV4::new(pkt.dst, pkt.dst_port))
+        {
+            return Ok(());
+        }
         let key = UdpFlowKey {
             src: pkt.src,
             sport: pkt.src_port,
@@ -392,8 +418,12 @@ impl UdpNat {
         };
         let dest = SocketAddr::from((pkt.dst, pkt.dst_port));
         if let Err(error) = self.send(&sock, cancel, &pkt.payload, dest).await {
-            warn!(%error, %dest, "udp nat send");
-            remove_flow(&self.flows, &key, generation).await;
+            if is_destination_send_error(&error) {
+                debug!(%error, %dest, "udp nat send ignored destination error");
+            } else {
+                warn!(%error, %dest, "udp nat send");
+                remove_flow(&self.flows, &key, generation).await;
+            }
         }
         Ok(())
     }
@@ -417,7 +447,7 @@ impl UdpNat {
         let memory_permit = if let Some(budget) = &self.memory_budget {
             match budget
                 .clone()
-                .try_acquire_many_owned((crate::capacity::OUTBOUND_SOCKET_BYTES / 1024) as u32)
+                .try_acquire_many_owned((crate::capacity::UDP_SOCKET_BYTES / 1024) as u32)
             {
                 Ok(permit) => Some(permit),
                 Err(_) => {
@@ -486,6 +516,12 @@ impl UdpNat {
     }
 
     async fn send_shared_dns(&self, key: UdpFlowKey, pkt: &UdpView<'_>) -> anyhow::Result<()> {
+        if !self
+            .egress_policy
+            .allows(SocketAddrV4::new(pkt.dst, pkt.dst_port))
+        {
+            return Ok(());
+        }
         self.ensure_sweeper();
         let Some(question) = shared_dns_question(&pkt.payload) else {
             return Ok(());
@@ -516,6 +552,9 @@ impl UdpNat {
                 {
                     return Ok(());
                 }
+            }
+            if !dns.contains_key(&dest_key) && dns.len() >= MAX_DNS_SHARES {
+                return Ok(());
             }
             let Ok(local_permit) = self.dns_pending_slots.clone().try_acquire_owned() else {
                 return Ok(());
@@ -670,6 +709,27 @@ async fn sweep_tables(
         .retain(|_, share| now.saturating_duration_since(share.flow.last.instant()) < idle);
     let mut receivers = receivers.lock().expect("UDP NAT receivers");
     while receivers.try_join_next().is_some() {}
+}
+
+fn is_destination_send_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) || matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EACCES
+                | libc::EPERM
+                | libc::EINVAL
+                | libc::EADDRNOTAVAIL
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+        )
+    )
 }
 
 enum BindOutcome {
@@ -2247,5 +2307,114 @@ mod tests {
         got[1] = (b.dst_port, dns_message_id(&b.payload).unwrap());
         got.sort();
         assert_eq!(got, [(40_001, 0x1111), (40_002, 0x2222)]);
+    }
+
+    #[tokio::test]
+    async fn server_egress_policy_blocks_ssrf_ordinary_and_dns() {
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let nat = UdpNat::new(tx).with_egress_policy(EgressPolicy::server_public_only());
+        for (dst, port, payload) in [
+            ("127.0.0.1", remote.local_addr().unwrap().port(), b"hi".to_vec()),
+            ("169.254.169.254", 80, b"imds".to_vec()),
+            ("10.0.0.1", 53, dns_query(1)),
+            ("0.0.0.1", 53, dns_query(2)),
+            ("1.1.1.1", 0, b"port0".to_vec()),
+        ] {
+            let pkt = build_udp_v4(&UdpV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: dst.parse().unwrap(),
+                src_port: 40_001,
+                dst_port: port,
+                payload,
+            })
+            .unwrap();
+            nat.handle_ip(&pkt).await.unwrap();
+        }
+        assert_eq!(nat.flow_count().await, 0);
+        assert_eq!(nat.dns_share_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn destination_send_error_preserves_active_binding() {
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+        ] {
+            assert!(is_destination_send_error(&io::Error::from(kind)));
+        }
+        assert!(!is_destination_send_error(&io::Error::from(
+            io::ErrorKind::BrokenPipe
+        )));
+
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let nat = UdpNat::new(tx);
+        nat.handle_ip(&request(&remote, 40_005, b"first"))
+            .await
+            .unwrap();
+        let mapped = mapped_addr(&remote).await;
+        // Send to an unreachable/reserved destination from the same (src, sport).
+        let bad_dst = build_udp_v4(&UdpV4Packet {
+            src: Ipv4Addr::new(10, 8, 0, 2),
+            dst: Ipv4Addr::new(240, 0, 0, 1),
+            src_port: 40_005,
+            dst_port: 443,
+            payload: b"bad".to_vec(),
+        })
+        .unwrap();
+        nat.handle_ip(&bad_dst).await.unwrap();
+        assert_eq!(nat.flow_count().await, 1);
+
+        remote.send_to(b"still-alive", mapped).await.unwrap();
+        let reply = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_udp_v4(&reply).unwrap().payload, b"still-alive");
+    }
+
+    #[tokio::test]
+    async fn max_sockets_and_dns_shares_caps_are_enforced() {
+        let (tx, _rx) = mpsc::channel(8);
+        let nat = UdpNat::new(tx).with_max_sockets(2);
+        for sport in 40_000..40_005 {
+            let pkt = build_udp_v4(&UdpV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: Ipv4Addr::new(127, 0, 0, 1),
+                src_port: sport,
+                dst_port: 55_000,
+                payload: b"x".to_vec(),
+            })
+            .unwrap();
+            nat.handle_ip(&pkt).await.unwrap();
+        }
+        assert_eq!(nat.flow_count().await, 2);
+
+        let (tx2, _rx2) = mpsc::channel(8);
+        let dns_nat = UdpNat::new(tx2);
+        for host in 1..=70u8 {
+            let pkt = build_udp_v4(&UdpV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: Ipv4Addr::new(127, 0, 0, 1),
+                src_port: 41_000,
+                dst_port: 53,
+                payload: dns_query(u16::from(host)),
+            })
+            .unwrap();
+            let mut parsed = parse_udp_v4(&pkt).unwrap();
+            parsed.dst = Ipv4Addr::new(198, 18, 0, host);
+            let key = UdpFlowKey {
+                src: parsed.src,
+                sport: parsed.src_port,
+                dst: parsed.dst,
+                dport: 53,
+            };
+            dns_nat.send_shared_dns(key, &parsed.as_view()).await.unwrap();
+        }
+        assert_eq!(dns_nat.dns_share_count().await, MAX_DNS_SHARES);
     }
 }

@@ -73,7 +73,8 @@ async fn verify_server_response(offer: Option<&str>, accepted: bool) -> Result<(
                 .method("POST")
                 .uri("https://localhost/dodo/v1/ip")
                 .header("content-type", "application/octet-stream")
-                .header("capsule-protocol", "?1");
+                .header("capsule-protocol", "?1")
+                .header("x-dodo-close", "reason-v1");
             if let Some(offer) = offer {
                 request = request.header(PROTECTION, offer);
             }

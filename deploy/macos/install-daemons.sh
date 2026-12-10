@@ -53,6 +53,18 @@ activate() {
     fi
     stage="validate bundled plist"
     plutil -lint "$definition"
+    stage="verify binary code signature"
+    if [[ "${DODO_REQUIRE_CODESIGN:-0}" == "1" ]]; then
+      codesign --verify --strict "$src"
+      if codesign -dv "$src" 2>&1 | grep -q '^Signature=adhoc$'; then
+        echo "error: adhoc signature rejected when DODO_REQUIRE_CODESIGN=1 ($src)" >&2
+        return 1
+      fi
+    elif cs_info=$(codesign -dv "$src" 2>&1); then
+      if ! printf '%s\n' "$cs_info" | grep -q '^Signature=adhoc$'; then
+        codesign --verify --strict "$src"
+      fi
+    fi
     stage="install binary and plist"
     install -d -m 0755 /Library/PrivilegedHelperTools
     install -m 0755 "$src" "$bin"
@@ -82,6 +94,18 @@ activate() {
     if launchctl print "$target" >/dev/null 2>&1; then return 1; fi
   fi
   stage="prepare endpoint"
+  local log_file="/var/log/dodo-plus-helper.log"
+  if [[ "$label" == app.dodoplus.dns-stub ]]; then
+    log_file="/var/log/dodo-plus-dns-stub.log"
+  fi
+  if [[ -L "$log_file" ]]; then
+    rm -f "$log_file"
+  fi
+  if [[ ! -e "$log_file" ]]; then
+    (umask 077 && : > "$log_file")
+  fi
+  chown root:wheel "$log_file"
+  chmod 0600 "$log_file"
   if [[ "$label" == app.dodoplus.helper ]]; then
     install -d -m 0755 /var/run/dodo-plus
     rm -f "$sock" "$sock.lock" "$sock.pid"

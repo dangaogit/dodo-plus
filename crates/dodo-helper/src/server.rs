@@ -1,9 +1,9 @@
 //! JSON-line helper protocol server over a Unix stream socket.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,8 @@ use crate::fdpass::send_fd;
 use crate::netcfg::{self, NetcfgState};
 
 const MOCK_TUN_NAME: &str = "mock0";
+const MAX_HELPER_REQUEST_LINE_BYTES: usize = 64 * 1024;
+const MAX_HELPER_RESPONSE_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct HelperSession {
@@ -83,7 +85,21 @@ pub fn run_server(cfg: ServerConfig) -> Result<()> {
         }
     };
 
-    if cfg.sock_path.exists() {
+    if let Ok(meta) = fs::symlink_metadata(&cfg.sock_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            bail!(
+                "refusing symlink or non-socket at helper sock {}",
+                cfg.sock_path.display()
+            );
+        }
+        let euid = unsafe { libc::geteuid() } as u32;
+        if meta.uid() != euid {
+            bail!(
+                "refusing to unlink helper sock {} owned by uid {} (expected {euid})",
+                cfg.sock_path.display(),
+                meta.uid()
+            );
+        }
         fs::remove_file(&cfg.sock_path)
             .with_context(|| format!("remove stale sock {}", cfg.sock_path.display()))?;
     }
@@ -96,12 +112,12 @@ pub fn run_server(cfg: ServerConfig) -> Result<()> {
     } else {
         cfg.sock_mode
     };
-    fs::set_permissions(&cfg.sock_path, fs::Permissions::from_mode(mode))
+    chmod_socket_no_follow(&cfg.sock_path, mode)
         .with_context(|| format!("chmod {}", cfg.sock_path.display()))?;
     // Root helper must re-own the sock to the userspace client owner.
     reown_helper_sock(&cfg.sock_path, cfg.reown_uid, cfg.reown_gid)?;
     // Re-apply mode after chown (some platforms reset bits).
-    fs::set_permissions(&cfg.sock_path, fs::Permissions::from_mode(mode))
+    chmod_socket_no_follow(&cfg.sock_path, mode)
         .with_context(|| format!("chmod after reown {}", cfg.sock_path.display()))?;
 
     info!(
@@ -124,14 +140,33 @@ pub fn run_server(cfg: ServerConfig) -> Result<()> {
     }
 
     // Client SIGKILL cannot call reset_netcfg. Reclaim Capture when the owner pid exits.
+    // Also resolve boot-before-GUI-login race: re-own root socket once console user logs in.
     {
         let netcfg_w = Arc::clone(&netcfg);
         let session_w = Arc::clone(&session);
+        let sock_watch = cfg.sock_path.clone();
+        let reown_uid = cfg.reown_uid;
+        let reown_gid = cfg.reown_gid;
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_millis(400));
                 if reclaim_if_owner_dead(&netcfg_w, &session_w) {
                     info!("reclaimed leftover capture after client death");
+                }
+                if unsafe { libc::geteuid() } == 0
+                    && reown_uid.is_none()
+                    && std::env::var_os("SUDO_UID").is_none()
+                    && let Ok(meta) = fs::symlink_metadata(&sock_watch)
+                    && !meta.file_type().is_symlink()
+                    && meta.file_type().is_socket()
+                    && meta.uid() == 0
+                    && let Some((uid, gid)) = console_user_ids()
+                {
+                    if let Err(e) = reown_helper_sock(&sock_watch, Some(uid), reown_gid.or(Some(gid))) {
+                        warn!(error = %e, "late console reown failed");
+                    } else if let Err(e) = chmod_socket_no_follow(&sock_watch, mode) {
+                        warn!(error = %e, "late console chmod failed");
+                    }
                 }
             }
         });
@@ -154,7 +189,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<()> {
 
     loop {
         let (stream, _) = listener.accept().context("accept")?;
-        if let Err(e) = authorize_stream(&stream, &cfg.allow_uids) {
+        if let Err(e) = authorize_stream(&stream, &cfg.allow_uids, cfg.mock_tun, cfg.reown_uid) {
             warn!(error = %e, "helper peer rejected");
             continue;
         }
@@ -205,14 +240,50 @@ fn remember_owner(session: &Mutex<HelperSession>, pid: Option<u32>) {
     }
 }
 
-fn authorize_stream(stream: &UnixStream, allow_uids: &[u32]) -> Result<()> {
-    if allow_uids.is_empty() {
+fn resolve_expected_owner_uid(reown_uid: Option<u32>) -> Option<u32> {
+    reown_uid
+        .or_else(|| std::env::var("SUDO_UID").ok().and_then(|s| s.parse().ok()))
+        .or_else(|| console_user_ids().map(|(u, _)| u))
+}
+
+fn authorize_peer_with(
+    cred: &crate::peercred::PeerCred,
+    allow_uids: &[u32],
+    mock_tun: bool,
+    euid: u32,
+    expected_owner_uid: Option<u32>,
+) -> Result<()> {
+    if !allow_uids.is_empty() {
+        crate::peercred::authorize(cred, allow_uids).map_err(|e| anyhow::anyhow!("{e}"))?;
         return Ok(());
     }
-    use std::os::fd::AsRawFd;
+    if !mock_tun && euid == 0 {
+        if cred.uid == 0 || Some(cred.uid) == expected_owner_uid {
+            return Ok(());
+        }
+        bail!(
+            "helper peer uid {} denied (expected root or owner {:?})",
+            cred.uid,
+            expected_owner_uid
+        );
+    }
+    if euid != 0 && cred.uid != euid && cred.uid != 0 {
+        bail!("helper peer uid {} denied (expected {} or 0)", cred.uid, euid);
+    }
+    Ok(())
+}
+
+fn authorize_stream(
+    stream: &UnixStream,
+    allow_uids: &[u32],
+    mock_tun: bool,
+    reown_uid: Option<u32>,
+) -> Result<()> {
+    let euid = unsafe { libc::geteuid() } as u32;
     let cred = crate::peercred::peer_cred_raw(stream.as_raw_fd())
         .map_err(|e| anyhow::anyhow!("peer cred: {e}"))?;
-    crate::peercred::authorize(&cred, allow_uids).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let expected_owner_uid = resolve_expected_owner_uid(reown_uid);
+    authorize_peer_with(&cred, allow_uids, mock_tun, euid, expected_owner_uid)?;
     info!(uid = cred.uid, gid = cred.gid, "helper peer authorized");
     Ok(())
 }
@@ -222,9 +293,25 @@ fn ensure_sock_parent(sock: &Path) -> Result<()> {
         if !parent.as_os_str().is_empty() && parent != Path::new("/") {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create helper sock parent {}", parent.display()))?;
+            if unsafe { libc::geteuid() } == 0 && parent == Path::new("/var/run/dodo-plus") {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+            }
         }
     }
     Ok(())
+}
+
+fn chmod_socket_no_follow(path: &Path, mode: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("lstat socket {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        bail!(
+            "refusing to chmod symlink or non-socket {}",
+            path.display()
+        );
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .with_context(|| format!("chmod {}", path.display()))
 }
 
 /// Owner of `/dev/console` (logged-in GUI user). Used by LaunchDaemon when
@@ -255,6 +342,15 @@ fn reown_helper_sock(path: &Path, reown_uid: Option<u32>, reown_gid: Option<u32>
         return Ok(());
     }
 
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("lstat socket before reown {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        bail!(
+            "refusing to reown symlink or non-socket {}",
+            path.display()
+        );
+    }
+
     let console = console_user_ids();
     let uid = reown_uid
         .or_else(|| std::env::var("SUDO_UID").ok().and_then(|s| s.parse().ok()))
@@ -273,12 +369,12 @@ fn reown_helper_sock(path: &Path, reown_uid: Option<u32>, reown_gid: Option<u32>
 
     let c_path = {
         use std::os::unix::ffi::OsStrExt;
-        std::ffi::CString::new(path.as_os_str().as_bytes()).context("sock path for chown")?
+        std::ffi::CString::new(path.as_os_str().as_bytes()).context("sock path for lchown")?
     };
-    let rc = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
+    let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("chown {} to uid={uid} gid={gid}", path.display()));
+            .with_context(|| format!("lchown {} to uid={uid} gid={gid}", path.display()));
     }
     info!(uid, gid, path = %path.display(), "re-owned helper sock for userspace client");
     Ok(())
@@ -298,14 +394,42 @@ fn handle_conn(
 
     let mut reader = BufReader::new(stream.try_clone().context("clone stream")?);
     let mut writer = stream;
-    let mut line = String::new();
+    let mut buf = Vec::new();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).context("read request line")?;
+        buf.clear();
+        let n = (&mut reader)
+            .take((MAX_HELPER_REQUEST_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .context("read request line")?;
         if n == 0 {
             return Ok(());
         }
+        if buf.len() > MAX_HELPER_REQUEST_LINE_BYTES {
+            let _ = write_response(
+                &mut writer,
+                &HelperResponse::Error {
+                    code: "request_too_large".into(),
+                    message: format!(
+                        "helper request exceeds {MAX_HELPER_REQUEST_LINE_BYTES} bytes"
+                    ),
+                },
+            );
+            bail!("helper request line exceeded {MAX_HELPER_REQUEST_LINE_BYTES} bytes");
+        }
+        let line = match String::from_utf8(std::mem::take(&mut buf)) {
+            Ok(s) => s,
+            Err(e) => {
+                write_response(
+                    &mut writer,
+                    &HelperResponse::Error {
+                        code: "bad_request".into(),
+                        message: format!("request utf-8: {e}"),
+                    },
+                )?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -465,6 +589,23 @@ fn handle_conn(
                 iface,
             } => {
                 remember_owner(&session, peer_pid);
+                if let Some(ref ifn) = iface {
+                    let owned = session.lock().expect("session lock").last_tun.clone();
+                    if let Some(ref expected) = owned {
+                        if ifn != expected {
+                            write_response(
+                                &mut writer,
+                                &HelperResponse::Error {
+                                    code: "ensure_host_route_failed".into(),
+                                    message: format!(
+                                        "iface {ifn} does not match owned session tun {expected}"
+                                    ),
+                                },
+                            )?;
+                            continue;
+                        }
+                    }
+                }
                 let mut st = netcfg.lock().expect("netcfg lock");
                 match netcfg::ensure_host_route(
                     &mut st,
@@ -503,6 +644,23 @@ fn handle_conn(
                 tunnel_cidrs,
             } => {
                 remember_owner(&session, peer_pid);
+                {
+                    let owned = session.lock().expect("session lock").last_tun.clone();
+                    if let Some(ref expected) = owned {
+                        if tun != *expected {
+                            write_response(
+                                &mut writer,
+                                &HelperResponse::Error {
+                                    code: "ensure_global_routes_failed".into(),
+                                    message: format!(
+                                        "tun {tun} does not match owned session tun {expected}"
+                                    ),
+                                },
+                            )?;
+                            continue;
+                        }
+                    }
+                }
                 let mut st = netcfg.lock().expect("netcfg lock");
                 match netcfg::apply_global_routes(
                     &mut st,
@@ -541,6 +699,23 @@ fn handle_conn(
                 lan_bypass,
             } => {
                 remember_owner(&session, peer_pid);
+                {
+                    let owned = session.lock().expect("session lock").last_tun.clone();
+                    if let Some(ref expected) = owned {
+                        if tun != *expected {
+                            write_response(
+                                &mut writer,
+                                &HelperResponse::Error {
+                                    code: "ensure_ipv6_capture_failed".into(),
+                                    message: format!(
+                                        "tun {tun} does not match owned session tun {expected}"
+                                    ),
+                                },
+                            )?;
+                            continue;
+                        }
+                    }
+                }
                 let result = netcfg::ensure_ipv6_capture(
                     &mut netcfg.lock().expect("netcfg lock"),
                     &tun,
@@ -663,8 +838,8 @@ fn set_ipc_timeouts(stream: &UnixStream) -> Result<()> {
 }
 
 pub fn request_create_tun_mtu(sock: &Path, mtu: Option<u32>) -> Result<(String, OwnedFd)> {
-    let mut stream =
-        UnixStream::connect(sock).with_context(|| format!("connect {}", sock.display()))?;
+    let mut stream = dodo_bridge::control::connect_verified(sock)
+        .with_context(|| format!("connect {}", sock.display()))?;
     set_ipc_timeouts(&stream)?;
     let req = HelperRequest::CreateTun { mtu };
     let mut line = serde_json::to_string(&req)?;
@@ -714,8 +889,8 @@ pub fn request_netcfg(sock: &Path) -> Result<HelperResponse> {
 }
 
 pub fn request_response(sock: &Path, req: &HelperRequest) -> Result<HelperResponse> {
-    let mut stream =
-        UnixStream::connect(sock).with_context(|| format!("connect {}", sock.display()))?;
+    let mut stream = dodo_bridge::control::connect_verified(sock)
+        .with_context(|| format!("connect {}", sock.display()))?;
     set_ipc_timeouts(&stream)?;
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
@@ -733,6 +908,9 @@ fn read_line_unbuffered(stream: &mut UnixStream) -> Result<String> {
         stream.read_exact(&mut byte).context("read response byte")?;
         if byte[0] == b'\n' {
             break;
+        }
+        if buf.len() >= MAX_HELPER_RESPONSE_LINE_BYTES {
+            bail!("helper response line exceeded {MAX_HELPER_RESPONSE_LINE_BYTES} bytes");
         }
         buf.push(byte[0]);
     }
@@ -897,5 +1075,81 @@ mod tests {
         });
         assert!(!reclaim_if_owner_dead(&netcfg, &session));
         assert!(!netcfg.lock().unwrap().dns.is_empty());
+    }
+
+    #[test]
+    fn root_authorize_peer_fails_closed_when_allow_uids_empty() {
+        let cred_root = crate::peercred::PeerCred {
+            uid: 0,
+            gid: 0,
+            pid: None,
+        };
+        let cred_501 = crate::peercred::PeerCred {
+            uid: 501,
+            gid: 20,
+            pid: None,
+        };
+        let cred_502 = crate::peercred::PeerCred {
+            uid: 502,
+            gid: 20,
+            pid: None,
+        };
+
+        assert!(authorize_peer_with(&cred_root, &[], false, 0, Some(501)).is_ok());
+        assert!(authorize_peer_with(&cred_501, &[], false, 0, Some(501)).is_ok());
+        assert!(authorize_peer_with(&cred_502, &[], false, 0, Some(501)).is_err());
+
+        // No console user logged in yet -> only UID 0 allowed.
+        assert!(authorize_peer_with(&cred_root, &[], false, 0, None).is_ok());
+        assert!(authorize_peer_with(&cred_501, &[], false, 0, None).is_err());
+    }
+
+    #[test]
+    fn handle_conn_rejects_oversized_ipc_line_and_mismatched_tun() {
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        let netcfg = Arc::new(Mutex::new(NetcfgState::new(true)));
+        let session = Arc::new(Mutex::new(HelperSession {
+            last_tun: Some("mock0".into()),
+            ..HelperSession::default()
+        }));
+        let caps = dodo_bridge::helper::helper_caps();
+        let handle = thread::spawn(move || handle_conn(server_sock, true, netcfg, session, &caps));
+
+        // Mismatched tun against session.last_tun must fail.
+        let req = serde_json::to_string(&HelperRequest::EnsureGlobalRoutes {
+            tun: "en0".into(),
+            server: "1.2.3.4".into(),
+            gateway: "192.168.1.1".into(),
+            direct_cidrs: vec![],
+            tunnel_cidrs: vec![],
+        })
+        .unwrap();
+        writeln!(client_sock, "{req}").unwrap();
+        let resp_line = read_line_unbuffered(&mut client_sock).unwrap();
+        let resp: HelperResponse = serde_json::from_str(&resp_line).unwrap();
+        assert!(matches!(resp, HelperResponse::Error { .. }), "{resp:?}");
+
+        // Oversized line (> 64 KiB) must be rejected without OOM.
+        let big = format!("{{\"op\":\"ping\",\"pad\":\"{}\"}}\n", "a".repeat(70_000));
+        let _ = client_sock.write_all(big.as_bytes());
+        let resp_line = read_line_unbuffered(&mut client_sock).unwrap();
+        let resp: HelperResponse = serde_json::from_str(&resp_line).unwrap();
+        assert!(
+            matches!(resp, HelperResponse::Error { ref code, .. } if code == "request_too_large"),
+            "{resp:?}"
+        );
+        assert!(handle.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn chmod_socket_no_follow_rejects_symlinks_and_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = dir.path().join("reg");
+        fs::write(&reg, b"x").unwrap();
+        assert!(chmod_socket_no_follow(&reg, 0o600).is_err());
+
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        assert!(chmod_socket_no_follow(&link, 0o600).is_err());
     }
 }

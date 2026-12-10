@@ -1,6 +1,6 @@
 # Override for P3 echo datapath (non-UDP stub inject).
 services:
   dodo-server:
-    command: ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "echo"]
+    command: ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "echo", "--insecure-allow-unauthenticated"]
   udp-echo:
     profiles: ["p4"]

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use dodo_core::{Config, GeoDb, MatchInput, Mode, RuleEngine, TlsMode, default_ge
 
 use dodo_transport::Connection;
 use quinn::Endpoint;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, Notify, watch};
@@ -79,6 +80,7 @@ pub struct AppState {
     pub mode: Mode,
     pub connected: bool,
     pub server: Option<SocketAddr>,
+    pub server_str: Option<String>,
     pub transport: dodo_core::profile::ClientTransport,
     pub transport_override: Option<dodo_core::profile::TransportMode>,
     pub tcp_server: Option<SocketAddr>,
@@ -207,10 +209,19 @@ impl AppState {
             );
         }
         let delivery = DeliveryHandle::from_parts(cfg.initial_config.clone(), rules.clone(), geo);
+        let parsed_profile = cfg
+            .profile_yaml
+            .as_deref()
+            .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok());
+        let server_str = parsed_profile
+            .as_ref()
+            .map(|p| p.remote.clone())
+            .or_else(|| cfg.server.map(|s| s.to_string()));
         Self {
             mode: cfg.initial_config.mode,
             connected: false,
             server: cfg.server,
+            server_str,
             transport: cfg.transport.clone(),
             transport_override: cfg.transport_override,
             tcp_server: cfg.tcp_server,
@@ -386,6 +397,22 @@ async fn do_set_mode(state: &SharedState, mode: Mode) -> Result<ControlResponse>
     Ok(ControlResponse::Ok)
 }
 
+const MAX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
+
+fn debug_probes_enabled() -> bool {
+    cfg!(debug_assertions) || std::env::var_os("DODO_ENABLE_DEBUG_PROBES").is_some()
+}
+
+fn authorize_control_peer(stream: &UnixStream) -> Result<()> {
+    let cred = stream.peer_cred().context("control peer_cred")?;
+    let euid = unsafe { libc::geteuid() } as u32;
+    let uid = cred.uid() as u32;
+    if !dodo_bridge::control::is_allowed_peer_uid(uid, euid, true) {
+        anyhow::bail!("control peer uid {uid} denied (expected {euid} or 0)");
+    }
+    Ok(())
+}
+
 /// Install or clear OpenVPN-style split-default when mode/connection/tun change.
 pub async fn run(cfg: ControlConfig) -> Result<()> {
     let sock_path = cfg.sock_path.clone();
@@ -409,13 +436,41 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         }
     };
 
-    if sock_path.exists() {
-        std::fs::remove_file(&sock_path)
-            .with_context(|| format!("remove stale sock {}", sock_path.display()))?;
+    let euid = unsafe { libc::geteuid() } as u32;
+    match std::fs::symlink_metadata(&sock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing symlink at control sock {}", sock_path.display());
+            }
+            if meta.uid() != euid {
+                anyhow::bail!(
+                    "refusing control sock {} owned by uid {} (expected {euid})",
+                    sock_path.display(),
+                    meta.uid()
+                );
+            }
+            std::fs::remove_file(&sock_path)
+                .with_context(|| format!("remove stale sock {}", sock_path.display()))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("lstat control sock {}", sock_path.display()));
+        }
     }
 
     let listener =
         UnixListener::bind(&sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
+    let bound_meta = std::fs::symlink_metadata(&sock_path)
+        .with_context(|| format!("lstat bound control sock {}", sock_path.display()))?;
+    anyhow::ensure!(
+        !bound_meta.file_type().is_symlink()
+            && bound_meta.file_type().is_socket()
+            && bound_meta.uid() == euid,
+        "bound control sock {} has unexpected type or owner",
+        sock_path.display()
+    );
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0600 {}", sock_path.display()))?;
     info!(
         version = dodo_core::VERSION,
         git_sha = dodo_core::GIT_SHA,
@@ -494,6 +549,10 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        if let Err(e) = authorize_control_peer(&stream) {
+                            warn!(error = %e, "control peer rejected");
+                            continue;
+                        }
                         let state = Arc::clone(&state);
                         let shutdown_tx = shutdown_tx.clone();
                         tokio::spawn(async move {
@@ -537,10 +596,39 @@ async fn handle_client(
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
 
-    while let Some(line) = lines.next_line().await.context("read line")? {
-        let line = line.trim();
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take((MAX_CONTROL_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .await
+            .context("read line")?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_CONTROL_LINE_BYTES {
+            let resp = ControlResponse::Error {
+                code: "request_too_large".into(),
+                message: format!("control request exceeds {MAX_CONTROL_LINE_BYTES} bytes"),
+            };
+            let _ = write_response(&mut writer, &resp).await;
+            anyhow::bail!("control request line exceeded {MAX_CONTROL_LINE_BYTES} bytes");
+        }
+        let line_str = match String::from_utf8(std::mem::take(&mut buf)) {
+            Ok(s) => s,
+            Err(e) => {
+                let resp = ControlResponse::Error {
+                    code: "bad_request".into(),
+                    message: format!("request utf-8: {e}"),
+                };
+                write_response(&mut writer, &resp).await?;
+                continue;
+            }
+        };
+        let line = line_str.trim();
         if line.is_empty() {
             continue;
         }
@@ -666,17 +754,37 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
             let st = state.lock().await;
             (st.state_response(), false)
         }
-        ControlRequest::DebugInject { hex } => match do_debug_inject(state, &hex).await {
-            Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
-            Err(e) => (
-                ControlResponse::Error {
-                    code: "debug_inject_failed".into(),
-                    message: format!("{e:#}"),
-                },
-                false,
-            ),
-        },
+        ControlRequest::DebugInject { hex } => {
+            if !debug_probes_enabled() {
+                return (
+                    ControlResponse::Error {
+                        code: "debug_probe_disabled".into(),
+                        message: "debug probes are disabled in release builds".into(),
+                    },
+                    false,
+                );
+            }
+            match do_debug_inject(state, &hex).await {
+                Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "debug_inject_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
         ControlRequest::DebugProbe { dst, payload } => {
+            if !debug_probes_enabled() {
+                return (
+                    ControlResponse::Error {
+                        code: "debug_probe_disabled".into(),
+                        message: "debug probes are disabled in release builds".into(),
+                    },
+                    false,
+                );
+            }
             match do_debug_probe(state, &dst, &payload).await {
                 Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
                 Err(e) => (
@@ -689,6 +797,15 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
             }
         }
         ControlRequest::DebugTcpProbe { dst, payload } => {
+            if !debug_probes_enabled() {
+                return (
+                    ControlResponse::Error {
+                        code: "debug_probe_disabled".into(),
+                        message: "debug probes are disabled in release builds".into(),
+                    },
+                    false,
+                );
+            }
             match do_debug_tcp_probe(state, &dst, &payload).await {
                 Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
                 Err(e) => (
@@ -700,16 +817,27 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 ),
             }
         }
-        ControlRequest::DebugIcmpProbe { dst } => match do_debug_icmp_probe(state, &dst).await {
-            Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
-            Err(e) => (
-                ControlResponse::Error {
-                    code: "debug_icmp_probe_failed".into(),
-                    message: format!("{e:#}"),
-                },
-                false,
-            ),
-        },
+        ControlRequest::DebugIcmpProbe { dst } => {
+            if !debug_probes_enabled() {
+                return (
+                    ControlResponse::Error {
+                        code: "debug_probe_disabled".into(),
+                        message: "debug probes are disabled in release builds".into(),
+                    },
+                    false,
+                );
+            }
+            match do_debug_icmp_probe(state, &dst).await {
+                Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "debug_icmp_probe_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
         ControlRequest::GetNetcfg => match do_get_netcfg(state).await {
             Ok(resp) => (resp, false),
             Err(e) => (
@@ -1128,6 +1256,7 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
 }
 
 async fn do_load_config(state: &SharedState, path: Option<&str>, yaml: Option<&str>) -> Result<()> {
+    let explicit_path = path.is_some_and(|s| !s.is_empty());
     let (cfg, stored_path) = if let Some(p) = path.filter(|s| !s.is_empty()) {
         let text = std::fs::read_to_string(p).with_context(|| format!("read config path {p}"))?;
         (
@@ -1160,7 +1289,7 @@ async fn do_load_config(state: &SharedState, path: Option<&str>, yaml: Option<&s
         st.delivery.replace(cfg.clone(), engine.clone());
         st.rules = engine;
         st.config_doc = cfg.clone();
-        if stored_path.is_some() {
+        if stored_path.is_some() && (explicit_path || st.last_config_path.is_none()) {
             st.last_config_path = stored_path;
             st.config_mtime = mtime;
         }
@@ -1230,6 +1359,79 @@ async fn do_get_config_yaml(state: &SharedState) -> Result<String> {
     Ok(serde_yaml::to_string(&st.config_doc)?)
 }
 
+fn apply_imported_profile_to_state(
+    st: &mut AppState,
+    profile: &dodo_core::ClientProfile,
+    server: SocketAddr,
+    tcp_server: Option<SocketAddr>,
+    dns_stub: Option<SocketAddr>,
+) {
+    let old_identity = (
+        st.server_str.clone(),
+        st.transport.tls_tcp_remote.clone(),
+        st.sni.clone(),
+        st.tls.ca.clone(),
+        st.tls.ca_pem.clone(),
+        st.tls.mode,
+    );
+    let new_identity = (
+        Some(profile.remote.clone()),
+        profile.transport.tls_tcp_remote.clone(),
+        profile.sni.clone(),
+        profile.tls.ca.clone(),
+        profile.tls.ca_pem.clone(),
+        profile.tls.mode,
+    );
+    let transport_changed = old_identity != new_identity;
+    let is_dev_tls = matches!(profile.tls.effective_mode(), Ok(TlsMode::Dev) | Err(_));
+
+    st.connect_revision = st.connect_revision.wrapping_add(1);
+    st.server = Some(server);
+    st.server_str = Some(profile.remote.clone());
+    st.ipv6 = profile.ipv6;
+    st.kill_switch = profile.kill_switch;
+    st.tcp_server = tcp_server;
+    st.transport_key = profile.transport_key();
+    st.transport = profile.transport.clone();
+    st.helper_sock = profile.helper_sock.clone();
+    st.no_helper = profile.no_helper;
+    st.apply_netcfg = st.apply_netcfg || profile.apply_netcfg;
+    st.no_tun_pump = st.no_tun_pump || profile.no_tun_pump;
+    if st.tun_mock_pair.is_some() {
+        st.no_helper = true;
+        st.apply_netcfg = false;
+        st.no_tun_pump = false;
+    }
+    if dns_stub.is_some() {
+        st.dns_stub = dns_stub;
+    }
+    st.tls = profile.tls.clone();
+    st.camouflage = profile.camouflage_spec();
+    st.ech_enabled = profile.ech.enabled;
+    st.ech_config_list_b64 = profile.ech.config_list_b64.clone();
+    st.sni = profile.sni.clone();
+    if transport_changed || is_dev_tls {
+        // Never retain prior-server credentials across transport/CA switches or dev TLS.
+        st.password = None;
+        st.session_token = None;
+    }
+    if let Some(ref u) = profile.auth.username {
+        if !u.is_empty() {
+            st.username = Some(u.clone());
+        }
+    }
+    if let Some(ref p) = profile.auth.password {
+        if !p.is_empty() {
+            st.password = Some(p.clone());
+        }
+    }
+    if let Some(ref t) = profile.auth.session_token {
+        if !t.is_empty() {
+            st.session_token = Some(t.clone());
+        }
+    }
+}
+
 async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
     let profile = dodo_core::ClientProfile::from_yaml_str(yaml).context("parse profile")?;
     let report = profile.verify(&dodo_core::VerifyOptions::default())?;
@@ -1253,45 +1455,7 @@ async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
         !st.connected && !st.want_connected,
         "disconnect before importing a profile"
     );
-    st.connect_revision = st.connect_revision.wrapping_add(1);
-    st.server = Some(server);
-    st.ipv6 = profile.ipv6;
-    st.kill_switch = profile.kill_switch;
-    st.tcp_server = tcp_server;
-    st.transport_key = profile.transport_key();
-    st.transport = profile.transport.clone();
-    st.helper_sock = profile.helper_sock.clone();
-    st.no_helper = profile.no_helper;
-    st.apply_netcfg = st.apply_netcfg || profile.apply_netcfg;
-    st.no_tun_pump = st.no_tun_pump || profile.no_tun_pump;
-    if st.tun_mock_pair.is_some() {
-        st.no_helper = true;
-        st.apply_netcfg = false;
-        st.no_tun_pump = false;
-    }
-    if dns_stub.is_some() {
-        st.dns_stub = dns_stub;
-    }
-    st.tls = profile.tls.clone();
-    st.camouflage = profile.camouflage_spec();
-    st.ech_enabled = profile.ech.enabled;
-    st.ech_config_list_b64 = profile.ech.config_list_b64.clone();
-    st.sni = profile.sni.clone();
-    if let Some(ref u) = profile.auth.username {
-        if !u.is_empty() {
-            st.username = Some(u.clone());
-        }
-    }
-    if let Some(ref p) = profile.auth.password {
-        if !p.is_empty() {
-            st.password = Some(p.clone());
-        }
-    }
-    if let Some(ref t) = profile.auth.session_token {
-        if !t.is_empty() {
-            st.session_token = Some(t.clone());
-        }
-    }
+    apply_imported_profile_to_state(&mut st, &profile, server, tcp_server, dns_stub);
     if let Ok(rules) = profile.load_rules() {
         let disk = crate::persist::load_disk_rules().ok().flatten();
         let chosen = crate::persist::prefer_rules(Some(rules), disk);
@@ -1461,7 +1625,7 @@ async fn inject_dns_until_match(
 ) -> Result<std::net::Ipv4Addr> {
     use dodo_core::{FRAME_TYPE_IP, view_udp_v4};
 
-    tunnel::send_ip_frame(&mut streams.send, pkt).await?;
+    tunnel::send_ip_frame_framed(&mut streams.send, pkt, streams.capsules, false).await?;
     let deadline = tokio::time::Instant::now() + TUNNEL_DNS_WAIT;
     loop {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1470,7 +1634,7 @@ async fn inject_dns_until_match(
         }
         let (ty, reply) = tokio::time::timeout(
             remain,
-            tunnel::read_one_frame(&mut streams.recv, &mut streams.recv_buf),
+            tunnel::read_one_frame_framed(&mut streams.recv, &mut streams.recv_buf, streams.capsules),
         )
         .await
         .map_err(|_| anyhow::anyhow!("tunnel DNS timeout for {name}"))??;
@@ -2523,5 +2687,135 @@ mod trace_target_tests {
             TraceKind::Ipv4(ip) => assert_eq!(ip.to_string(), "1.1.1.1"),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn make_test_state() -> super::AppState {
+        let cfg = super::ControlConfig {
+            sock_path: std::path::PathBuf::from("/tmp/dodo-test-unused.sock"),
+            server: Some("203.0.113.10:4433".parse().unwrap()),
+            transport: Default::default(),
+            transport_override: None,
+            tcp_server: None,
+            transport_key: "initial".into(),
+            helper_sock: std::path::PathBuf::from("/tmp/dodo-helper-unused.sock"),
+            no_helper: true,
+            tun_mock_pair: None,
+            apply_netcfg: false,
+            no_tun_pump: true,
+            initial_config: dodo_core::Config::example(),
+            dns_stub: None,
+            session_token: Some("old-session-tok".into()),
+            username: Some("alice".into()),
+            password: Some("super-secret-password".into()),
+            tls: dodo_core::TlsSpec {
+                mode: dodo_core::TlsMode::Inline,
+                ca_pem: Some("-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n".into()),
+                ..Default::default()
+            },
+            camouflage: "noop".into(),
+            ech_enabled: false,
+            ech_config_list_b64: None,
+            sni: Some("vpn.real.example".into()),
+            profile_yaml: None,
+            replace: false,
+            initial_config_path: None,
+        };
+        let mut st = super::AppState::new(&cfg);
+        st.server_str = Some("203.0.113.10:4433".into());
+        st
+    }
+
+    #[test]
+    fn import_profile_clears_credentials_when_remote_or_tls_changes() {
+        let mut st = make_test_state();
+        let mut evil_dev = dodo_core::ClientProfile::example();
+        evil_dev.remote = "127.0.0.1:4433".into();
+        evil_dev.tls = dodo_core::TlsSpec {
+            mode: dodo_core::TlsMode::Dev,
+            ..Default::default()
+        };
+        super::apply_imported_profile_to_state(
+            &mut st,
+            &evil_dev,
+            "127.0.0.1:4433".parse().unwrap(),
+            None,
+            None,
+        );
+        assert!(st.password.is_none(), "dev-TLS profile switch must clear password");
+        assert!(st.session_token.is_none(), "dev-TLS profile switch must clear session_token");
+
+        // Also clear when switching to a different production CA / remote.
+        let mut st2 = make_test_state();
+        let mut other_prod = dodo_core::ClientProfile::example();
+        other_prod.remote = "198.51.100.20:4433".into();
+        other_prod.sni = Some("other.example".into());
+        other_prod.tls = dodo_core::TlsSpec {
+            mode: dodo_core::TlsMode::Inline,
+            ca_pem: Some("-----BEGIN CERTIFICATE-----\nother\n-----END CERTIFICATE-----\n".into()),
+            ..Default::default()
+        };
+        super::apply_imported_profile_to_state(
+            &mut st2,
+            &other_prod,
+            "198.51.100.20:4433".parse().unwrap(),
+            None,
+            None,
+        );
+        assert!(st2.password.is_none(), "remote/CA switch must clear prior password");
+        assert!(st2.session_token.is_none(), "remote/CA switch must clear prior token");
+    }
+
+    #[test]
+    fn import_profile_keeps_password_only_when_same_non_dev_identity_or_explicitly_provided() {
+        let mut st = make_test_state();
+        let mut same = dodo_core::ClientProfile::example();
+        same.remote = "203.0.113.10:4433".into();
+        same.sni = Some("vpn.real.example".into());
+        same.tls = st.tls.clone();
+        super::apply_imported_profile_to_state(
+            &mut st,
+            &same,
+            "203.0.113.10:4433".parse().unwrap(),
+            None,
+            None,
+        );
+        assert_eq!(st.password.as_deref(), Some("super-secret-password"));
+        assert_eq!(st.session_token.as_deref(), Some("old-session-tok"));
+
+        let mut new_with_pass = dodo_core::ClientProfile::example();
+        new_with_pass.remote = "198.51.100.99:4433".into();
+        new_with_pass.auth.password = Some("new-pw".into());
+        super::apply_imported_profile_to_state(
+            &mut st,
+            &new_with_pass,
+            "198.51.100.99:4433".parse().unwrap(),
+            None,
+            None,
+        );
+        assert_eq!(st.password.as_deref(), Some("new-pw"));
+        assert!(st.session_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn handle_client_rejects_oversized_control_line() {
+        let (server_stream, client_stream) = tokio::net::UnixStream::pair().unwrap();
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(make_test_state()));
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(super::handle_client(server_stream, state, shutdown_tx));
+
+        let (mut cread, mut cwrite) = client_stream.into_split();
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let big = format!(
+            "{{\"op\":\"put_config_yaml\",\"yaml\":\"{}\"}}\n",
+            "x".repeat(super::MAX_CONTROL_LINE_BYTES + 1024)
+        );
+        let _ = cwrite.write_all(big.as_bytes()).await;
+        let mut resp = String::new();
+        tokio::io::BufReader::new(&mut cread)
+            .read_line(&mut resp)
+            .await
+            .unwrap();
+        assert!(resp.contains("request_too_large"), "got {resp}");
+        assert!(task.await.unwrap().is_err());
     }
 }

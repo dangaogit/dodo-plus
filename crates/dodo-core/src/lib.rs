@@ -13,6 +13,7 @@ pub mod classify;
 pub mod config;
 pub mod dns_ident;
 pub mod dns_route;
+pub mod egress;
 pub mod fd_pressure;
 pub mod geoip;
 pub mod ipv4_frag;
@@ -34,7 +35,11 @@ pub mod tunnel_frame;
 pub mod udp_nat;
 pub mod version;
 
-pub use auth::{AuthError, hash_password, verify_password};
+pub use auth::{
+    AuthError, MAX_PASSWORD_LEN, MAX_TOKEN_LEN, hash_password, is_placeholder_token,
+    is_weak_production_token, verify_password, verify_password_constant_time,
+    verify_token_constant_time,
+};
 pub use bind_device::bind_ipv4_ifindex;
 pub use camouflage::{
     CamouflageStrategy, ChromeQuicV1Camouflage, FingerprintSummary, HttpLookalikeCamouflage,
@@ -50,6 +55,7 @@ pub use dns_ident::DnsIdent;
 pub use dns_route::{
     DnsRoute, likely_cn_domain, normalize_dns_server, resolve_dns_route, resolve_dns_route_with,
 };
+pub use egress::{EgressPolicy, ServerEgressSpec};
 pub use fd_pressure::{FdSnapshot, process_fd_snapshot, prometheus_fd_metrics};
 pub use geoip::{GeoDb, GeoError, default_geoip_path};
 pub use ipv4_icmp::{
@@ -60,7 +66,7 @@ pub use ipv4_snat::snat_ipv4_source;
 pub use ipv4_tcp::{
     TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TcpOptions, TcpV4Packet, build_tcp_v4,
     build_tcp_v4_opts, offer_mss, parse_tcp_options, parse_tcp_v4, scaled_window,
-    syn_offer_options,
+    syn_offer_options, verify_tcp_v4_checksums,
 };
 pub use ipv4_udp::{PacketError, UdpV4Packet, build_udp_v4, parse_udp_v4};
 pub use profile::{

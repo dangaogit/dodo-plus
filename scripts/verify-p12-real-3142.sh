@@ -141,7 +141,7 @@ ping_ok() {
 if ping_ok; then
   echo "server already up"
 else
-  ./target/debug/dodo-server --listen "${QUIC_ADDR}" --datapath udp \
+  ./target/debug/dodo-server --listen "${QUIC_ADDR}" --datapath udp --allow-local-egress \
     >/tmp/dodo-server-p12-verify.log 2>&1 &
   SERVER_PID=$!
   OWN_SERVER=1

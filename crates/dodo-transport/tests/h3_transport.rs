@@ -139,6 +139,7 @@ async fn pair() -> Result<(quinn::Endpoint, quinn::Endpoint, Connection, Connect
 async fn local_worker_cleanup_preserves_peer_kick_and_replacement() -> Result<()> {
     for code in [2u32, 3] {
         let (_client_ep, _server_ep, client, server) = pair().await?;
+        server.mark_authenticated();
         server.close(code.into(), b"terminal");
         let expected = Some(u64::from(code));
         assert_eq!(
@@ -234,10 +235,13 @@ async fn h3_datagram_requires_peer_settings_even_with_capsule_header() -> Result
             .enable_datagram(false).send_grease(false)
             .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(raw_c)).await?;
         let s = dodo_transport::accept_h3(raw_s, Limits::default()).await?;
-        let request = http::Request::builder().method("POST")
+        let request = http::Request::builder()
+            .method("POST")
             .uri("https://localhost/dodo/v1/ip")
             .header("content-type", "application/octet-stream")
-            .header("capsule-protocol", "?1").body(())?;
+            .header("capsule-protocol", "?1")
+            .header("x-dodo-close", "reason-v1")
+            .body(())?;
         let interaction = async {
             let mut stream = sender.send_request(request).await?;
             let (_send, _recv) = s.accept_stream(StreamKind::IpCapsule).await?;
@@ -319,6 +323,7 @@ async fn h3_reset_propagates() -> Result<()> {
 #[tokio::test]
 async fn h3_close_reason_kick_maps_code_2() -> Result<()> {
     let (_ce, _se, c, s) = pair().await?;
+    s.mark_authenticated();
     s.close(2u32.into(), b"kicked");
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), c.closed())
@@ -529,6 +534,98 @@ async fn h3_connect_duplex_and_refusal() -> anyhow::Result<()> {
         assert!(sr.read(&mut [0; 1]).await.is_err());
 
         Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn h3_unauthenticated_close_uses_h3_no_error_with_empty_reason() -> Result<()> {
+    let (_ce, _se, raw_client, raw_server) = raw_pair().await?;
+    let probe = raw_client.clone();
+    let (_c, s) = tokio::try_join!(
+        dodo_transport::connect_h3(raw_client, "localhost".into()),
+        dodo_transport::accept_h3(raw_server, Limits::default())
+    )?;
+    assert!(!s.is_authenticated());
+    s.close(1u32.into(), b"control accept timeout");
+    let err = tokio::time::timeout(Duration::from_secs(2), probe.closed()).await?;
+    assert!(
+        matches!(
+            err,
+            quinn::ConnectionError::ApplicationClosed(ref close)
+                if close.error_code.into_inner() == 0x100 && close.reason.is_empty()
+        ),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn h3_missing_dodo_header_returns_404_and_caps_unmatched_at_16() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_ce, _se, raw_c, raw_s) = raw_pair().await?;
+        let probe = raw_c.clone();
+        let (mut driver, mut sender) = h3::client::builder()
+            .enable_datagram(false)
+            .send_grease(false)
+            .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(raw_c))
+            .await?;
+        let s = dodo_transport::accept_h3(raw_s, Limits::default()).await?;
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = closed_tx.send(std::future::poll_fn(|cx| driver.poll_close(cx)).await);
+        });
+
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("https://localhost/dodo/v1/ping")
+            .header("content-type", "application/octet-stream")
+            .body(())?;
+        let mut stream = sender.send_request(req).await?;
+        let resp = stream.recv_response().await?;
+        assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            resp.headers().get(http::header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        // Server must NOT admit the unauthenticated probe onto accept_stream.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), s.accept_stream(StreamKind::Ping))
+                .await
+                .is_err()
+        );
+
+        for i in 1..16 {
+            let req = http::Request::builder()
+                .method("GET")
+                .uri(format!("https://localhost/probe-{i}"))
+                .body(())?;
+            let mut stream = sender.send_request(req).await?;
+            let resp = stream.recv_response().await?;
+            assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
+        }
+        let req = http::Request::builder()
+            .method("GET")
+            .uri("https://localhost/probe-17")
+            .body(())?;
+        if let Ok(mut stream) = sender.send_request(req).await {
+            let _ = stream.recv_response().await;
+        }
+        let conn_err = probe.closed().await;
+        assert!(
+            matches!(
+                conn_err,
+                quinn::ConnectionError::ApplicationClosed(ref close)
+                    if close.error_code.into_inner() == 0x100 && close.reason.is_empty()
+            ),
+            "{conn_err:?}"
+        );
+        let _ = closed_rx.await;
+        Ok::<_, anyhow::Error>(())
     })
     .await?
 }

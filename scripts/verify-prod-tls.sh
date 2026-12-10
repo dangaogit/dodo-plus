@@ -4,6 +4,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+STATE_DIR="$(mktemp -d)"
+export DODO_STATE_DIR="${STATE_DIR}"
+trap 'rm -rf "${STATE_DIR}"' EXIT
+
 if [[ ! -f fixtures/tls/server.prod.yaml || ! -f fixtures/tls/client.prod.yaml ]]; then
   ./scripts/gen-prod-tls-fixtures.sh
 fi
@@ -18,7 +22,10 @@ rm -f "${ADMIN}"
   --admin-sock "${ADMIN}" \
   >/tmp/dodo-server-prod-tls.log 2>&1 &
 SPID=$!
-cleanup() { kill "${SPID}" 2>/dev/null || true; }
+cleanup() {
+  kill "${SPID}" 2>/dev/null || true
+  rm -rf "${STATE_DIR}"
+}
 trap cleanup EXIT
 
 for _ in $(seq 1 50); do
@@ -40,7 +47,10 @@ DODO_PASSWORD=testpass ./target/debug/dodo-client \
   --replace \
   >/tmp/dodo-client-prod-tls.log 2>&1 &
 CPID=$!
-cleanup2() { kill "${CPID}" "${SPID}" 2>/dev/null || true; }
+cleanup2() {
+  kill "${CPID}" "${SPID}" 2>/dev/null || true
+  rm -rf "${STATE_DIR}"
+}
 trap cleanup2 EXIT
 for _ in $(seq 1 40); do [[ -S "${CONTROL}" ]] && break; sleep 0.05; done
 
@@ -75,7 +85,10 @@ DODO_PASSWORD=wrong ./target/debug/dodo-client \
   --replace \
   >/tmp/dodo-client-prod-tls-bad.log 2>&1 &
 BPID=$!
-cleanup3() { kill "${BPID}" "${CPID}" "${SPID}" 2>/dev/null || true; }
+cleanup3() {
+  kill "${BPID}" "${CPID}" "${SPID}" 2>/dev/null || true
+  rm -rf "${STATE_DIR}"
+}
 trap cleanup3 EXIT
 for _ in $(seq 1 40); do [[ -S /tmp/dodo-plus-client-prod-tls-bad.sock ]] && break; sleep 0.05; done
 python3 - <<'PY'

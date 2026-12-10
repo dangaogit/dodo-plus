@@ -9,7 +9,7 @@ FROM almalinux:9 AS builder
 RUN dnf install -y gcc openssl-devel perl make git \
     && dnf clean all
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain stable --profile minimal
+    | sh -s -- -y --default-toolchain 1.100.1 --profile minimal
 ENV PATH="/root/.cargo/bin:${PATH}"
 WORKDIR /src
 ARG DODO_GIT_SHA=
@@ -19,10 +19,14 @@ ENV DODO_GIT_SHA=$DODO_GIT_SHA \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY vendor ./vendor
-RUN cargo build --release -p dodo-server \
+RUN cargo build --release --locked -p dodo-server \
     && strip target/release/dodo-server
 
 FROM almalinux:9
+RUN groupadd --system --gid 10001 dodo \
+    && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /sbin/nologin dodo \
+    && install -d -m 0750 -o 10001 -g 10001 /run/dodo-plus
 COPY --from=builder /src/target/release/dodo-server /usr/local/bin/dodo-server
+USER 10001:10001
 EXPOSE 4433/udp 8443/tcp
 CMD ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "udp"]
