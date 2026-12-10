@@ -197,6 +197,8 @@ fn routing_mode_controls(model: &AppModel) -> View {
         let l = loc.get()?;
         let label_out = if conn_sig.get()? == ConnState::Connected {
             tun_sig.get()?.unwrap_or_else(|| "tunnel".into())
+        } else if conn_sig.get()? == ConnState::Stale {
+            l.pick("未知", "Unknown").into()
         } else {
             l.pick("直连（无隧道）", "Direct (no tunnel)").to_string()
         };

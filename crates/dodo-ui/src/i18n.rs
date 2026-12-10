@@ -9,6 +9,10 @@ pub enum Locale {
 }
 
 impl Locale {
+    pub fn control_unavailable(self) -> &'static str {
+        self.pick("控制通道断开", "Control channel unavailable")
+    }
+
     pub fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
         match self {
             Self::Zh => zh,

@@ -2,7 +2,7 @@
 
 use crate::chart::{GaugeTone, gauge_bar_primitives, throughput_primitives};
 use crate::i18n::{Locale, format_speed};
-use crate::state::{AppModel, ConnState, MainTab};
+use crate::state::{AppModel, ConnState, Latency, MainTab};
 use crate::ui::{
     LayoutExt, ViewThemeExt, action_chip, card_patch, dlabel, keyed_for, label, primary_action, px,
     roles, secondary_action, show, tlabel,
@@ -149,7 +149,7 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
     let loc = model.locale;
     let ep_sig = model.endpoint;
     let proto_sig = model.protocol_label;
-    let lat_sig = model.latency_ms;
+    let lat_sig = model.latency;
     let m_probe = model.clone();
     let m_toggle = model.clone();
 
@@ -162,6 +162,7 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
             let title = dlabel(TypeRole::TitleSm, roles::INK, move || {
                 let l = loc.get()?;
                 let s = match conn.get()? {
+                    ConnState::Stale => l.pick("连接状态未知", "Connection status unknown"),
                     ConnState::Connected => l.pick("保护隧道已激活", "Tunnel Active"),
                     ConnState::Connecting => l.pick("正在准备隧道…", "Establishing Tunnel…"),
                     ConnState::Holding => l.pick("重连中，流量已暂停", "Holding — Reconnecting"),
@@ -176,6 +177,7 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
             let subtitle = dlabel(TypeRole::BodySm, roles::SECONDARY, move || {
                 let l = loc.get()?;
                 let s = match conn.get()? {
+                    ConnState::Stale => l.pick("无法获取最新状态", "Status updates unavailable"),
                     ConnState::Connected => match mode_sig.get()? {
                         Mode::Rule => l.pick("智能分流已启用", "Split routing active"),
                         Mode::Global => l.pick("全局隧道已启用", "Global tunnel active"),
@@ -201,8 +203,10 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
             let latency_label = dlabel(TypeRole::TabularSm, roles::OK_TEXT, move || {
                 let l = loc.get()?;
                 let s = match lat_sig.get()? {
-                    Some(ms) if ms >= 0 => format!("{ms} ms"),
-                    Some(_) => l.pick("超时", "Timeout").to_string(),
+                    Some(Latency::Millis(ms)) => format!("{ms} ms"),
+                    Some(Latency::ControlUnavailable) => l.control_unavailable().into(),
+                    Some(Latency::Failed) => l.pick("探测失败", "Probe failed").into(),
+                    Some(Latency::Timeout) => l.pick("超时", "Timeout").to_string(),
                     None => "—".to_string(),
                 };
                 Ok(s)
@@ -221,6 +225,7 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
             let btn_label = dlabel(TypeRole::LabelLg, roles::ON_ACCENT_TEXT, move || {
                 let l = loc.get()?;
                 let s = match conn.get()? {
+                    ConnState::Stale => l.pick("等待状态更新", "Awaiting status"),
                     ConnState::Connected => l.pick("断开连接", "Disconnect"),
                     ConnState::Holding => l.pick("断开（恢复直连）", "Disconnect"),
                     ConnState::Connecting => l.pick("连接中…", "Connecting…"),
@@ -303,7 +308,15 @@ pub(crate) fn throughput_card(model: &AppModel) -> View {
         .child(
             node()
                 .style_patch(StylePatch::layout(LayoutPatch::column(px(2.0))))
-                .child(tlabel(loc, "实时吞吐", "Live Throughput", TypeRole::TitleSm, roles::INK))
+                .child(dlabel(TypeRole::TitleSm, roles::INK, move || {
+                    let l = loc.get()?;
+                    Ok(if conn.get()? == ConnState::Stale {
+                        l.pick("吞吐数据已暂停", "Throughput updates paused")
+                    } else {
+                        l.pick("实时吞吐", "Live Throughput")
+                    }
+                    .into())
+                }))
                 .child(tlabel(
                     loc,
                     "滚动 30 秒带宽窗口",
@@ -341,7 +354,12 @@ pub(crate) fn throughput_card(model: &AppModel) -> View {
         });
 
     let idle_hint = show(
-        move || Ok(conn.get()? != ConnState::Connected),
+        move || {
+            Ok(!matches!(
+                conn.get()?,
+                ConnState::Connected | ConnState::Stale
+            ))
+        },
         move || {
             Ok(tlabel(
                 loc,

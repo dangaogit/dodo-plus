@@ -6,15 +6,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-STATE_DIR="$(mktemp -d)"
+STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dodo-verify.XXXXXX")"
 export DODO_STATE_DIR="${STATE_DIR}"
 
-CLIENT_SOCK="/tmp/dodo-plus-client-cleanup-verify.sock"
-HELPER_SOCK="/tmp/dodo-plus-helper-cleanup-verify.sock"
-CLIENT_LOG="/tmp/dodo-client-cleanup-verify.log"
-HELPER_A_LOG="/tmp/dodo-helper-a-cleanup-verify.log"
-HELPER_B_LOG="/tmp/dodo-helper-b-cleanup-verify.log"
-CLEANUP_LOG="/tmp/dodo-cleanup-cleanup-verify.log"
+CLIENT_SOCK="${STATE_DIR}/client.sock"
+HELPER_SOCK="${STATE_DIR}/helper.sock"
+DECOY_SOCK="/tmp/dodo-plus-client-decoy-${STATE_DIR##*.}.sock"
+CLIENT_LOG="${STATE_DIR}/client.log"
+HELPER_A_LOG="${STATE_DIR}/helper-a.log"
+HELPER_B_LOG="${STATE_DIR}/helper-b.log"
+CLEANUP_LOG="${STATE_DIR}/cleanup.log"
 
 CLIENT_BIN="${ROOT}/target/debug/dodo-client"
 HELPER_BIN="${ROOT}/target/debug/dodo-helper"
@@ -84,6 +85,7 @@ cleanup_verify() {
     "${CLIENT_SOCK}" "${CLIENT_SOCK}.lock" "${CLIENT_SOCK}.pid" \
     "${HELPER_SOCK}" "${HELPER_SOCK}.lock" "${HELPER_SOCK}.pid" \
     2>/dev/null || true
+  rm -f "$DECOY_SOCK" "$DECOY_SOCK.lock" "$DECOY_SOCK.pid"
   rm -rf "${STATE_DIR}"
 }
 trap cleanup_verify EXIT
@@ -195,12 +197,16 @@ wait_sock "${CLIENT_SOCK}" || {
 }
 
 # Exact paths (not wildcards) so cleanup only targets verify artifacts in its loops.
-# Note: cleanup's path-scoped pkill fallback may still match cargo argv; trap still
-# only removes our verify socks.
+"$CLIENT_BIN" --control-sock "$DECOY_SOCK" --no-helper >"$STATE_DIR/decoy.log" 2>&1 &
+DECOY_PID=$!
+VERIFY_PIDS+=("$DECOY_PID")
+wait_sock "$DECOY_SOCK" || die "(c) decoy did not start"
+decoy_inode=$(ls -i "$DECOY_SOCK" | awk '{print $1}')
+
 DODO_CLIENT_SOCK="${CLIENT_SOCK}" \
 DODO_HELPER_SOCK="${HELPER_SOCK}" \
 DODO_CLEANUP_GRACE_SEC=0.3 \
-  "${ROOT}/scripts/cleanup-dodo-plus.sh" >"${CLEANUP_LOG}" 2>&1 || true
+  "${ROOT}/scripts/cleanup-dodo-plus.sh" >"${CLEANUP_LOG}" 2>&1 || { cat "$CLEANUP_LOG"; die "(c) cleanup failed"; }
 
 sleep 0.4
 
@@ -218,8 +224,10 @@ if [[ -n "${leftover_helper}" ]]; then
   die "(c) leftover procs matching helper sock"
 fi
 
-# Clear tracked pids — cleanup should have reaped them.
-VERIFY_PIDS=()
-echo "    (c) ok — no leftover procs for verify socks"
-
+assert_artifacts_gone "$CLIENT_SOCK" "(c)"
+assert_artifacts_gone "$HELPER_SOCK" "(c)"
+kill -0 "$DECOY_PID" && [[ -S "$DECOY_SOCK" ]] || die "(c) decoy lost"
+[[ $(ls -i "$DECOY_SOCK" | awk '{print $1}') == "$decoy_inode" ]] || die "(c) decoy socket replaced"
+VERIFY_PIDS=("$DECOY_PID")
+echo "    (c) ok — scoped artifacts gone, decoy process and socket intact"
 echo "OK cleanup residuals"

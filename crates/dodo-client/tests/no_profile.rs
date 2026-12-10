@@ -201,3 +201,47 @@ async fn client_falls_back_to_dodo0_on_old_server_and_rechecks_expiry() {
     server.abort();
     let _ = server.await;
 }
+
+#[test]
+fn control_socket_recovers_without_replacing_session_or_foreign_listener() {
+    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+    let mut client = Client::start(None, &[]);
+    let path = client.dir.join("control.sock");
+    let mut existing = UnixStream::connect(&path).unwrap();
+    for name in ["control.sock", "control.sock.pid", "control.sock.lock"] {
+        std::fs::remove_file(client.dir.join(name)).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while UnixStream::connect(&path).is_err() {
+        assert!(Instant::now() < deadline, "control socket did not recover");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(client.request("get_status")["op"], "status");
+    assert_eq!(
+        dodo_bridge::lifecycle::read_pidfile(&path).unwrap(),
+        Some(client.child.id())
+    );
+    assert!(dodo_bridge::lifecycle::InstanceLock::try_acquire(&path).is_err());
+
+    std::fs::remove_file(&path).unwrap();
+    let other = UnixListener::bind(&path).unwrap();
+    let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+    std::fs::remove_file(client.dir.join("control.sock.lock")).unwrap();
+    let _new_owner = dodo_bridge::lifecycle::InstanceLock::try_acquire(&path).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    writeln!(existing, "{{\"op\":\"shutdown\"}}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
+    assert_eq!(
+        dodo_bridge::lifecycle::read_pidfile(&path).unwrap(),
+        Some(std::process::id())
+    );
+    assert!(dodo_bridge::lifecycle::InstanceLock::try_acquire(&path).is_err());
+    let _peer = UnixStream::connect(&path).unwrap();
+    other.set_nonblocking(true).unwrap();
+    other.accept().unwrap();
+}

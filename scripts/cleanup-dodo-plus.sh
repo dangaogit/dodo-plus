@@ -24,6 +24,21 @@ run_sudo() {
   fi
 }
 
+# Check both the executable and its control argument. A stale pidfile may
+# point to a different instance of the very same binary.
+matches_instance() {
+  local pid=$1 name=$2 sock=$3 flag=--control-sock exe args
+  [[ "$name" != dodo-helper ]] || flag=--sock
+  exe=$(ps -p "$pid" -o comm= 2>/dev/null) || return 1
+  [[ "${exe##*/}" == "$name" ]] || return 1
+  args=$(ps -ww -p "$pid" -o args= 2>/dev/null) || return 1
+  case " $args " in
+    *" $flag $sock "*|*" $flag=$sock "*) return 0 ;;
+    *" $flag "*|*" $flag="*) return 1 ;;
+    *) [[ "$sock" == "/tmp/dodo-plus-${name#dodo-}.sock" ]] ;;
+  esac
+}
+
 kill_by_pidfile() {
   local sock=$1
   local need_sudo=${2:-0}
@@ -50,16 +65,21 @@ kill_by_pidfile() {
       fi
     fi
   fi
-  local proc_args
-  proc_args=$(ps -p "$pid" -o args= 2>/dev/null || true)
-  if [[ -z "$proc_args" ]]; then
-    rm -f "$pf" "${sock}.lock" "$sock" 2>/dev/null || true
+  if ! matches_instance "$pid" "$expected_proc" "$sock"; then
     return 0
   fi
-  if [[ "$proc_args" != *"$expected_proc"* ]]; then
-    log "skip pid=$pid (unexpected process for $pf)"
-    return 0
+  if [[ "$expected_proc" == dodo-helper && -S "$sock" ]]; then
+    # Release netcfg before sending the termination signal.
+    python3 - "$sock" <<'PYTHON' 2>/dev/null || true
+import socket, sys
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(1)
+    client.connect(sys.argv[1])
+    client.sendall(b'{"op":"reset_netcfg"}\n')
+    client.recv(4096)
+PYTHON
   fi
+  matches_instance "$pid" "$expected_proc" "$sock" || return 0
   log "SIGTERM pid=$pid (sock=$sock)"
   if [[ "$need_sudo" -eq 1 ]]; then
     run_sudo kill -TERM "$pid"
@@ -68,8 +88,7 @@ kill_by_pidfile() {
   fi
   sleep "$GRACE_SEC"
   if ps -p "$pid" >/dev/null 2>&1; then
-    proc_args=$(ps -p "$pid" -o args= 2>/dev/null || true)
-    [[ "$proc_args" == *"$expected_proc"* ]] || return 0
+    matches_instance "$pid" "$expected_proc" "$sock" || return 0
     log "SIGKILL pid=$pid"
     if [[ "$need_sudo" -eq 1 ]]; then
       run_sudo kill -KILL "$pid"
@@ -79,67 +98,97 @@ kill_by_pidfile() {
   fi
 }
 
-# Best-effort: ask live helper to reset netcfg before kill.
-reset_helper_if_alive() {
-  local sock=$1
-  [[ -S "$sock" ]] || return 0
-  python3 - "$sock" <<'PY' 2>/dev/null || true
-import socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(1)
+remove_stale_artifacts() {
+  python3 - "$1" <<'PYTHON'
+import fcntl, os, socket, stat, sys
+
+sock = sys.argv[1]
+pidfile, lockfile = sock + ".pid", sock + ".lock"
+
+def identity(path):
+    try:
+        st = os.lstat(path)
+        return st.st_dev, st.st_ino
+    except FileNotFoundError:
+        return None
+
+def skip(reason):
+    print(f"==> cleanup: skip {sock} ({reason})")
+    sys.exit(1)
+
 try:
-    s.connect(sys.argv[1])
-    s.sendall(b'{"op":"reset_netcfg"}\n')
-    s.recv(4096)
-except Exception:
-    pass
-finally:
-    s.close()
-PY
+    paths = (sock, pidfile, lockfile)
+    before = {path: identity(path) for path in paths}
+    if before[pidfile]:
+        if not stat.S_ISREG(os.lstat(pidfile).st_mode):
+            skip("unexpected pidfile type")
+        with os.fdopen(os.open(pidfile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            pid = f.read(64).strip()
+        if pid.isdecimal() and 0 < int(pid) <= 2**31 - 1:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                pass
+            else:
+                skip(f"live pid={pid}")
+    if before[lockfile]:
+        # Serialize against a concurrent dodo startup until all unlinks finish.
+        fd = os.open(lockfile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if before[sock] and stat.S_ISSOCK(os.lstat(sock).st_mode):
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(0.5)
+            try:
+                probe.connect(sock)
+            except (ConnectionRefusedError, FileNotFoundError):
+                pass
+            else:
+                skip("listener active")
+    if any(identity(path) != before[path] for path in paths):
+        skip("artifacts changed during cleanup")
+    for path in paths:
+        if before[path] and identity(path) == before[path]:
+            os.unlink(path)
+except (OSError, ValueError) as error:
+    skip(str(error))
+PYTHON
 }
 
-log "reset + stop helpers"
-for sock in $HELPER_SOCK_GLOB; do
-  [[ -e "$sock" || -e "${sock}.pid" ]] || continue
-  reset_helper_if_alive "$sock"
-  kill_by_pidfile "$sock" 1
-done
+# Include orphan sidecars even when the socket pathname has already disappeared.
+preserved_live=0
+cleanup_scope() {
+  local pattern=$1 need_sudo=$2 path sock pid
+  local IFS=''
+  local seen=()
+  for path in $pattern $pattern.lock $pattern.pid; do
+    sock=${path%.lock}
+    sock=${sock%.pid}
+    [[ -e "$path" || -L "$path" ]] || continue
+    local duplicate=0 previous
+    for previous in "${seen[@]:-}"; do
+      [[ "$previous" != "$sock" ]] || duplicate=1
+    done
+    [[ $duplicate == 0 ]] || continue
+    seen+=("$sock")
+    kill_by_pidfile "$sock" "$need_sudo"
+    if ! remove_stale_artifacts "$sock"; then
+      preserved_live=1
+    fi
+  done
+}
 
-log "stop clients"
-for sock in $CLIENT_SOCK_GLOB; do
-  [[ -e "$sock" || -e "${sock}.pid" ]] || continue
-  # graceful disconnect if control sock up
-  if [[ -S "$sock" ]]; then
-    python3 - "$sock" <<'PY' 2>/dev/null || true
-import socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(1)
-try:
-    s.connect(sys.argv[1])
-    s.sendall(b'{"op":"disconnect"}\n')
-    s.recv(4096)
-    s.sendall(b'{"op":"shutdown"}\n')
-    s.recv(4096)
-except Exception:
-    pass
-finally:
-    s.close()
-PY
-  fi
-  kill_by_pidfile "$sock" 0
-done
+cleanup_scope "$HELPER_SOCK_GLOB" 1
+cleanup_scope "$CLIENT_SOCK_GLOB" 0
 
 # Fallback argv patterns — cargo debug paths only (never bare "dodo" / dodo.app)
-log "pkill fallback (path-scoped)"
-pkill -f '/dodo-plus/.*/dodo-client' 2>/dev/null || true
-pkill -f '/dodo-plus/.*/dodo-helper' 2>/dev/null || true
-# Only escalate via sudo when a root-owned helper is actually running.
-if pgrep -u 0 -f '/dodo-plus/.*/dodo-helper' >/dev/null 2>&1; then
-  run_sudo pkill -f '/dodo-plus/.*/dodo-helper'
+if [[ $preserved_live == 0 && -z "${DODO_CLIENT_SOCK:-}" && -z "${DODO_HELPER_SOCK:-}" ]]; then
+  log "pkill fallback (path-scoped)"
+  pkill -f '/dodo-plus/.*/dodo-client' 2>/dev/null || true
+  pkill -f '/dodo-plus/.*/dodo-helper' 2>/dev/null || true
+  # Only escalate via sudo when a root-owned helper is actually running.
+  if pgrep -u 0 -f '/dodo-plus/.*/dodo-helper' >/dev/null 2>&1; then
+    run_sudo pkill -f '/dodo-plus/.*/dodo-helper'
+  fi
 fi
-
-rm -f /tmp/dodo-plus-client*.sock /tmp/dodo-plus-client*.sock.lock /tmp/dodo-plus-client*.sock.pid \
-      /tmp/dodo-plus-helper*.sock /tmp/dodo-plus-helper*.sock.lock /tmp/dodo-plus-helper*.sock.pid \
-      2>/dev/null || true
 
 log "done"

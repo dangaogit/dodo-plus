@@ -15,7 +15,8 @@ pub fn pid_path(sock: &Path) -> PathBuf {
 }
 
 pub struct InstanceLock {
-    _file: File,
+    lock: File,
+    pid: File,
     sock: PathBuf,
 }
 
@@ -51,23 +52,54 @@ impl InstanceLock {
         if rc != 0 {
             anyhow::bail!("instance lock held: {}", path.display());
         }
-        write_pidfile(sock, std::process::id())?;
+        // Cleanup may have unlinked the file between open and flock.
+        anyhow::ensure!(same_file(&file, &path), "instance lock path changed");
+        let pid = create_pidfile(sock, std::process::id())?;
         Ok(Self {
-            _file: file,
+            lock: file,
+            pid,
             sock: sock.to_path_buf(),
         })
+    }
+
+    /// Re-establish the named flock before publishing the pid or rebinding.
+    pub fn restore(&mut self) -> anyhow::Result<()> {
+        if !same_file(&self.lock, &lock_path(&self.sock)) {
+            *self = Self::try_acquire(&self.sock)?;
+        } else if !same_file(&self.pid, &pid_path(&self.sock)) {
+            anyhow::ensure!(
+                fs::symlink_metadata(pid_path(&self.sock))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                "pidfile replaced"
+            );
+            self.pid = create_pidfile(&self.sock, std::process::id())?;
+        }
+        Ok(())
     }
 }
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(pid_path(&self.sock));
-        let _ = fs::remove_file(lock_path(&self.sock));
-        // flock released when `_file` closes
+        for (file, path) in [
+            (&self.pid, pid_path(&self.sock)),
+            (&self.lock, lock_path(&self.sock)),
+        ] {
+            if same_file(file, &path) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
+fn same_file(file: &File, path: &Path) -> bool {
+    matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
 pub fn write_pidfile(sock: &Path, pid: u32) -> std::io::Result<()> {
+    create_pidfile(sock, pid).map(drop)
+}
+
+fn create_pidfile(sock: &Path, pid: u32) -> std::io::Result<File> {
     let p = pid_path(sock);
     let euid = unsafe { libc::geteuid() } as u32;
     if let Ok(meta) = fs::symlink_metadata(&p) {
@@ -95,7 +127,8 @@ pub fn write_pidfile(sock: &Path, pid: u32) -> std::io::Result<()> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&p)?;
-    writeln!(f, "{pid}")
+    writeln!(f, "{pid}")?;
+    Ok(f)
 }
 
 pub fn read_pidfile(sock: &Path) -> std::io::Result<Option<u32>> {

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -414,7 +414,9 @@ async fn serve_one(
                                 sock.send_to(&nxdomain_or_empty(query, 2), peer).await?;
                                 return Ok(());
                             }
-                            warn!(%qname, "unrouted DNS lookup failed; using standalone upstream");
+                            if !CONTROL_HEALTH.lock().unwrap().degraded {
+                                warn!(%qname, "unrouted DNS lookup failed; using standalone upstream");
+                            }
                         }
                     }
                 }
@@ -465,7 +467,9 @@ async fn maybe_notify_pave(control_sock: Option<&PathBuf>, query: &[u8], resp: &
         return;
     }
     let ips: Vec<String> = ips.into_iter().map(|ip| ip.to_string()).collect();
-    if let Err(e) = notify_dns_answers(path, &domain, &ips).await {
+    if let Err(e) = notify_dns_answers(path, &domain, &ips).await
+        && warning_due(&mut NOTIFY_WARNING.lock().unwrap())
+    {
         // Client may be mid-connect / disconnected — non-fatal for DNS.
         warn!(%domain, error = %e, "notify_dns_answers failed");
     }
@@ -559,6 +563,27 @@ async fn notify_dns_answers(control_sock: &PathBuf, domain: &str, ips: &[String]
     Ok(())
 }
 
+// Each daemon serves a single configured control socket. Query tasks share
+// these clocks so a burst of simultaneous failures produces one warning.
+struct ControlHealth {
+    degraded: bool,
+    last_warning: Option<Instant>,
+}
+
+static CONTROL_HEALTH: Mutex<ControlHealth> = Mutex::new(ControlHealth {
+    degraded: false,
+    last_warning: None,
+});
+static NOTIFY_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn warning_due(last: &mut Option<Instant>) -> bool {
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    true
+}
+
 struct DnsPolicy {
     filter_aaaa: bool,
     hold: bool,
@@ -576,6 +601,11 @@ async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> 
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
             {
+                let mut health = CONTROL_HEALTH.lock().unwrap();
+                health.degraded = true;
+                if warning_due(&mut health.last_warning) {
+                    warn!(path = %control_sock.display(), "split DNS degraded: dodo-client control socket unreachable");
+                }
                 return Ok(None);
             }
             Err(e) => return Err(e.into()),
@@ -594,6 +624,9 @@ async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> 
             Some(active) => active.as_bool().context("invalid DNS capture policy")?,
             None => true,
         };
+        if std::mem::take(&mut CONTROL_HEALTH.lock().unwrap().degraded) {
+            info!(path = %control_sock.display(), "split DNS recovered");
+        }
         Ok(Some(DnsPolicy {
             filter_aaaa,
             hold,

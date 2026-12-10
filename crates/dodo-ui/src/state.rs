@@ -62,7 +62,16 @@ pub enum ConnState {
     Connecting,
     Connected,
     Holding,
+    Stale,
     Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Latency {
+    Millis(u64),
+    Timeout,
+    ControlUnavailable,
+    Failed,
 }
 
 /// One UI log entry shown in the Core Live Console.
@@ -162,7 +171,8 @@ pub struct AppModel {
     pub endpoint: Signal<Option<String>>,
     pub protocol_label: Signal<String>,
     pub tun_name: Signal<Option<String>>,
-    pub latency_ms: Signal<Option<i64>>,
+    pub latency: Signal<Option<Latency>>,
+    poll_failures: Rc<std::cell::Cell<u8>>,
     pub latency_testing: Signal<bool>,
     pub want_connected: Signal<bool>,
     pub last_error: Signal<Option<String>>,
@@ -261,7 +271,8 @@ impl AppModel {
             endpoint: signal(None)?,
             protocol_label: signal(String::from("Dodo"))?,
             tun_name: signal(None)?,
-            latency_ms: signal(None)?,
+            latency: signal(None)?,
+            poll_failures: Rc::default(),
             latency_testing: signal(false)?,
             want_connected: signal(false)?,
             last_error: signal(None)?,
@@ -348,7 +359,7 @@ impl AppModel {
         let _ = self.endpoint.set(Some("hk.dodo.plus:4433".into()));
         let _ = self.protocol_label.set("HTTP/3".into());
         let _ = self.tun_name.set(Some("utun4".into()));
-        let _ = self.latency_ms.set(Some(18));
+        let _ = self.latency.set(Some(Latency::Millis(18)));
         let _ = self.uptime_secs.set(5058);
         let _ = self.dl_kibs.set(3480.0);
         let _ = self.ul_kibs.set(312.0);
@@ -488,7 +499,7 @@ impl AppModel {
                 self.bridge.send(RequestTag::Disconnect, ControlRequest::Disconnect);
                 self.push_log(LogLevel::Warning, LogModule::Core, "Disconnecting tunnel…");
             }
-            ConnState::Connecting => {}
+            ConnState::Connecting | ConnState::Stale => {}
             ConnState::Disconnected | ConnState::Error | ConnState::NoConfig => {
                 let _ = self.conn_state.set(ConnState::Connecting);
                 self.bridge.send(RequestTag::Connect, ControlRequest::Connect);
@@ -504,6 +515,10 @@ impl AppModel {
     }
 
     pub fn probe_latency(&self) {
+        if matches!(self.conn_state.get(), Ok(ConnState::Stale)) {
+            let _ = self.latency.set(Some(Latency::ControlUnavailable));
+            return;
+        }
         if self.latency_testing.get().unwrap_or(false) {
             return;
         }
@@ -901,7 +916,7 @@ impl AppModel {
         let _ = self.conn_state.set(ConnState::NoConfig);
         let _ = self.endpoint.set(None);
         let _ = self.tun_name.set(None);
-        let _ = self.latency_ms.set(None);
+        let _ = self.latency.set(None);
         let _ = self.uptime_secs.set(0);
         let _ = self.dl_kibs.set(0.0);
         let _ = self.ul_kibs.set(0.0);
@@ -949,13 +964,32 @@ impl AppModel {
 
     fn handle_response(&self, tag: RequestTag, elapsed_ms: u64, res: Result<ControlResponse, String>) {
         let loc = self.locale.get().unwrap_or(Locale::Zh);
+        if matches!(tag, RequestTag::PollStatus)
+            && !matches!(res, Ok(ControlResponse::Status { .. }))
+        {
+            let failures = self.poll_failures.get();
+            self.poll_failures.set(failures.saturating_add(1));
+            if failures == 2 {
+                let _ = self.conn_state.set(ConnState::Stale);
+                *self.prev_bytes.borrow_mut() = None;
+                self.push_log(
+                    LogLevel::Warning,
+                    LogModule::Core,
+                    loc.pick(
+                        "状态轮询失败，吞吐数据已暂停",
+                        "Status polling failed, throughput updates paused",
+                    ),
+                );
+            }
+            return;
+        }
         match res {
             Err(err) => {
                 match tag {
                     RequestTag::PollStatus | RequestTag::PollDnsLog => {}
                     RequestTag::IcmpLatency => {
                         let _ = self.latency_testing.set(false);
-                        let _ = self.latency_ms.set(Some(-1));
+                        let _ = self.latency.set(Some(Latency::ControlUnavailable));
                     }
                     RequestTag::DiagPath
                     | RequestTag::DiagPing { .. }
@@ -963,7 +997,7 @@ impl AppModel {
                     | RequestTag::DiagDns { .. } => {
                         let _ = self.diag_running.set(false);
                         let mut out = self.diag_output.get().unwrap_or_default();
-                        out.push(format!("error: {err}"));
+                        out.push(format!("{} ({err})", loc.control_unavailable()));
                         let _ = self.diag_output.set(out);
                     }
                     RequestTag::ImportProfile => {
@@ -1003,7 +1037,11 @@ impl AppModel {
                 match tag {
                     RequestTag::IcmpLatency => {
                         let _ = self.latency_testing.set(false);
-                        let _ = self.latency_ms.set(Some(-1));
+                        let _ = self.latency.set(Some(if code == "icmp_timeout" {
+                            Latency::Timeout
+                        } else {
+                            Latency::Failed
+                        }));
                     }
                     RequestTag::DiagPath
                     | RequestTag::DiagPing { .. }
@@ -1011,7 +1049,11 @@ impl AppModel {
                     | RequestTag::DiagDns { .. } => {
                         let _ = self.diag_running.set(false);
                         let mut out = self.diag_output.get().unwrap_or_default();
-                        out.push(format!("error ({code}): {message}"));
+                        if code == "icmp_timeout" {
+                            out.push(loc.pick("超时", "Timeout").into());
+                        } else {
+                            out.push(format!("error ({code}): {message}"));
+                        }
                         let _ = self.diag_output.set(out);
                     }
                     RequestTag::ImportProfile => {
@@ -1053,6 +1095,13 @@ impl AppModel {
                 datapath,
                 ..
             }) => {
+                if self.poll_failures.replace(0) >= 3 {
+                    self.push_log(
+                        LogLevel::Info,
+                        LogModule::Core,
+                        loc.pick("状态更新已恢复", "Status updates resumed"),
+                    );
+                }
                 let _ = self.routing_mode.set_if_changed(mode);
                 let _ = self.want_connected.set_if_changed(want_connected);
                 let _ = self.last_error.set(last_error.clone());
@@ -1333,7 +1382,7 @@ impl AppModel {
             Ok(ControlResponse::Injected { .. }) => match tag {
                 RequestTag::IcmpLatency => {
                     let _ = self.latency_testing.set(false);
-                    let _ = self.latency_ms.set(Some(elapsed_ms.max(1) as i64));
+                    let _ = self.latency.set(Some(Latency::Millis(elapsed_ms.max(1))));
                 }
                 RequestTag::DiagPing { target } => {
                     let _ = self.diag_running.set(false);
@@ -1517,5 +1566,53 @@ impl AppModel {
             m_pct,
         );
         [fd_val, flow_val, p_val, m_val]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_status_and_probe_errors_recover_independently() {
+        let _tree = oxiview::UiTree::new().unwrap();
+        let model = AppModel::new(ClientBridge::offline(), false).unwrap();
+        model.conn_state.set(ConnState::Connected).unwrap();
+        for _ in 0..2 {
+            model.handle_response(RequestTag::PollStatus, 1, Err("socket missing".into()));
+        }
+        assert_eq!(model.conn_state.get().unwrap(), ConnState::Connected);
+        let before = model.logs.get().unwrap().len();
+        for _ in 0..4 {
+            model.handle_response(RequestTag::PollStatus, 1, Err("socket missing".into()));
+        }
+        assert_eq!(model.conn_state.get().unwrap(), ConnState::Stale);
+        assert_eq!(model.logs.get().unwrap().len(), before + 1);
+        let status = serde_json::from_value(serde_json::json!({
+            "op":"status", "connected":true, "mode":"rule", "profile_loaded":true
+        }))
+        .unwrap();
+        model.handle_response(RequestTag::PollStatus, 1, Ok(status));
+        assert_eq!(model.conn_state.get().unwrap(), ConnState::Connected);
+        assert_eq!(model.logs.get().unwrap().len(), before + 2);
+        model.handle_response(RequestTag::IcmpLatency, 1, Err("socket missing".into()));
+        assert_eq!(
+            model.latency.get().unwrap(),
+            Some(Latency::ControlUnavailable)
+        );
+        for (code, result) in [
+            ("icmp_timeout", Latency::Timeout),
+            ("debug_icmp_probe_failed", Latency::Failed),
+        ] {
+            model.handle_response(
+                RequestTag::IcmpLatency,
+                1,
+                Ok(ControlResponse::Error {
+                    code: code.into(),
+                    message: String::new(),
+                }),
+            );
+            assert_eq!(model.latency.get().unwrap(), Some(result));
+        }
     }
 }

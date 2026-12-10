@@ -201,7 +201,7 @@ pub(crate) fn connection_footer(model: &AppModel) -> View {
         .bind_theme_role(roles::NEUTRAL_DOT, move || {
             Ok(match conn_s.get()? {
                 ConnState::Connected => roles::OK_DOT,
-                ConnState::Holding | ConnState::Connecting => roles::WARN_DOT,
+                ConnState::Stale | ConnState::Holding | ConnState::Connecting => roles::WARN_DOT,
                 ConnState::Error => roles::ERR_DOT,
                 ConnState::Disconnected | ConnState::NoConfig => roles::NEUTRAL_DOT,
             })
@@ -213,6 +213,7 @@ pub(crate) fn connection_footer(model: &AppModel) -> View {
     let status_text = dlabel(TypeRole::LabelSm, roles::INK, move || {
         let l = loc.get()?;
         let text = match conn_s.get()? {
+            ConnState::Stale => l.pick("状态未知", "Status unknown"),
             ConnState::Connected => l.pick("已安全连接", "Connected"),
             ConnState::Connecting => l.pick("正在建立隧道…", "Connecting…"),
             ConnState::Holding => l.pick("重连暂停", "Holding"),
@@ -227,7 +228,7 @@ pub(crate) fn connection_footer(model: &AppModel) -> View {
         let l = loc.get()?;
         let t = match conn_s.get()? {
             ConnState::Connected | ConnState::Holding => l.pick("断开", "Off"),
-            ConnState::Connecting => l.pick("…", "…"),
+            ConnState::Stale | ConnState::Connecting => l.pick("…", "…"),
             _ => l.pick("连接", "On"),
         };
         Ok(t.to_string())

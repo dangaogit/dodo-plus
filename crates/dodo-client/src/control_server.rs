@@ -416,6 +416,8 @@ fn authorize_control_peer(stream: &UnixStream) -> Result<()> {
 /// Install or clear OpenVPN-style split-default when mode/connection/tun change.
 pub async fn run(cfg: ControlConfig) -> Result<()> {
     let sock_path = cfg.sock_path.clone();
+    let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM watcher")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT watcher")?;
 
     if cfg.replace {
         if let Some(pid) = lifecycle::read_pidfile(&sock_path)? {
@@ -424,7 +426,7 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         }
     }
 
-    let _lock = match InstanceLock::try_acquire(&sock_path) {
+    let mut lock = match InstanceLock::try_acquire(&sock_path) {
         Ok(l) => l,
         Err(e) if !cfg.replace => return Err(e),
         Err(_) => {
@@ -449,6 +451,19 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
                     meta.uid()
                 );
             }
+            anyhow::ensure!(
+                meta.file_type().is_socket(),
+                "expected a stale control socket"
+            );
+            match std::os::unix::net::UnixStream::connect(&sock_path) {
+                Ok(_) => anyhow::bail!("control socket already listening"),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
             std::fs::remove_file(&sock_path)
                 .with_context(|| format!("remove stale sock {}", sock_path.display()))?;
         }
@@ -458,19 +473,11 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         }
     }
 
-    let listener =
-        UnixListener::bind(&sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
-    let bound_meta = std::fs::symlink_metadata(&sock_path)
-        .with_context(|| format!("lstat bound control sock {}", sock_path.display()))?;
-    anyhow::ensure!(
-        !bound_meta.file_type().is_symlink()
-            && bound_meta.file_type().is_socket()
-            && bound_meta.uid() == euid,
-        "bound control sock {} has unexpected type or owner",
-        sock_path.display()
-    );
-    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 0600 {}", sock_path.display()))?;
+    let (mut listener, id) = bind_control(&sock_path)?;
+    let mut guard = SockGuard {
+        path: sock_path.clone(),
+        id,
+    };
     info!(
         version = dodo_core::VERSION,
         git_sha = dodo_core::GIT_SHA,
@@ -523,12 +530,8 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         });
     }
 
-    // Clean up sock file on exit.
-    let sock_cleanup = sock_path.clone();
-    let _guard = SockGuard(sock_cleanup);
-
-    let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM watcher")?;
-    let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT watcher")?;
+    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+    let mut recovery_failed = false;
 
     loop {
         tokio::select! {
@@ -545,6 +548,22 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
             _ = sigint.recv() => {
                 info!("SIGINT");
                 let _ = shutdown_tx.send(true);
+            }
+            _ = watchdog.tick() => {
+                match guard.restore(&mut lock) {
+                    Ok(Some(new_listener)) => {
+                        listener = new_listener;
+                        recovery_failed = false;
+                        info!("control socket restored");
+                    }
+                    Ok(None) => recovery_failed = false,
+                    Err(e) => {
+                        if !recovery_failed {
+                            warn!(error = %e, "control socket recovery deferred");
+                        }
+                        recovery_failed = true;
+                    }
+                }
             }
             accepted = listener.accept() => {
                 match accepted {
@@ -582,11 +601,57 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
     Ok(())
 }
 
-struct SockGuard(PathBuf);
+fn bind_control(sock_path: &std::path::Path) -> Result<(UnixListener, (u64, u64))> {
+    let euid = unsafe { libc::geteuid() } as u32;
+    let listener =
+        UnixListener::bind(sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
+    let bound_meta = std::fs::symlink_metadata(sock_path)
+        .with_context(|| format!("lstat bound control sock {}", sock_path.display()))?;
+    anyhow::ensure!(
+        !bound_meta.file_type().is_symlink()
+            && bound_meta.file_type().is_socket()
+            && bound_meta.uid() == euid,
+        "bound control sock {} has unexpected type or owner",
+        sock_path.display()
+    );
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0600 {}", sock_path.display()))?;
+    Ok((listener, (bound_meta.dev(), bound_meta.ino())))
+}
+
+struct SockGuard {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl SockGuard {
+    fn restore(&mut self, lock: &mut InstanceLock) -> Result<Option<UnixListener>> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    (meta.dev(), meta.ino()) == self.id,
+                    "another entry owns {}",
+                    self.path.display()
+                );
+                lock.restore()?;
+                Ok(None)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                lock.restore()?;
+                let (listener, id) = bind_control(&self.path)?;
+                self.id = id;
+                Ok(Some(listener))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
 
 impl Drop for SockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.id) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -831,7 +896,12 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
                 Err(e) => (
                     ControlResponse::Error {
-                        code: "debug_icmp_probe_failed".into(),
+                        code: if e.is::<tokio::time::error::Elapsed>() {
+                            "icmp_timeout"
+                        } else {
+                            "debug_icmp_probe_failed"
+                        }
+                        .into(),
                         message: format!("{e:#}"),
                     },
                     false,
@@ -2584,7 +2654,7 @@ async fn do_debug_inject(state: &SharedState, hex: &str) -> Result<String> {
     .await;
     restore_probe_streams(state, streams, session_id).await;
     let reply = result
-        .map_err(|_| anyhow::anyhow!("debug_inject timed out after 5s"))?
+        .context("debug_inject timed out after 5s")?
         .context("inject_and_reply")?;
     let reply_hex = tunnel::encode_hex(&reply);
     debug!(

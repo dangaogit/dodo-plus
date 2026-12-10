@@ -101,15 +101,14 @@ impl ClientBridge {
                             break;
                         }
                         WorkerCommand::Request { tag, request } => {
-                            let started = Instant::now();
                             let for_connect = matches!(
                                 request,
                                 ControlRequest::Connect | ControlRequest::Reconnect
                             );
-                            let result = match supervisor.ensure_ready(for_connect) {
-                                Ok(()) => send_control_request(&worker_sock, &request),
-                                Err(err) => Err(err),
-                            };
+                            let ready = supervisor.ensure_ready(for_connect);
+                            let started = Instant::now();
+                            let result =
+                                ready.and_then(|()| send_control_request(&worker_sock, &request));
                             let elapsed_ms = started.elapsed().as_millis() as u64;
                             let _ = evt_tx.send(WorkerEvent::Response {
                                 tag,

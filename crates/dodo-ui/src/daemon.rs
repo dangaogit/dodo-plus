@@ -106,7 +106,7 @@ pub struct ClientSupervisor {
     sock_path: PathBuf,
     owned_child: Option<Child>,
     spawned_helper_sock: Option<String>,
-    initial_spawn_attempted: bool,
+    last_spawn_attempt: Option<Instant>,
 }
 
 impl ClientSupervisor {
@@ -115,7 +115,7 @@ impl ClientSupervisor {
             sock_path,
             owned_child: None,
             spawned_helper_sock: None,
-            initial_spawn_attempted: false,
+            last_spawn_attempt: None,
         }
     }
 
@@ -128,28 +128,39 @@ impl ClientSupervisor {
             install_privileged_daemons_if_needed()?;
         }
 
+        let mut ready = control_sock_connectable(&self.sock_path);
+        if !ready && self.poll_child_alive() {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline && self.poll_child_alive() {
+                std::thread::sleep(Duration::from_millis(100));
+                ready = control_sock_connectable(&self.sock_path);
+                if ready {
+                    break;
+                }
+            }
+        }
+        if ready && !for_connect {
+            return Ok(());
+        }
         let desired_helper = self.preferred_helper_sock();
-        let child_alive = self.poll_child_alive();
-
-        // If we spawned `dodo-client` earlier against the ephemeral socket before the
-        // LaunchDaemon was installed, restart it now against the LaunchDaemon socket.
-        if for_connect
-            && child_alive
-            && self.spawned_helper_sock.as_deref() != Some(desired_helper.as_str())
-            && unix_sock_connectable(Path::new(&desired_helper))
+        if ready {
+            // Only an owned client may need to move to a newly installed helper.
+            let upgrade = self.poll_child_alive()
+                && self.spawned_helper_sock.as_deref() != Some(desired_helper.as_str())
+                && unix_sock_connectable(Path::new(&desired_helper));
+            if !upgrade {
+                return Ok(());
+            }
+        }
+        if !for_connect
+            && self
+                .last_spawn_attempt
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(10))
         {
-            self.shutdown();
+            return Err("dodo-client control socket unavailable during restart backoff".into());
         }
-
-        if control_sock_connectable(&self.sock_path) {
-            return Ok(());
-        }
-
-        // Don't repeatedly spawn on every 1s idle poll if binary is missing or failing.
-        if !for_connect && self.initial_spawn_attempted {
-            return Ok(());
-        }
-        self.initial_spawn_attempted = true;
+        self.shutdown();
+        self.last_spawn_attempt = Some(Instant::now());
 
         let Some(client_bin) = resolve_client_binary() else {
             if for_connect {
@@ -171,11 +182,13 @@ impl ClientSupervisor {
         };
         self.spawned_helper_sock = None;
 
-        // Best-effort graceful disconnect + shutdown so dodo-client restores netcfg cleanly.
-        let _ = send_one_way(&self.sock_path, "{\"op\":\"disconnect\"}\n");
-        let _ = send_one_way(&self.sock_path, "{\"op\":\"shutdown\"}\n");
-
-        let deadline = Instant::now() + Duration::from_secs(2);
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // SIGTERM runs disconnect-equivalent teardown, even with an unlinked socket.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline =
+            Instant::now() + Duration::from_millis(dodo_bridge::lifecycle::CLIENT_REPLACE_GRACE_MS);
         while Instant::now() < deadline {
             match child.try_wait() {
                 Ok(Some(_)) => return,
@@ -192,8 +205,8 @@ impl ClientSupervisor {
             return false;
         };
         match child.try_wait() {
-            Ok(None) => true,
-            _ => {
+            Ok(None) | Err(_) => true,
+            Ok(Some(_)) => {
                 self.owned_child = None;
                 self.spawned_helper_sock = None;
                 false
@@ -219,30 +232,11 @@ impl ClientSupervisor {
     }
 
     fn spawn_client(&mut self, bin: &Path, helper_sock: &str) -> Result<(), String> {
-        let euid = unsafe { libc::geteuid() } as u32;
-        if let Ok(meta) = fs::symlink_metadata(&self.sock_path) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing symlink at control socket {}",
-                    self.sock_path.display()
-                ));
-            }
-            if meta.uid() != euid {
-                return Err(format!(
-                    "refusing control socket {} owned by uid {} (expected {euid})",
-                    self.sock_path.display(),
-                    meta.uid()
-                ));
-            }
-            let _ = fs::remove_file(&self.sock_path);
-        }
-
         let mut args: Vec<String> = vec![
             "--control-sock".into(),
             self.sock_path.display().to_string(),
             "--helper-sock".into(),
             helper_sock.to_string(),
-            "--replace".into(),
         ];
 
         if let Ok(server) = std::env::var("DODO_SERVER")
@@ -314,8 +308,8 @@ impl ClientSupervisor {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        self.owned_child = Some(child);
+        self.shutdown();
         Err(format!(
             "timed out waiting for dodo-client control socket {}",
             self.sock_path.display()
@@ -604,14 +598,6 @@ fn open_log_pair(path: &Path) -> Option<(fs::File, fs::File)> {
     Some((out, err))
 }
 
-fn send_one_way(sock: &Path, line: &str) -> Result<(), String> {
-    let mut stream = dodo_bridge::control::connect_same_uid(sock).map_err(|e| e.to_string())?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    stream
-        .write_all(line.as_bytes())
-        .map_err(|e| e.to_string())
-}
-
 pub fn control_sock_connectable(path: &Path) -> bool {
     dodo_bridge::control::connect_same_uid(path).is_ok()
 }
@@ -676,6 +662,32 @@ fn applescript_string_literal(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_request_waits_for_listener_and_shutdown_only_signals_owned_child() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("ui-grace-{}.sock", std::process::id()));
+        let mut supervisor = ClientSupervisor::new(path.clone());
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        supervisor.owned_child = Some(child);
+        let bind_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            UnixListener::bind(bind_path).unwrap()
+        });
+        supervisor.ensure_ready(false).unwrap();
+        assert_eq!(supervisor.owned_child.as_ref().unwrap().id(), pid);
+        let listener = worker.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener.accept().unwrap();
+        supervisor.shutdown();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn parses_version_stamp_fields() {
