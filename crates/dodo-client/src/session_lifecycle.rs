@@ -1,0 +1,1105 @@
+//! Connection lifecycle and capture ownership.
+use super::*;
+
+pub(super) async fn teardown_session(state: &SharedState) {
+    let lifecycle = state.lock().await.lifecycle.clone();
+    let _operation = lifecycle.lock().await;
+    teardown_session_locked(state).await;
+}
+
+async fn teardown_session_locked(state: &SharedState) {
+    let (helper_sock, no_helper, apply_netcfg, pump) = {
+        let mut st = state.lock().await;
+        let helper_sock = st.helper_sock.clone();
+        let no_helper = st.no_helper;
+        let apply_netcfg = st.apply_netcfg || st.global_routes;
+        let pump = st.clear_session();
+        (helper_sock, no_helper, apply_netcfg, pump)
+    };
+    // Bounded wait: a wedged pump must not block SIGTERM past replace grace.
+    if let Some(h) = pump {
+        if tokio::time::timeout(std::time::Duration::from_secs(2), h)
+            .await
+            .is_err()
+        {
+            warn!("tun pump join timed out during teardown");
+        }
+    }
+    if no_helper {
+        return;
+    }
+    // Always ResetNetcfg when this client applies Capture — even if tun_name was
+    // cleared or connect failed after hijack. Helper owner-watch is the backstop.
+    if apply_netcfg {
+        let helper = helper_sock.clone();
+        let reset = async {
+            helper_client::clear_netcfg_on_disconnect(helper.clone(), Vec::new(), String::new())
+                .await;
+            helper_client::destroy_tun_async(helper).await;
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(8), reset)
+            .await
+            .is_err()
+        {
+            warn!("helper teardown timed out after 8s");
+        }
+    } else {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(8),
+            helper_client::destroy_tun_async(helper_sock),
+        )
+        .await;
+    }
+}
+
+async fn retire_transport_locked(state: &SharedState) {
+    {
+        let mut st = state.lock().await;
+        if st.keep_capture() {
+            st.clear_transport();
+            info!(tun_name = ?st.tun_name, "holding capture while transport reconnects");
+            return;
+        }
+    }
+    teardown_session_locked(state).await;
+}
+
+fn watch_capture(state: SharedState, capture: tun_pump::PumpSession) {
+    let slot = capture.slot.clone();
+    let mut stopped = capture.stopped.clone();
+    // The monitor must not retain the TUN while waiting for the lifecycle lock.
+    drop(capture);
+    tokio::spawn(async move {
+        while !*stopped.borrow() {
+            if stopped.changed().await.is_err() {
+                break;
+            }
+        }
+        let lifecycle = state.lock().await.lifecycle.clone();
+        let _operation = lifecycle.lock().await;
+        {
+            let mut st = state.lock().await;
+            if !st
+                .pump_session
+                .as_ref()
+                .is_some_and(|current| current.slot.same_capture(&slot))
+            {
+                return;
+            }
+            st.last_error = Some("TUN pump stopped; capture reset".into());
+        }
+        teardown_session_locked(&state).await;
+        let st = state.lock().await;
+        if crate::reconnect::should_auto_reconnect(
+            st.want_connected,
+            st.connected,
+            st.session_was_up,
+        ) {
+            st.reconnect_nudge.notify_one();
+        }
+    });
+}
+
+pub(super) async fn sync_global_routes(state: &SharedState) -> Result<()> {
+    let (want, have, helper, no_helper, tun, server, gateway, direct_cidrs, tunnel_cidrs, ipv6) = {
+        let st = state.lock().await;
+        let want = delivery::want_capture(
+            st.mode,
+            st.connected || st.holding(),
+            st.tun_name.is_some(),
+            st.no_helper,
+            st.no_tun_pump,
+        );
+        let have = st.global_routes;
+        let gateway = std::env::var("DODO_ROUTE_GATEWAY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| dodo_helper::netcfg::detect_default_gateway().ok())
+            .unwrap_or_else(|| "mock-gw".into());
+        (
+            want,
+            have,
+            st.helper_sock.clone(),
+            st.no_helper,
+            st.tun_name.clone(),
+            st.server
+                .and_then(|s| helper_client::server_ipv4_host(&s.to_string())),
+            gateway,
+            st.config_doc.capture_direct_cidrs(),
+            st.config_doc.capture_exception_cidrs(),
+            st.ipv6,
+        )
+    };
+    if no_helper {
+        return Ok(());
+    }
+    // Re-apply while Capture is on so reload / rule edits re-diff bypass CIDRs.
+    if want {
+        let Some(tun) = tun else { return Ok(()) };
+        let server = server.unwrap_or_else(|| "198.51.100.1".into());
+        // Loopback server: still record exclude in mock; real skip unless DODO_ROUTE_DEST.
+        let server = std::env::var("DODO_ROUTE_DEST")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(server);
+        helper_client::apply_global_routes_async(
+            helper.clone(),
+            tun.clone(),
+            server,
+            gateway.clone(),
+            direct_cidrs,
+            tunnel_cidrs,
+        )
+        .await?;
+        if let Err(e) = helper_client::sync_ipv6_capture_async(helper, tun, gateway, ipv6).await {
+            warn!(error = %e, "IPv6 capture unavailable; raw IPv6 leakage protection is not guaranteed");
+        }
+        let mut st = state.lock().await;
+        st.global_routes = true;
+        if !have {
+            info!("global split-default routes applied");
+        }
+    } else if have {
+        if let Err(e) = helper_client::clear_ipv6_capture_async(helper.clone()).await {
+            warn!(error = %e, "clear IPv6 capture failed");
+        }
+        helper_client::clear_global_routes_async(helper, server).await;
+        let mut st = state.lock().await;
+        st.global_routes = false;
+        info!("global split-default routes cleared");
+    }
+    Ok(())
+}
+
+pub(super) async fn do_reconnect(state: &SharedState) -> Result<ControlResponse> {
+    {
+        let mut st = state.lock().await;
+        if st.server.is_none() {
+            return Ok(ControlResponse::Error {
+                code: dodo_bridge::control::ERR_NO_PROFILE.into(),
+                message: "请先导入配置，或显式指定 --server".into(),
+            });
+        }
+        st.connect_revision = st.connect_revision.wrapping_add(1);
+        st.connect_cancel.notify_waiters();
+        st.want_connected = true;
+    }
+    {
+        let lifecycle = state.lock().await.lifecycle.clone();
+        let _operation = lifecycle.lock().await;
+        retire_transport_locked(state).await;
+    }
+    match do_connect(state).await {
+        Ok(resp) => {
+            let mut st = state.lock().await;
+            st.last_error = None;
+            Ok(resp)
+        }
+        Err(e) => {
+            let retry = {
+                let mut st = state.lock().await;
+                st.last_error = Some(format!("{e:#}"));
+                crate::reconnect::should_auto_reconnect(
+                    st.want_connected,
+                    st.connected,
+                    st.session_was_up,
+                )
+            };
+            if retry {
+                state.lock().await.reconnect_nudge.notify_one();
+            }
+            Err(e)
+        }
+    }
+}
+
+pub(super) async fn do_connect(state: &SharedState) -> Result<ControlResponse> {
+    let (lifecycle, revision) = {
+        let st = state.lock().await;
+        (st.lifecycle.clone(), st.connect_revision)
+    };
+    let _operation = lifecycle.lock().await;
+    {
+        let st = state.lock().await;
+        if revision != st.connect_revision || !st.want_connected {
+            return Ok(st.state_response());
+        }
+    }
+    let cancel = state.lock().await.connect_cancel.clone();
+    let cancelled = cancel.notified();
+    tokio::pin!(cancelled);
+    cancelled.as_mut().enable();
+    {
+        let st = state.lock().await;
+        if revision != st.connect_revision || !st.want_connected {
+            return Ok(st.state_response());
+        }
+    }
+    let (target, mode) = {
+        let st = state.lock().await;
+        crate::flight_recorder::protect(
+            st.password
+                .iter()
+                .chain(st.session_token.iter())
+                .chain(st.tls.key_pem.iter())
+                .cloned(),
+        );
+        (
+            st.diagnostic_target()
+                .context("no_profile: import a profile or pass --server")?,
+            st.transport_mode(),
+        )
+    };
+    let attempt = uuid::Uuid::new_v4().to_string();
+    let started = Instant::now();
+    let result = crate::flight_recorder::ATTEMPT.scope(attempt.clone(), async {
+    crate::flight_recorder::record("connect_attempt_begin", serde_json::json!({"revision":revision,"transport":mode,"quic_peer":target.peer,"tcp_peer":target.tcp_peer}));
+    crate::network_evidence::trigger(target.clone(), "connect_attempt");
+    if mode == dodo_core::profile::TransportMode::Quic {
+        // Capture setup must not hold up cancellation or transport establishment.
+        tokio::spawn(crate::network_evidence::observe_icmp(target.clone()));
+    }
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => Err(anyhow::anyhow!("connect cancelled")),
+        result = connect_session(state, revision) => result,
+    }
+    }).await;
+    crate::flight_recorder::record(
+        "connect_attempt_end",
+        serde_json::json!({"attempt_id":attempt,"transport":mode,
+        "elapsed_ms":started.elapsed().as_millis() as u64,"ok":result.is_ok(),"error":result.as_ref().err().map(|e| format!("{e:#}"))}),
+    );
+    if result.is_err() {
+        if state.lock().await.connect_revision == revision {
+            crate::flight_recorder::incident("connect_failed");
+            crate::network_evidence::trigger(target, "connect_failed");
+        }
+        retire_transport_locked(state).await;
+        let mut st = state.lock().await;
+        if revision == st.connect_revision && !st.session_was_up {
+            st.want_connected = false;
+        }
+    }
+    result
+}
+
+async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlResponse> {
+    // Fast path: already connected.
+    {
+        let mut st = state.lock().await;
+        let live = st.connected && st.connection.is_some();
+        if live {
+            st.want_connected = true;
+            st.session_was_up = true;
+            return Ok(st.state_response());
+        }
+    }
+
+    let retained_capture = state.lock().await.holding();
+    if retained_capture {
+        // Refresh the physical gateway and server exclusion before any redial.
+        sync_global_routes(state).await?;
+    }
+    {
+        let (helper_sock, no_helper) = {
+            let st = state.lock().await;
+            (st.helper_sock.clone(), st.no_helper)
+        };
+        maybe_flush_system_dns(helper_sock, no_helper).await;
+    }
+
+    let (server, helper_sock, no_helper, transport_mode) = {
+        let st = state.lock().await;
+        let mode = st.transport_mode();
+        let server = if mode == dodo_core::profile::TransportMode::TlsTcp {
+            st.tcp_server
+                .context("tls_tcp requires transport.tls_tcp_remote")?
+        } else {
+            st.server
+                .context("no_profile: import a profile or pass --server")?
+        };
+        (server, st.helper_sock.clone(), st.no_helper, mode)
+    };
+
+    // Each QUIC stage has its own 8s budget so a slow handshake does not steal ping/auth time.
+    let dial_started = Instant::now();
+    let mut capacity = crate::persist::load_prefs().capacity;
+    if capacity.stream_window_kib.is_none() && std::env::var_os("DODO_QUIC_STREAM_WINDOW").is_some()
+    {
+        capacity.stream_window_kib =
+            Some(dodo_core::quic_limits::quic_stream_window_bytes() / 1024);
+    }
+    capacity.validate()?;
+    let resources = dodo_core::capacity::Resources::detect();
+    let initial_limits = capacity.resolve(&resources, None);
+    anyhow::ensure!(
+        initial_limits.transport_connections > 0 && initial_limits.proxy_flows > 0,
+        "insufficient FD/memory headroom for a tunnel connection"
+    );
+    info!(%server, "[DODO-DIAG] connect begin");
+    let (tls, camouflage_spec, ech_enabled, ech_b64, sni, username, password, session_tok) = {
+        let st = state.lock().await;
+        (
+            st.tls.clone(),
+            st.camouflage.clone(),
+            st.ech_enabled,
+            st.ech_config_list_b64.clone(),
+            st.sni.clone(),
+            st.username.clone(),
+            st.password.clone(),
+            st.session_token.clone(),
+        )
+    };
+    let camouflage = dodo_core::camouflage_parse(&camouflage_spec);
+    let ech_bytes = ech_b64.as_deref().filter(|s| !s.is_empty()).and_then(|s| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(s).ok()
+    });
+    let ech_grease = ech_enabled || camouflage.prefer_ech_grease();
+    let quic_protocol = state
+        .lock()
+        .await
+        .profile_yaml
+        .as_deref()
+        .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok())
+        .map(|p| p.transport.quic_protocol)
+        .unwrap_or_default();
+    let handshake_budget = if transport_mode == dodo_core::profile::TransportMode::Quic {
+        quic::STAGE_TIMEOUT * 2
+    } else {
+        quic::STAGE_TIMEOUT
+    };
+    let (endpoint, conn) = quic::await_stage_for(handshake_budget, "handshake", server, async {
+        if transport_mode == dodo_core::profile::TransportMode::TlsTcp {
+            let name = sni
+                .as_deref()
+                .or_else(|| camouflage.sni_hint())
+                .unwrap_or("localhost");
+            let conn = dodo_transport::dial_h2(
+                server,
+                name,
+                dodo_transport::client_tls(&tls)?,
+                dodo_transport::Limits {
+                    max_streams: initial_limits.transport_streams,
+                    stream_window: initial_limits.stream_window_bytes,
+                    connection_window: 64 * 1024,
+                    data_frame_budget: dodo_transport::Limits::data_frame_budget_for_window(
+                        initial_limits.connection_window_bytes,
+                    ),
+                },
+            )
+            .await?;
+            return Ok((None, conn));
+        }
+        let (endpoint, conn) = quic::dial_profile(
+            server,
+            &tls,
+            &*camouflage,
+            ech_grease,
+            ech_bytes.as_deref(),
+            sni.as_deref(),
+            Some(&initial_limits),
+            quic_protocol,
+        )
+        .await?;
+        Ok((Some(endpoint), conn))
+    })
+    .await?;
+    info!(
+        %server,
+        connection_id = conn.stable_id(),
+        elapsed_ms = dial_started.elapsed().as_millis() as u64,
+        stage = "ping",
+        "[DODO-DIAG] connect stage"
+    );
+    let ping_started = Instant::now();
+    let (token, peer_capacity) =
+        quic::await_stage("ping", server, quic::ping_capacity(&conn)).await?;
+    let ping_elapsed = ping_started.elapsed();
+    let transport_profile = state
+        .lock()
+        .await
+        .profile_yaml
+        .as_deref()
+        .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok())
+        .map(|p| p.transport)
+        .unwrap_or_default();
+    let udp_datagram = transport_profile.udp_datagram.enabled(
+        conn.protocol(),
+        peer_capacity
+            .as_ref()
+            .map_or(&[], |p| p.features.as_slice()),
+    );
+    let tcp_connect = transport_profile.tcp_mode.use_connect(
+        conn.protocol(),
+        peer_capacity
+            .as_ref()
+            .map_or(&[], |p| p.features.as_slice()),
+    )?;
+    let capacity_limits = crate::tcp_pool::resolve_limits(
+        &capacity,
+        &resources,
+        peer_capacity.as_ref(),
+        conn.protocol(),
+        udp_datagram,
+        ping_elapsed,
+    );
+    let capacity_limits = if tcp_connect {
+        capacity_limits.for_tcp_connect(&resources)
+    } else {
+        capacity_limits
+    };
+    anyhow::ensure!(
+        capacity_limits.proxy_flows > 0,
+        "insufficient memory for tunnel TCP relay"
+    );
+    info!(
+        ?capacity_limits,
+        ping_elapsed_ms = ping_elapsed.as_millis() as u64,
+        "[DODO-DIAG] negotiated datapath capacity"
+    );
+    info!(
+        %server,
+        stage = "auth",
+        elapsed_ms = dial_started.elapsed().as_millis() as u64,
+        "[DODO-DIAG] connect stage"
+    );
+    let user = username.as_deref().unwrap_or("").trim();
+    let pass = password.as_deref().unwrap_or("");
+    let open_dev = matches!(tls.mode, TlsMode::Dev) && server.ip().is_loopback();
+    if !user.is_empty() {
+        if pass.is_empty() {
+            anyhow::bail!(
+                "profile has username `{user}` but no password; set credentials before connect"
+            );
+        }
+        quic::await_stage("auth", server, quic::auth_roundtrip(&conn, user, pass)).await?;
+        info!(user = %user, "AUTH registered");
+    } else if let Some(ref sess) = session_tok {
+        quic::await_stage("auth", server, quic::session_roundtrip(&conn, sess)).await?;
+        info!("SESSION registered");
+    } else if open_dev {
+        // DEBUG shell local dodo-server has no --require-session; allow bare PING.
+        info!(%server, "AUTH skipped (dev loopback open endpoint)");
+    } else {
+        anyhow::bail!(
+            "credentials required before connect (username/password or session token); \
+             open endpoints are only allowed for tls.mode=dev on loopback"
+        );
+    }
+    let conn = if transport_mode == dodo_core::profile::TransportMode::TlsTcp {
+        let max = capacity_limits.peer_tcp_channels;
+        if let Some(requested) = capacity.tcp_channels {
+            anyhow::ensure!(
+                max > 0,
+                "server does not support TCP data channels; select automatic for legacy compatibility"
+            );
+            anyhow::ensure!(
+                requested <= max,
+                "requested {requested} data channels exceeds server limit {max}"
+            );
+            anyhow::ensure!(
+                requested <= capacity_limits.tcp_channels,
+                "insufficient local resources for requested TCP channels"
+            );
+        }
+        if max > 0 {
+            anyhow::ensure!(
+                capacity_limits.tcp_channels > 0,
+                "no local capacity for TCP channels"
+            );
+            let name = sni
+                .as_deref()
+                .or_else(|| camouflage.sni_hint())
+                .unwrap_or("localhost");
+            // Each two-member wave has an independent handshake allowance.
+            quic::await_stage_for(
+                Duration::from_secs(8 * (1 + capacity_limits.tcp_channels.div_ceil(2)) as u64),
+                "tcp_pool",
+                server,
+                crate::tcp_pool::connect(
+                    conn,
+                    server,
+                    name,
+                    dodo_transport::client_tls(&tls)?,
+                    dodo_transport::Limits {
+                        max_streams: capacity_limits.transport_streams,
+                        stream_window: capacity_limits.stream_window_bytes.min(
+                            capacity_limits.connection_window_bytes / capacity_limits.tcp_channels,
+                        ),
+                        connection_window: capacity_limits.connection_window_bytes
+                            / capacity_limits.tcp_channels,
+                        data_frame_budget: dodo_transport::Limits::data_frame_budget_for_window(
+                            capacity_limits.connection_window_bytes / capacity_limits.tcp_channels,
+                        ),
+                    },
+                    capacity_limits.tcp_channels,
+                ),
+            )
+            .await?
+        } else {
+            conn.set_receive_window(initial_limits.connection_window_bytes);
+            conn
+        }
+    } else {
+        conn
+    };
+    if udp_datagram
+        && tcp_connect
+        && peer_capacity
+            .as_ref()
+            .is_some_and(|peer| peer.features.iter().any(|feature| feature == "udp_pool_v1"))
+        && let dodo_transport::Connection::Pool(pool) = &conn
+        && pool.members().len() >= 2
+    {
+        pool.enable_shared_udp();
+    }
+    info!(
+        %server,
+        stage = "open_tunnel",
+        elapsed_ms = dial_started.elapsed().as_millis() as u64,
+        "[DODO-DIAG] connect stage"
+    );
+    let tunnel_streams = quic::await_stage(
+        "open_tunnel",
+        server,
+        tunnel::open_tunnel_framed(&conn, udp_datagram),
+    )
+    .await?;
+    let _ = token;
+    info!(%server, elapsed_ms = dial_started.elapsed().as_millis() as u64, "connect verified via PING/PONG + tunnel stream");
+
+    let mock_pair = state.lock().await.tun_mock_pair.clone();
+    let (tun_name, tun_fd) = if retained_capture {
+        let st = state.lock().await;
+        (
+            st.tun_name.clone(),
+            Some(dup_owned_fd(
+                st.tun_fd.as_ref().context("holding TUN missing")?,
+            )?),
+        )
+    } else if let Some(path) = mock_pair {
+        let fd = helper_client::receive_mock_tun(path).await?;
+        (Some("bench-pair".into()), Some(fd))
+    } else if no_helper {
+        (None, None)
+    } else {
+        info!(stage = "helper_create_tun", "[DODO-DIAG] connect stage");
+        let mtu = dodo_core::tun_mtu::datagram_mtu(
+            dodo_core::tun_mtu(),
+            udp_datagram.then(|| conn.max_datagram_size()).flatten(),
+        );
+        let (name, fd) = helper_client::create_tun_async_mtu(helper_sock.clone(), mtu)
+            .await
+            .context("helper create_tun after transport authentication")?;
+        info!(tun_name = %name, "helper create_tun ok");
+        (Some(name), Some(fd))
+    };
+
+    // Snapshot DHCP DNS before hijack points the iface at 127.0.0.1.
+    if !retained_capture {
+        let discovered = tokio::task::spawn_blocking(crate::system_dns::discover_resolvers)
+            .await
+            .ok()
+            .flatten();
+        let mut st = state.lock().await;
+        if let Some(r) = discovered {
+            st.system_dns = Some(r.primary);
+        } else if st.system_dns.is_none() {
+            st.system_dns = crate::system_dns::discover();
+        }
+    }
+
+    // P6: DNS hijack + host route (opt-in via --apply-netcfg / DODO_APPLY_NETCFG=1).
+    let (mut dns_ifaces, mut route_dest) = if retained_capture {
+        let st = state.lock().await;
+        (st.dns_ifaces.clone(), st.route_dest.clone())
+    } else {
+        (None, None)
+    };
+    let apply_netcfg = {
+        let st = state.lock().await;
+        st.apply_netcfg
+    };
+    if apply_netcfg && !retained_capture {
+        if let Some(ref name) = tun_name {
+            if let Some(host) = helper_client::server_ipv4_host(&server.to_string()) {
+                match helper_client::apply_netcfg_on_connect(
+                    helper_sock.clone(),
+                    name.clone(),
+                    host.clone(),
+                )
+                .await
+                {
+                    Ok((ifaces, dest)) => {
+                        info!(?ifaces, %dest, "helper netcfg applied");
+                        dns_ifaces = Some(ifaces);
+                        route_dest = Some(dest);
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "helper netcfg apply failed (continuing connect)");
+                    }
+                }
+            }
+        }
+    } else {
+        info!("skip netcfg apply (pass --apply-netcfg to enable DNS/routes)");
+    }
+
+    let no_tun_pump = {
+        let st = state.lock().await;
+        st.no_tun_pump
+    };
+    let spawn_pump =
+        !no_tun_pump && !tunnel::should_skip_tun_pump(tun_name.as_deref()) && tun_fd.is_some();
+    if !spawn_pump {
+        info!(
+            tun_name = ?tun_name,
+            no_tun_pump,
+            "skip TUN pump; use debug_inject for datapath"
+        );
+    }
+
+    // When pumping real utun, open a second bi-stream so debug_* probes still work.
+    let probe_streams = if spawn_pump {
+        info!(stage = "open_probe_stream", "[DODO-DIAG] connect stage");
+        Some(
+            quic::await_stage("open_probe_tunnel", server, tunnel::open_tunnel(&conn))
+                .await
+                .context("open probe tunnel bi-stream alongside TUN pump")?,
+        )
+    } else {
+        None
+    };
+
+    {
+        let abort = {
+            let st = state.lock().await;
+            !st.want_connected || revision != st.connect_revision
+        };
+        if abort {
+            info!("connect aborted before session commit");
+            drop(tunnel_streams);
+            drop(probe_streams);
+            drop(conn);
+            drop(endpoint);
+            {
+                let mut st = state.lock().await;
+                st.tun_name = tun_name;
+                st.tun_fd = tun_fd;
+                st.dns_ifaces = dns_ifaces;
+                st.route_dest = route_dest;
+            }
+            teardown_session_locked(state).await;
+            if !no_helper {
+                helper_client::destroy_tun_async(helper_sock).await;
+            }
+            let st = state.lock().await;
+            return Ok(st.state_response());
+        }
+    }
+
+    let (session_id, watch_health, watch_traffic) = {
+        let old_pump = {
+            let mut st = state.lock().await;
+            // Another connect may have won the race; prefer keeping the newer session
+            // only if we still own the slot (not already connected by peer).
+            let already = st.connected && st.connection.is_some();
+            if already {
+                st.want_connected = true;
+                st.session_was_up = true;
+                drop(tunnel_streams);
+                drop(probe_streams);
+                drop(conn);
+                drop(endpoint);
+                drop(tun_fd);
+                return Ok(st.state_response());
+            }
+            if retained_capture {
+                st.clear_transport();
+                None
+            } else {
+                st.clear_session()
+            }
+        };
+        if let Some(h) = old_pump {
+            let _ = h.await;
+        }
+
+        let mut st = state.lock().await;
+        if !st.want_connected || revision != st.connect_revision {
+            anyhow::bail!("connect cancelled");
+        }
+        st.endpoint = endpoint;
+        st.connection = Some(conn.clone());
+        st.tun_name = tun_name;
+        st.dns_ifaces = dns_ifaces;
+        st.route_dest = route_dest;
+        st.connected = true;
+        st.want_connected = true;
+        st.session_was_up = true;
+        st.last_dns_diagnostic = None;
+        if let Some(peer) = st
+            .server
+            .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
+            .and_then(|s| s.parse().ok())
+        {
+            st.delivery.set_server_peer(Some(peer));
+        }
+
+        let reader = st.health.reader.clone();
+        st.health = crate::health::HealthCounters::with_limits(capacity_limits);
+        if retained_capture {
+            st.health.reader = reader;
+        }
+        st.health.flow_cache_evictions = st.delivery.flow_cache_evictions.clone();
+        st.health.classify_no_domain = st.delivery.classify_no_domain.clone();
+        if spawn_pump {
+            let fd = tun_fd.expect("spawn_pump requires tun_fd");
+            let opts = tun_pump::PumpOpts {
+                traffic: st.traffic.clone(),
+                health: st.health.clone(),
+                delivery: st.delivery.clone(),
+                ifindex: crate::direct_bind::physical_ifindex().ok(),
+                quic: Some(conn.clone()),
+                tcp_connect,
+                sni_peek: st
+                    .profile_yaml
+                    .as_deref()
+                    .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok())
+                    .is_none_or(|p| p.delivery.sni_peek),
+            };
+            if let Some(session) = st.pump_session.as_ref() {
+                session.install(tunnel_streams, &opts);
+                st.tun_fd = Some(fd);
+            } else {
+                // Keep a client-side FD alive for the session. Pump abort must not
+                // destroy utun before / during global route install.
+                let pump_fd = dup_owned_fd(&fd).context("dup utun fd for pump")?;
+                st.tun_fd = Some(fd);
+                let (pump, session) = tun_pump::spawn_capture(pump_fd, tunnel_streams, opts)?;
+                st.pump = Some(pump);
+                watch_capture(state.clone(), session.clone());
+                st.pump_session = Some(session);
+            }
+            st.tunnel = probe_streams;
+            info!("TUN pump spawned");
+        } else {
+            st.tunnel = Some(tunnel_streams);
+            st.tun_fd = tun_fd;
+        }
+        (st.session_gen, st.health.clone(), st.traffic.clone())
+    };
+
+    // Keep diagnostics bound to this session even if teardown replaces AppState.
+    crate::diagnostics::log_snapshot(
+        "connected",
+        session_id,
+        &conn,
+        &watch_health,
+        &watch_traffic,
+    );
+
+    // Install split-default before relying on the pump; helper still holds a FD too.
+    info!(
+        session_gen = session_id,
+        stage = "sync_routes",
+        "[DODO-DIAG] connect stage"
+    );
+    if let Err(e) = sync_global_routes(state).await {
+        warn!(error = %e, "global routes sync after connect failed");
+    }
+    info!(
+        session_gen = session_id,
+        elapsed_ms = dial_started.elapsed().as_millis() as u64,
+        "[DODO-DIAG] connect ready"
+    );
+
+    let can_probe = peer_capacity.as_ref().is_some_and(|caps| {
+        caps.features
+            .iter()
+            .any(|f| f == dodo_transport::PATH_PROBE_FEATURE)
+    });
+    // A silent one-way outage need not close the socket.
+    let watch_state = Arc::clone(state);
+    let evidence_state = state.clone();
+    let evidence_conn = conn.clone();
+    let evidence_health = watch_health.clone();
+    let evidence_traffic = watch_traffic.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut n = 0u64;
+        loop {
+            tokio::select! { _ = evidence_conn.closed() => break, _ = tick.tick() => {} }
+            let target = match evidence_state.try_lock() {
+                Ok(st) if st.session_gen == session_id && st.connected => st.diagnostic_target(),
+                Ok(_) => break,
+                Err(_) => continue,
+            };
+            let Some(target) = target else {
+                break;
+            };
+            crate::diagnostics::log_snapshot(
+                "flight_sample",
+                session_id,
+                &evidence_conn,
+                &evidence_health,
+                &evidence_traffic,
+            );
+            if n % 6 == 0 && evidence_conn.mode() == dodo_core::profile::TransportMode::Quic {
+                crate::network_evidence::observe_icmp(target.clone()).await;
+            }
+            if n % 12 == 0 && evidence_conn.mode() == dodo_core::profile::TransportMode::Quic {
+                crate::network_evidence::trigger(target, "healthy_baseline");
+            }
+            n += 1;
+        }
+    });
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        let stalled = crate::reconnect::wait_for_stalled_path(&conn, can_probe);
+        tokio::pin!(stalled);
+        let close_reason = loop {
+            tokio::select! {
+                biased;
+                reason = conn.closed() => break reason,
+                _ = &mut stalled => {
+                    crate::diagnostics::log_snapshot("path_stalled", session_id, &conn, &watch_health, &watch_traffic);
+                    crate::flight_recorder::incident("path_stalled");
+                    conn.close(0u32.into(), b"path stalled");
+                    if let Ok(st) = watch_state.try_lock() {
+                        if let Some(target) = st.diagnostic_target() {
+                            crate::network_evidence::trigger(target, "path_stalled");
+                        }
+                    }
+                    warn!(session_gen = session_id, connection_id = conn.stable_id(),
+                          "[DODO-DIAG] path stalled; closing to reconnect");
+                    break conn.closed().await;
+                }
+                _ = interval.tick() => {
+                    // Never emit periodic snapshots for retired sessions or wait
+                    // on a busy control lock just to produce diagnostics.
+                    let current = watch_state.try_lock().ok().map(|st| st.session_gen == session_id).unwrap_or(false);
+                    if current {
+                        crate::diagnostics::log_snapshot("periodic", session_id, &conn, &watch_health, &watch_traffic);
+                    }
+                }
+            }
+        };
+        crate::diagnostics::log_snapshot(
+            "closed",
+            session_id,
+            &conn,
+            &watch_health,
+            &watch_traffic,
+        );
+        let still_current = {
+            let st = watch_state.lock().await;
+            st.session_gen == session_id
+        };
+        info!(session_gen = session_id, connection_id = conn.stable_id(), still_current,
+            session_age_ms = started.elapsed().as_millis() as u64,
+            reason = %close_reason, reason_kind = ?close_reason,
+            "[DODO-DIAG] transport connection closed");
+        if still_current {
+            let (wanted, target) = {
+                let st = watch_state.lock().await;
+                (st.want_connected, st.diagnostic_target())
+            };
+            if wanted {
+                crate::flight_recorder::incident("transport_closed");
+                if let Some(target) = target {
+                    crate::network_evidence::trigger(target, "transport_closed");
+                }
+            }
+            let lifecycle = watch_state.lock().await.lifecycle.clone();
+            let _operation = lifecycle.lock().await;
+            {
+                let mut st = watch_state.lock().await;
+                if st.session_gen != session_id {
+                    return;
+                }
+                if matches!(close_reason.application_code, Some(2 | 3)) {
+                    st.want_connected = false;
+                    st.session_was_up = false;
+                    st.last_error = Some(close_reason.to_string());
+                }
+            }
+            retire_transport_locked(&watch_state).await;
+            let retry = {
+                let st = watch_state.lock().await;
+                crate::reconnect::should_auto_reconnect(
+                    st.want_connected,
+                    st.connected,
+                    st.session_was_up,
+                )
+            };
+            if retry {
+                info!("scheduling auto-reconnect after unexpected close");
+                watch_state.lock().await.reconnect_nudge.notify_one();
+            }
+        }
+    });
+
+    let st = state.lock().await;
+    Ok(st.state_response())
+}
+
+pub(super) async fn auto_reconnect_loop(state: SharedState, shutdown: &mut watch::Receiver<bool>) {
+    let nudge = {
+        let st = state.lock().await;
+        Arc::clone(&st.reconnect_nudge)
+    };
+    let mut failures: u32 = 0;
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+            _ = nudge.notified() => {}
+        }
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let should = {
+                let st = state.lock().await;
+                crate::reconnect::should_auto_reconnect(
+                    st.want_connected,
+                    st.connected,
+                    st.session_was_up,
+                )
+            };
+            if !should {
+                failures = 0;
+                break;
+            }
+            let delay = crate::reconnect::backoff_delay(failures);
+            if !delay.is_zero() {
+                info!(?delay, failures, "[DODO-DIAG] auto-reconnect backoff");
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                    _ = nudge.notified() => {
+                        failures = 0;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            let should = {
+                let st = state.lock().await;
+                crate::reconnect::should_auto_reconnect(
+                    st.want_connected,
+                    st.connected,
+                    st.session_was_up,
+                )
+            };
+            if !should {
+                failures = 0;
+                break;
+            }
+            info!(failures, "[DODO-DIAG] auto-reconnect attempting");
+            match do_connect(&state).await {
+                Ok(_) => {
+                    let ok = { state.lock().await.connected };
+                    if ok {
+                        info!("[DODO-DIAG] auto-reconnect succeeded");
+                        {
+                            let mut st = state.lock().await;
+                            st.last_error = None;
+                        }
+                        failures = 0;
+                        break;
+                    }
+                    failures = 0;
+                    break;
+                }
+                Err(e) => {
+                    warn!(failures, error = %e, "[DODO-DIAG] auto-reconnect failed");
+                    {
+                        let mut st = state.lock().await;
+                        st.last_error = Some(format!("{e:#}"));
+                    }
+                    failures = failures.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+impl AppState {
+    /// Cancel pump/session bookkeeping. Returns the pump [`JoinHandle`] so the
+    /// caller can `await` it (utun FD closes only after the pump task drops).
+    pub(super) fn clear_session(&mut self) -> Option<JoinHandle<()>> {
+        self.clear_transport();
+        let pump = self.pump.take().map(|h| {
+            h.abort();
+            h
+        });
+        self.pump_session = None;
+        self.tun_fd = None;
+        self.tun_name = None;
+        self.dns_ifaces = None;
+        self.route_dest = None;
+        self.global_routes = false;
+        self.system_dns = None;
+        crate::system_dns::invalidate();
+        pump
+    }
+
+    pub(super) fn keep_capture(&self) -> bool {
+        self.kill_switch
+            && self.want_connected
+            && self.session_was_up
+            && self.tun_fd.is_some()
+            && self.pump.as_ref().is_none_or(|task| !task.is_finished())
+    }
+
+    pub(super) fn holding(&self) -> bool {
+        !self.connected && self.keep_capture()
+    }
+
+    pub(super) fn clear_transport(&mut self) {
+        self.dns_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        if let Some(conn) = self.connection.as_ref() {
+            crate::diagnostics::log_snapshot(
+                "teardown",
+                self.session_gen,
+                conn,
+                &self.health,
+                &self.traffic,
+            );
+            info!(
+                session_gen = self.session_gen,
+                want_connected = self.want_connected,
+                "[DODO-DIAG] session teardown requested"
+            );
+        }
+        if let Some(session) = self.pump_session.as_ref() {
+            session.slot.clear();
+        }
+        // Dropping TunnelStreams closes the QUIC bi-stream halves (mock / no-pump).
+        if let Some(mut t) = self.tunnel.take() {
+            let _ = t.send.finish();
+        }
+        self.connected = false;
+        if let Some(conn) = self.connection.take() {
+            conn.close(0u32.into(), b"disconnect");
+        }
+        self.endpoint = None;
+        self.dns_cache.clear();
+        self.dns_neg.clear();
+        self.session_gen = self.session_gen.wrapping_add(1);
+    }
+}

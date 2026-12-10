@@ -1,0 +1,25 @@
+# Production server profile example (AlmaLinux 9 / Debian).
+# Copy to /etc/dodo-plus/server.yaml and adjust tls/listen/auth.
+kind: server
+listen: "0.0.0.0:443"
+# Optional TCP transport; leave disabled until the port is available.
+# tls_tcp:
+#   listen: "0.0.0.0:8443"
+datapath: udp
+sni: www.example-cdn.com
+tls:
+  mode: files
+  cert: /etc/dodo-plus/certs/server.crt
+  key: /etc/dodo-plus/certs/server.key
+  # CA used when issuing client profiles (ovpn-like):
+  ca: /etc/dodo-plus/certs/ca.crt
+auth:
+  require_session: true
+  tokens:
+    - replace-me-with-a-long-secret
+  # users:
+  #   - name: alice
+  #     password_hash: "$argon2id$..."
+ech:
+  enabled: true
+alpn: dodo/0

@@ -1,0 +1,28 @@
+# Multi-stage build: compile dodo-server on AlmaLinux 9 (glibc match), run on almalinux:9.
+# Production target is x86_64. On Apple Silicon use buildx:
+#   docker buildx build --platform linux/amd64 -f deploy/docker/Dockerfile.almalinux9 -t dodo-server:alma9 .
+#
+# Native (linux/amd64 host):
+#   docker build -f deploy/docker/Dockerfile.almalinux9 -t dodo-server:alma9 .
+
+FROM almalinux:9 AS builder
+RUN dnf install -y gcc openssl-devel perl make git \
+    && dnf clean all
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain stable --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+WORKDIR /src
+ARG DODO_GIT_SHA=
+ARG DODO_GIT_DIRTY=0
+ENV DODO_GIT_SHA=$DODO_GIT_SHA \
+    DODO_GIT_DIRTY=$DODO_GIT_DIRTY
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY vendor ./vendor
+RUN cargo build --release -p dodo-server \
+    && strip target/release/dodo-server
+
+FROM almalinux:9
+COPY --from=builder /src/target/release/dodo-server /usr/local/bin/dodo-server
+EXPOSE 4433/udp 8443/tcp
+CMD ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "udp"]

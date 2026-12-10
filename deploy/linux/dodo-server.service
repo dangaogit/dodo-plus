@@ -1,0 +1,25 @@
+[Unit]
+Description=Dodo Plus QUIC server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dodo
+Group=dodo
+ExecStart=/usr/local/bin/dodo-server --profile /etc/dodo-plus/server.yaml --require-session --max-clients 32 --admin-sock /run/dodo-plus/server-admin.sock
+Restart=on-failure
+RestartSec=2
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/dodo-plus /var/log/dodo-plus
+RuntimeDirectory=dodo-plus
+LogsDirectory=dodo-plus
+# Soft default is 1024; HTTP/3 + per-query DNS sockets hit EMFILE and look like a dead tunnel.
+LimitNOFILE=65536
+Environment=RUST_LOG=dodo_server=info
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+# Multi-stage build: compile dodo-server, run on debian:bookworm-slim.
+# Build from repo root:
+#   docker build -f deploy/docker/Dockerfile.debian -t dodo-server:debian .
+
+FROM rust:1-bookworm AS builder
+WORKDIR /src
+ARG DODO_GIT_SHA=
+ARG DODO_GIT_DIRTY=0
+ENV DODO_GIT_SHA=$DODO_GIT_SHA \
+    DODO_GIT_DIRTY=$DODO_GIT_DIRTY
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY vendor ./vendor
+RUN cargo build --release -p dodo-server \
+    && strip target/release/dodo-server
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/dodo-server /usr/local/bin/dodo-server
+EXPOSE 4433/udp 8443/tcp
+CMD ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "udp"]

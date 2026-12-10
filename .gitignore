@@ -1,0 +1,61 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Packaging & release outputs
+/dist/
+*.AppImage
+*.deb
+*.rpm
+*.dmg
+*.pkg
+*.tar.gz
+*.notarize.zip
+
+# macOS / OS
+.DS_Store
+*.dSYM.zip
+*.dSYM
+Thumbs.db
+.AppleDouble
+.LSOverride
+
+# IDE, editors & local agent tooling
+.idea/
+.vscode/
+.agents/
+.claude/
+.codex/
+.cursor/
+.gemini/
+.local/
+.direnv/
+*.swp
+*.swo
+*~
+
+# Env, secrets & generated local TLS fixtures
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.mobileprovision
+dev-certs/
+/fixtures/tls/*
+!/fixtures/tls/.gitkeep
+
+# Logs & local data
+*.log
+logs/
+.tmp/
+.cache/
+data/
+*.mmdb
+
+# Test / coverage
+coverage/
+lcov.info
+tarpaulin-report.html

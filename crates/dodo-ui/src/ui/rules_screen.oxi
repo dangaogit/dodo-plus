@@ -1,0 +1,14 @@
+// Routing Rules screen (S3 visual rule table + composer and S4 YAML editor + compiler feedback).
+
+use crate::ui::rules_screen::{rules_root, visual_branch, yaml_branch};
+use crate::ui::ScreenProps;
+
+/// Mounts the visual rule table and YAML editor workspaces.
+pub(crate) view rules_screen(props: ScreenProps) {
+    let visual = visual_branch(&props.model);
+    let yaml = yaml_branch(&props.model);
+    <Node style_patch={rules_root()}>
+        {visual}
+        {yaml}
+    </Node>
+}

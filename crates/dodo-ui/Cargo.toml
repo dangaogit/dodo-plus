@@ -1,0 +1,28 @@
+[package]
+name = "dodo-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Native desktop UI for Dodo Plus powered by oxiview (.oxi Linear Precision)"
+
+[[bin]]
+name = "dodo-plus"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dodo-bridge.workspace = true
+dodo-core.workspace = true
+oxiview.workspace = true
+oxiview-macros.workspace = true
+oxiview-style.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+oxiview-macros.workspace = true
+oxiview-style.workspace = true

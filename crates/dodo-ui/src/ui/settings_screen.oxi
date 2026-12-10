@@ -1,0 +1,20 @@
+// Settings workbench (S6a transport & capacity and S6b profile, credentials & system).
+
+use crate::ui::settings_screen::{
+    profile_system_branch, settings_body, settings_root, settings_subnav, transport_capacity_branch,
+};
+use crate::ui::ScreenProps;
+
+/// Mounts the two-pane Settings workbench for real `dodo-client` configuration options.
+pub(crate) view settings_screen(props: ScreenProps) {
+    let subnav = settings_subnav(&props.model);
+    let tc = transport_capacity_branch(&props.model);
+    let ps = profile_system_branch(&props.model);
+    <Node style_patch={settings_root()}>
+        {subnav}
+        <Node style_patch={settings_body()}>
+            {tc}
+            {ps}
+        </Node>
+    </Node>
+}

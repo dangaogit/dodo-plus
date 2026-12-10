@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#080917">
+<title>Hello World</title>
+<style>
+* { box-sizing: border-box }
+html, body { margin: 0; height: 100%; background: #080917 }
+body { color: #f7feff; font-family: "Arial Black", "Helvetica Neue", system-ui, sans-serif }
+main { position: relative; display: grid; place-items: center; min-height: 100%; min-height: 100svh; isolation: isolate; overflow: hidden;
+  background: radial-gradient(ellipse at 85% 18%, #382077 0, transparent 48%), radial-gradient(ellipse at 12% 85%, #0b5056 0, transparent 48%), #080917 }
+.portal { position: absolute; z-index: -1; width: min(115vw, 115vh); aspect-ratio: 1; border-radius: 50%;
+  transform: perspective(900px) rotateX(56deg) rotateZ(-28deg); }
+.portal i { position: absolute; inset: var(--inset); border: 2px solid #7bf7fa6b; border-left-color: #e0ffff; border-right-color: #b365ff;
+  border-radius: 50%; box-shadow: 0 0 14px #82fffc55, inset 0 0 12px #9c5fff55; animation: orbit 9s linear infinite; }
+.portal i:nth-child(even) { animation-direction: reverse }
+.rays { position: absolute; inset: -60%; z-index: -2; opacity: .55; pointer-events: none;
+  background: repeating-conic-gradient(from 22deg at 50% 50%, transparent 0 13.8deg, #9388ff72 14deg, transparent 14.25deg 29deg);
+  mask-image: radial-gradient(circle, transparent 4%, black 40%, transparent 74%); animation: rush 1.5s cubic-bezier(.13,.8,.19,1) both; }
+h1 { margin: 0; font-weight: 1000; font-style: italic; font-size: clamp(2rem, min(20vw, 32vh), 16rem); line-height: .82; letter-spacing: -.085em; text-align: center;
+  transform: rotate(-6deg); filter: drop-shadow(0 .035em 0 #5027b0) drop-shadow(-.018em -.012em 0 #90fff7) drop-shadow(0 .08em .12em #05030f); }
+h1 span { display: block; padding: .09em .15em; animation: impact .95s cubic-bezier(.16,1,.25,1) both; }
+h1 span:last-child { color: #9cfcff; background: linear-gradient(108deg,#77ffe5 10%,#eafaff 38%,#fff 48%,#9cbfff 58%,#ba7bff 83%);
+  background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation-delay: .13s; }
+@keyframes orbit { to { transform: rotate(360deg) } }
+@keyframes rush { from { transform: scale(.55) rotate(-8deg); opacity: 0 } to { transform: scale(1) } }
+@keyframes impact { from { opacity: 0; transform: translateX(-.65em) scale(1.45); filter: blur(.055em) } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important } }
+</style>
+</head>
+<body>
+<main>
+  <div class="rays" aria-hidden="true"></div>
+  <div class="portal" aria-hidden="true"><i style="--inset:0%"></i><i style="--inset:4%"></i><i style="--inset:15%"></i><i style="--inset:17%"></i></div>
+  <h1><span>HELLO</span> <span>WORLD</span></h1>
+</main>
+</body>
+</html>

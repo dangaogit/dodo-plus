@@ -1,0 +1,234 @@
+version = 1
+palette = "linear"
+
+[tokens.colors]
+scrim = "#00000080"
+modal_shadow = "#00000038"
+button_shadow = "#1213160D"
+thumb_shadow = "#12131614"
+
+[dark.colors]
+scrim = "#000000B3"
+modal_shadow = "#00000073"
+button_shadow = "#00000059"
+thumb_shadow = "#00000073"
+
+[rules.canvas]
+background = "@canvas"
+
+[rules.base]
+background = "@base"
+border_color = "@border_subtle"
+
+[rules.sidebar]
+background = "@canvas"
+border_color = "@border_subtle"
+
+[rules.header]
+background = "@base"
+border_color = "@border_subtle"
+
+[rules.card]
+background = "@elevated"
+border_color = "@border_subtle"
+border_radii = 8
+
+[rules.inset]
+background = "@base"
+border_color = "@border_subtle"
+border_radii = 6
+
+[rules.code-well]
+background = "@base"
+border_color = "@border_subtle"
+border_radii = 6
+
+[rules.divider]
+background = "@border_subtle"
+
+[rules.nav-item]
+border_radii = 6
+transition = { duration_ms = 80, easing = "ease-out" }
+
+[rules.nav-item.hovered]
+background = "@container"
+
+[rules.nav-item.focused]
+focus_ring = { color = "@focus_ring", width = 2, offset = -2 }
+
+[rules.nav-item-active]
+background = "@accent_container"
+border_radii = 6
+
+[rules.nav-item-active.focused]
+focus_ring = { color = "@focus_ring", width = 2, offset = -2 }
+
+[rules.nav-bar]
+background = "@accent"
+border_radii = 2
+
+[rules.brand-mark]
+background = "@accent"
+border_radii = 6
+
+[rules.ink]
+text_color = "@text_primary"
+
+[rules.secondary]
+text_color = "@text_secondary"
+
+[rules.muted]
+text_color = "@text_muted"
+
+[rules.accent-text]
+text_color = "@accent"
+
+[rules.on-accent-text]
+text_color = "@on_accent"
+
+[rules.ok-badge]
+background = "@diff_add_bg"
+border_color = "@diff_add_accent"
+border_radii = 12
+
+[rules.ok-text]
+text_color = "@diff_add_text"
+
+[rules.ok-dot]
+background = "@diff_add_accent"
+border_radii = 4
+
+[rules.warn-badge]
+background = "@warning_bg"
+border_color = "@warning_border"
+border_radii = 6
+
+[rules.warn-text]
+text_color = "@warning_text"
+
+[rules.warn-dot]
+background = "@warning_border"
+border_radii = 4
+
+[rules.err-badge]
+background = "@error_bg"
+border_color = "@error"
+border_radii = 6
+
+[rules.err-text]
+text_color = "@error"
+
+[rules.err-dot]
+background = "@error"
+border_radii = 4
+
+[rules.accent-badge]
+background = "@accent_container"
+border_color = "@accent"
+border_radii = 4
+
+[rules.neutral-badge]
+background = "@container"
+border_color = "@border_subtle"
+border_radii = 4
+
+[rules.neutral-dot]
+background = "@text_muted"
+border_radii = 4
+
+[rules.danger-card]
+background = "@elevated"
+border_color = "@error"
+border_radii = 8
+
+[rules.danger-button]
+background = "@error_bg"
+border_color = "@error"
+border_radii = 6
+transition = { duration_ms = 80, easing = "ease-out" }
+
+[rules.danger-button.hovered]
+background = "@error_bg"
+border_color = "@error"
+
+[rules.danger-button.pressed]
+scale = 0.98
+
+[rules.danger-button.focused]
+focus_ring = { color = "@error", width = 2, offset = 2 }
+
+[rules.table-header]
+background = "@base"
+border_color = "@border_subtle"
+
+[rules.table-row]
+border_color = "@border_subtle"
+
+[rules.table-row.hovered]
+background = "@container"
+
+[rules.modal-scrim]
+background = "@scrim"
+
+[rules.modal-panel]
+background = "@elevated"
+border_color = "@border_subtle"
+border_radii = 10
+box_shadow = { color = "@modal_shadow", offset_y = 16, blur = 40 }
+
+[rules.seg-track]
+background = "@container"
+border_color = "@border_subtle"
+border_radii = 8
+
+[rules.seg-item]
+border_color = "#00000000"
+border_radii = 6
+transition = { duration_ms = 80, easing = "ease-out" }
+
+[rules.seg-item.hovered]
+background = "@container_high"
+
+[rules.seg-item-active]
+background = "@control_thumb"
+border_color = "@border_subtle"
+border_radii = 6
+box_shadow = { color = "@thumb_shadow", offset_y = 1, blur = 2 }
+
+[rules.chip-btn]
+background = "@elevated"
+border_color = "@border_subtle"
+border_radii = 4
+transition = { duration_ms = 80, easing = "ease-out" }
+
+[rules.chip-btn.hovered]
+background = "@container"
+border_color = "@border_strong"
+
+[rules.chip-btn-ok]
+background = "@diff_add_bg"
+border_color = "@diff_add_accent"
+border_radii = 4
+
+[rules.chip-btn-accent]
+background = "@accent_container"
+border_color = "@accent"
+border_radii = 4
+
+[rules.accent-btn]
+background = "@accent"
+border_color = "@accent"
+border_radii = 6
+transition = { duration_ms = 80, easing = "ease-out" }
+
+[rules.accent-btn.hovered]
+background = "@accent_hover"
+border_color = "@accent_hover"
+
+[rules.accent-btn.pressed]
+background = "@accent_pressed"
+border_color = "@accent_pressed"
+scale = 0.98
+
+[rules.accent-btn.focused]
+focus_ring = { color = "@focus_ring", width = 2, offset = 2 }

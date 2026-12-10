@@ -1,0 +1,28 @@
+# AlmaLinux 9 build using rsproxy.cn for rustup + crates.io (CN networks).
+# Usage:
+#   DODO_DOCKERFILE=deploy/docker/Dockerfile.almalinux9.cn ./scripts/package-linux-amd64.sh
+
+FROM almalinux:9 AS builder
+RUN dnf install -y gcc openssl-devel perl make git \
+    && dnf clean all
+ENV RUSTUP_DIST_SERVER=https://rsproxy.cn \
+    RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+RUN curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh \
+    | sh -s -- -y --default-toolchain stable --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+WORKDIR /src
+ARG DODO_GIT_SHA=
+ARG DODO_GIT_DIRTY=0
+ENV DODO_GIT_SHA=$DODO_GIT_SHA \
+    DODO_GIT_DIRTY=$DODO_GIT_DIRTY
+COPY deploy/docker/cargo-rsproxy.toml /root/.cargo/config.toml
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY vendor ./vendor
+RUN cargo build --release -p dodo-server \
+    && strip target/release/dodo-server
+
+FROM almalinux:9
+COPY --from=builder /src/target/release/dodo-server /usr/local/bin/dodo-server
+EXPOSE 4433/udp 8443/tcp
+CMD ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "udp"]

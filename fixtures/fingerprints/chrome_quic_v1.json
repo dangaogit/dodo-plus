@@ -1,0 +1,9 @@
+{
+  "strategy": "chrome_quic_v1",
+  "sni": "www.example-cdn.com",
+  "alpn": [
+    "h3"
+  ],
+  "prefer_http_alpn": true,
+  "prefer_ech_grease": true
+}

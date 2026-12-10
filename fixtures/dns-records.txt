@@ -1,0 +1,5 @@
+# Extra records for dodo-dns-stub --records-file (A / AAAA / TXT).
+# Built-ins still apply; these override/extend by name.
+file.fixture.test A 198.51.100.30
+file6.fixture.test AAAA 2001:db8::30
+filetxt.fixture.test TXT dodo-records-file

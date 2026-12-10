@@ -1,0 +1,172 @@
+use dodo_core::capacity::ServerLimits;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+/// Process admission pools. Permits cover pending, active and draining owners.
+pub struct ServerRuntime {
+    pub limits: ServerLimits,
+    pub tcp_connections: Arc<Semaphore>,
+    pub outbound_sockets: Arc<Semaphore>,
+    /// Shared weighted memory pool, in KiB: legacy TCP/UDP 1024, CONNECT 64.
+    pub outbound_memory: Arc<Semaphore>,
+    pub dns_pending: Arc<Semaphore>,
+    pub tunnel_streams: Arc<Semaphore>,
+    pub transport_connections: Arc<Semaphore>,
+    pub pools: std::sync::Mutex<crate::tcp_pool::Pools>,
+    pub logical_sessions: Arc<Semaphore>,
+}
+
+impl ServerRuntime {
+    pub fn new(limits: ServerLimits) -> Arc<Self> {
+        Self::with_clients(limits, 8)
+    }
+    pub fn with_clients(mut limits: ServerLimits, clients: usize) -> Arc<Self> {
+        // Fair per-session ceiling, leaving two physical slots for handshakes.
+        // The global listener semaphore remains the final admission authority.
+        let share = (limits.max_transport_connections as usize).saturating_sub(2) / clients.max(1);
+        limits.capabilities.max_tcp_channels = limits
+            .capabilities
+            .max_tcp_channels
+            .min(share.saturating_sub(1) as u32);
+        Arc::new(Self {
+            pools: Default::default(),
+            logical_sessions: Arc::new(Semaphore::new(clients.max(1))),
+            tcp_connections: Arc::new(Semaphore::new(limits.max_tcp_connections as usize)),
+            outbound_sockets: Arc::new(Semaphore::new(limits.max_outbound_sockets as usize)),
+            outbound_memory: Arc::new(Semaphore::new(
+                (limits.resources.outbound_memory_bytes.saturating_sub(
+                    u64::from(limits.max_dns_pending) * dodo_core::capacity::DNS_PENDING_BYTES,
+                ) / 1024)
+                    .min(Semaphore::MAX_PERMITS as u64) as usize,
+            )),
+            dns_pending: Arc::new(Semaphore::new(limits.max_dns_pending as usize)),
+            tunnel_streams: Arc::new(Semaphore::new(limits.max_tunnel_streams as usize)),
+            transport_connections: Arc::new(Semaphore::new(
+                limits.max_transport_connections as usize,
+            )),
+            limits,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn shared_socket_pool_counts_pending_tcp_and_multiple_udp_instances() {
+        use dodo_core::{
+            TCP_SYN, TcpRelay, TcpV4Packet, UdpNat, UdpV4Packet, build_tcp_v4, build_udp_v4,
+        };
+        use std::{net::Ipv4Addr, time::Duration};
+        use tokio::{
+            net::{TcpListener, UdpSocket},
+            sync::mpsc,
+            time::timeout,
+        };
+        let local = dodo_core::capacity::Resources {
+            memory_bytes: 1024 * 1024 * 1024,
+            fd_soft: 8192,
+            fd_open: 32,
+        };
+        let mut limits = dodo_core::capacity::ServerCapacity::default().resolve(&local);
+        limits.max_outbound_sockets = 1;
+        limits.max_tcp_connections = 1;
+        let runtime = super::ServerRuntime::new(limits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut replies) = mpsc::channel(8);
+        let tcp = TcpRelay::with_connection_budget(tx.clone(), runtime.tcp_connections.clone())
+            .with_shared_socket_budget(runtime.outbound_sockets.clone());
+        let udp_a = UdpNat::with_socket_budget(tx.clone(), runtime.outbound_sockets.clone());
+        let udp_b = UdpNat::with_socket_budget(tx, runtime.outbound_sockets.clone());
+        let syn = build_tcp_v4(&TcpV4Packet {
+            src: Ipv4Addr::new(10, 0, 0, 2),
+            dst: Ipv4Addr::LOCALHOST,
+            src_port: 40001,
+            dst_port: listener.local_addr().unwrap().port(),
+            seq: 1,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 65535,
+            payload: vec![],
+        })
+        .unwrap();
+        let datagram = build_udp_v4(&UdpV4Packet {
+            src: Ipv4Addr::new(10, 0, 0, 2),
+            dst: Ipv4Addr::LOCALHOST,
+            src_port: 40002,
+            dst_port: remote.local_addr().unwrap().port(),
+            payload: b"live".to_vec(),
+        })
+        .unwrap();
+        tcp.handle_ip(&syn).await.unwrap();
+        assert_eq!(
+            runtime.outbound_sockets.available_permits(),
+            0,
+            "pending TCP must reserve before dialing"
+        );
+        udp_a.handle_ip(&datagram).await.unwrap();
+        assert_eq!(udp_a.flow_count().await, 0);
+        let (_accepted, _) = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(1), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(tcp);
+        timeout(Duration::from_secs(1), async {
+            while runtime.outbound_sockets.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        udp_a.handle_ip(&datagram).await.unwrap();
+        udp_b.handle_ip(&datagram).await.unwrap();
+        assert_eq!(
+            udp_b.flow_count().await,
+            0,
+            "separate stream NATs must share the process ceiling"
+        );
+        let mut buf = [0; 32];
+        let (_, mapped) = timeout(Duration::from_secs(1), remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        // Exhaustion refuses only a new owner; admitted UDP can still exchange data.
+        remote.send_to(b"healthy", mapped).await.unwrap();
+        let reply = timeout(Duration::from_secs(1), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dodo_core::parse_udp_v4(&reply).unwrap().payload, b"healthy");
+        udp_a.shutdown_and_wait().await;
+        assert_eq!(runtime.outbound_sockets.available_permits(), 1);
+        udp_b.handle_ip(&datagram).await.unwrap();
+        udp_b.shutdown_and_wait().await;
+        assert_eq!(runtime.outbound_sockets.available_permits(), 1);
+        assert_eq!(runtime.tcp_connections.available_permits(), 1);
+    }
+
+    #[test]
+    fn advertised_channels_fit_all_logical_sessions_and_reserved_connections() {
+        let local = dodo_core::capacity::Resources {
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            fd_soft: 8192,
+            fd_open: 32,
+        };
+        let limits = dodo_core::capacity::ServerCapacity {
+            max_tcp_channels: Some(64),
+            ..Default::default()
+        }
+        .resolve_for_clients(&local, 32);
+        let runtime = super::ServerRuntime::with_clients(limits.clone(), 32);
+        assert!(
+            32 * (runtime.limits.capabilities.max_tcp_channels + 1) + 2
+                <= runtime.limits.max_transport_connections
+        );
+        let scarce = super::ServerRuntime::with_clients(limits, 1024);
+        assert_eq!(scarce.limits.capabilities.max_tcp_channels, 0);
+    }
+}

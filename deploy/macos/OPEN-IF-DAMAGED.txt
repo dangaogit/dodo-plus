@@ -1,0 +1,23 @@
+安装与清理：
+
+1. 把 DodoPlus 拖到「应用程序」。
+2. 从「应用程序」打开 DodoPlus；应用会询问是否推出仍挂载的安装磁盘。
+3. 以后从「应用程序」或 Dock 启动，不需要再次打开 DMG。
+
+推出安装磁盘不会卸载 DodoPlus，也不会删除下载的 DMG 文件。
+
+如果 macOS 提示「DodoPlus 已损坏，无法打开」：
+
+这不是安装包坏了。钉钉 / 浏览器下载会加上隔离属性，未公证的 App
+会被 Gatekeeper 拦下（Intel 和 Apple Silicon 都一样）。
+
+把 DodoPlus 拖到「应用程序」后，打开「终端」执行：
+
+  xattr -cr /Applications/DodoPlus.app
+  open /Applications/DodoPlus.app
+
+或双击「如果提示已损坏请双击.command」。
+
+正式对外分发请用 Developer ID 签名 + 公证：
+
+  ./scripts/package-macos-dmg.sh --sign

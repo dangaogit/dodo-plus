@@ -1,0 +1,20 @@
+mode: rule
+default_outbound: DIRECT
+outbounds:
+  - name: DIRECT
+    type: direct
+  - name: TUNNEL
+    type: tunnel
+  - name: REJECT
+    type: reject
+rules:
+  - domain: example.com
+    outbound: TUNNEL
+  - domain: tunnel.fixture.test
+    outbound: TUNNEL
+  - domain: direct.fixture.test
+    outbound: DIRECT
+  - domain-regex: "^ads\\..+\\.bad$"
+    outbound: REJECT
+  - ip-cidr: 10.0.0.0/8
+    outbound: DIRECT

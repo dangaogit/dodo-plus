@@ -1,0 +1,13 @@
+# JSON is a YAML subset; the runner needs only Python's standard library.
+{
+  "seconds": 30,
+  "scenarios": [
+    {"id": "tcp1-clean", "transports": ["quic", "h2"], "delay_ms": 0, "loss_pct": 0, "tcp_flows": 1},
+    {"id": "tcp1-wan", "transports": ["quic", "h2"], "delay_ms": 90, "loss_pct": 0, "tcp_flows": 1},
+    {"id": "tcp1-lossy", "transports": ["quic", "h2"], "delay_ms": 90, "loss_pct": 1, "seconds": 90, "tcp_flows": 1},
+    {"id": "tcp64", "transports": ["quic", "h2"], "delay_ms": 90, "loss_pct": 0.5, "seconds": 90, "tcp_flows": 64},
+    {"id": "udp-pps", "transports": ["quic", "h2"], "delay_ms": 0, "loss_pct": 0, "tcp_flows": 0, "udp_flows": 8, "payload": 64, "pps_steps": [1000, 5000, 10000, 20000, 50000, 100000]},
+    {"id": "udp-lat", "transports": ["quic", "h2"], "delay_ms": 90, "loss_pct": 1, "seconds": 90, "tcp_flows": 1, "udp_flows": 8, "payload": 1200, "pps": 400},
+    {"id": "flows-1008", "transports": ["quic"], "delay_ms": 0, "loss_pct": 0, "tcp_flows": 1008, "short_connections": true}
+  ]
+}

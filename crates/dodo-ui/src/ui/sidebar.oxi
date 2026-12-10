@@ -1,0 +1,22 @@
+// Persistent left navigation sidebar mounted for the full window lifetime.
+
+use crate::ui::sidebar::{
+    brand_header, connection_footer, locale_switcher, nav_list, sidebar_patch,
+};
+use crate::ui::{ScreenProps, hdivider, roles};
+
+/// Mounts the 220pt Linear Precision navigation sidebar and bottom connection summary card.
+pub(crate) view sidebar(props: ScreenProps) {
+    let brand = brand_header(&props.model);
+    let nav = nav_list(&props.model);
+    let lang = locale_switcher(&props.model);
+    let footer = connection_footer(&props.model);
+    <Node theme_type={roles::SIDEBAR} style_patch={sidebar_patch()}>
+        {brand}
+        {hdivider()}
+        {nav}
+        {lang}
+        {hdivider()}
+        {footer}
+    </Node>
+}

@@ -1,0 +1,51 @@
+# Architecture decisions (index)
+
+## Platform decisions
+
+| ID | Topic | Verdict |
+|----|-------|---------|
+| D1 | Own VPN platform | Yes — QUIC/HTTP/3 + TLS-TCP server + clients |
+| D2 | Stack | Pure Rust workspace (core, transport, bridge, client, server, helper, dns-stub, bench, desktop UI) |
+| D3 | Desktop UI | Native [`oxiview`](https://github.com/oxiview/oxiview) (`.oxi` declarative modules + Linear Precision `theme.toml` in `crates/dodo-ui`), talking directly to `dodo-client`'s Unix control socket |
+
+## ADRs (in-repo)
+
+| ID | Topic | Verdict | Doc |
+|----|--------|---------|-----|
+| ADR 0001 | Privilege split (UI / client / helper) | Implemented; LaunchDaemon install available | [`docs/adr/0001-privilege-split.md`](adr/0001-privilege-split.md) · [`docs/macos-launchdaemon.md`](macos-launchdaemon.md) |
+| ADR 0002 | Residual cleanup & single-instance | flock/pidfile + `--replace` + cleanup script | [`docs/adr/0002-residual-cleanup.md`](adr/0002-residual-cleanup.md) |
+| ADR 0003 | Capture on utun, Delivery in userspace | Classify DIRECT/TUNNEL in client; DNS does not pave `/32` | [`docs/adr/0003-userspace-delivery.md`](adr/0003-userspace-delivery.md) · [`docs/userspace-delivery.md`](userspace-delivery.md) |
+| ADR 0004 | Negotiated datapath capacity | Resource-bounded admission; preserve live flows | [`docs/adr/0004-negotiated-datapath-capacity.md`](adr/0004-negotiated-datapath-capacity.md) · [`docs/datapath-capacity.md`](datapath-capacity.md) |
+| ADR 0005 | QUIC + TCP/TLS transport | Manual QUIC/TLS-TCP implemented (M1); automatic fallback planned (M2) | [`docs/adr/0005-dual-transport-fallback.md`](adr/0005-dual-transport-fallback.md) |
+| ADR 0006 | Multi-channel TCP/H2 connection group | Implemented (1 reserved control/DNS + 1–64 data channels per session) | [`docs/adr/0006-tcp-connection-group.md`](adr/0006-tcp-connection-group.md) |
+| ADR 0007 | Holding kill-switch across reconnects | Implemented; retains Capture & fails DNS closed while reconnecting | [`docs/adr/0007-kill-switch.md`](adr/0007-kill-switch.md) |
+| ADR 0008 | HTTP semantic transport | HTTP/3 over QUIC default; HTTP/2 over TLS-TCP optional | [`docs/adr/0008-http-semantic-transport.md`](adr/0008-http-semantic-transport.md) · [`docs/transport-protocol.md`](transport-protocol.md) |
+| ADR 0009 | Client-terminated tunnel TCP | Implemented behind negotiated `tcp_connect` (`TcpRelay` + HTTP `CONNECT` splice) | [`docs/adr/0009-client-terminated-tcp.md`](adr/0009-client-terminated-tcp.md) |
+
+## Workspace layout
+
+```
+dodo-plus/
+├── README.md                 # English guide & source build instructions
+├── README_ZH.md              # Simplified Chinese guide & source build instructions
+├── CONTEXT.md                # Domain context & ubiquitous language
+├── DESIGN.md                 # Linear Precision UI specification (oxiview)
+├── LICENSE-APACHE            # Apache-2.0 license
+├── LICENSE-MIT               # MIT license
+├── docs/
+│   ├── decisions.md          # this file
+│   ├── helper-protocol.md    # privileged helper IPC schema
+│   └── adr/                  # Architecture Decision Records (0001–0009)
+├── crates/
+│   ├── dodo-core/            # rules + profile + TLS/QUIC + userspace relays
+│   ├── dodo-bridge/          # control-socket, helper IPC, and lifecycle wire types
+│   ├── dodo-transport/       # HTTP/3 (QUIC) and HTTP/2 (TLS-TCP) transport framing
+│   ├── dodo-server/          # tunnel server binary
+│   ├── dodo-client/          # client runtime daemon + Unix control socket
+│   ├── dodo-helper/          # privileged TUN / route / DNS helper
+│   ├── dodo-dns-stub/        # local Fake-IP & outbound-aware DNS stub
+│   ├── dodo-ui/              # native oxiview (.oxi) desktop UI (`dodo-plus`)
+│   └── dodo-bench/           # rootless socketpair datapath load generator
+├── deploy/                   # macOS LaunchDaemons, Linux systemd & Docker configs
+└── Cargo.toml                # workspace manifest
+```

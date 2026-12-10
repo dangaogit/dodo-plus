@@ -1,0 +1,1829 @@
+//! Bounded QUIC and HTTP/2 over TLS sessions. Sessions own their drivers and allow bounded shutdown flushing.
+#[cfg(target_os = "linux")]
+mod h2_tcp;
+mod h3;
+mod protected_datagram;
+use anyhow::{Context, Result, bail, ensure};
+use bytes::{Buf, Bytes};
+use dodo_core::profile::{TlsSpec, TransportMode};
+pub use h3::{H3DatagramStats, accept_h3, connect_h3};
+use std::{
+    fmt,
+    net::{SocketAddr, SocketAddrV4},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, mpsc, watch};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    Ping,
+    Auth,
+    Pool,
+    Ip,
+    IpCapsule,
+    UdpLane,
+    Connect(SocketAddrV4),
+}
+
+/// Session peers advertising this feature accept a fresh, empty Ping request
+/// after authentication. Its HTTP response proves both directions still work.
+pub const PATH_PROBE_FEATURE: &str = "path_probe_v1";
+impl StreamKind {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Ping => "/dodo/v1/ping",
+            Self::Auth => "/dodo/v1/auth",
+            Self::Pool => "/dodo/v1/pool",
+            Self::Ip | Self::IpCapsule => "/dodo/v1/ip",
+            Self::UdpLane => "/dodo/v1/udp-pool",
+            Self::Connect(_) => unreachable!("CONNECT uses authority form"),
+        }
+    }
+    fn requires_capsules(self) -> bool {
+        matches!(self, Self::IpCapsule | Self::UdpLane)
+    }
+    fn capsule_header(self, headers: &http::HeaderMap) -> bool {
+        let mut values = headers.get_all("capsule-protocol").iter();
+        values.next().is_some_and(|value| value == "?1")
+            && (self != Self::UdpLane || values.next().is_none())
+    }
+    fn request(self, authority: &str) -> Result<http::Request<()>> {
+        let request = http::Request::builder();
+        let request = if self.requires_capsules() {
+            request.header("capsule-protocol", "?1")
+        } else {
+            request
+        };
+        Ok(match self {
+            Self::Connect(dst) => request.method("CONNECT").uri(dst.to_string()),
+            _ => request
+                .method("POST")
+                .uri(format!("https://{authority}{}", self.path()))
+                .header("content-type", "application/octet-stream"),
+        }
+        .header("x-dodo-close", "reason-v1")
+        .body(())?)
+    }
+    fn from_request<B>(request: &http::Request<B>) -> Option<Self> {
+        if request.method() == http::Method::CONNECT {
+            if request.uri().scheme().is_some() || request.uri().path_and_query().is_some() {
+                return None;
+            }
+            return request
+                .uri()
+                .authority()?
+                .as_str()
+                .parse::<SocketAddrV4>()
+                .ok()
+                .map(Self::Connect);
+        }
+        if request.method() != http::Method::POST
+            || request
+                .headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok())
+                != Some("application/octet-stream")
+        {
+            return None;
+        }
+        let kind = Self::parse(request.uri().path())?;
+        match kind {
+            Self::Ip if kind.capsule_header(request.headers()) => Some(Self::IpCapsule),
+            Self::UdpLane
+                if !kind.capsule_header(request.headers()) || request.uri().query().is_some() =>
+            {
+                None
+            }
+            _ => Some(kind),
+        }
+    }
+    fn allowed_at(self, expected: Self) -> bool {
+        self == expected
+            || (expected == Self::Ip
+                && matches!(
+                    self,
+                    Self::Ping | Self::Pool | Self::Connect(_) | Self::IpCapsule | Self::UdpLane
+                ))
+    }
+
+    fn parse(path: &str) -> Option<Self> {
+        match path {
+            "/dodo/v1/ping" => Some(Self::Ping),
+            "/dodo/v1/auth" => Some(Self::Auth),
+            "/dodo/v1/pool" => Some(Self::Pool),
+            "/dodo/v1/ip" => Some(Self::Ip),
+            "/dodo/v1/udp-pool" => Some(Self::UdpLane),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatagramError {
+    Disabled,
+    TooLarge,
+    Blocked,
+}
+impl fmt::Display for DatagramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "datagram {self:?}")
+    }
+}
+impl std::error::Error for DatagramError {}
+impl Connection {
+    pub fn h3_datagram_stats(&self) -> Option<H3DatagramStats> {
+        match self {
+            Self::H3(connection) => Some(connection.datagram_stats()),
+            _ => None,
+        }
+    }
+
+    /// Maximum IP payload after HTTP Datagram and context headers.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        match self {
+            Self::H3(c) => c.max_datagram_size(),
+            _ => None,
+        }
+    }
+    pub fn send_datagram(&self, packet: Bytes) -> std::result::Result<(), DatagramError> {
+        self.send_datagram_ref(&packet)
+    }
+    /// Copy a borrowed IP packet once, directly into its owned wire datagram.
+    pub fn send_datagram_ref(&self, packet: &[u8]) -> std::result::Result<(), DatagramError> {
+        match self {
+            Self::H3(c) => c.send_datagram(packet),
+            _ => Err(DatagramError::Disabled),
+        }
+    }
+    pub async fn recv_datagram(&self) -> Result<Bytes> {
+        match self {
+            Self::H3(c) => c.recv_datagram().await,
+            _ => Err(DatagramError::Disabled.into()),
+        }
+    }
+}
+
+/// HTTP admission failure, preserving the status and bounded peer reason.
+#[derive(Debug)]
+pub struct ConnectError {
+    pub status: u16,
+    pub reason: Option<String>,
+}
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "CONNECT HTTP status {} ({})",
+            self.status,
+            self.reason.as_deref().unwrap_or("unspecified")
+        )
+    }
+}
+impl std::error::Error for ConnectError {}
+fn response_error<B>(kind: StreamKind, response: &http::Response<B>) -> anyhow::Error {
+    if matches!(kind, StreamKind::Connect(_)) {
+        ConnectError {
+            status: response.status().as_u16(),
+            reason: response
+                .headers()
+                .get("dodo-error")
+                .and_then(|h| h.to_str().ok())
+                .map(|s| s.chars().take(64).collect()),
+        }
+        .into()
+    } else {
+        anyhow::anyhow!("transport HTTP status {}", response.status())
+    }
+}
+
+/// An accepted request whose response is withheld until application admission.
+pub struct PendingStream {
+    kind: StreamKind,
+    inner: PendingInner,
+}
+enum PendingInner {
+    Quic(quinn::SendStream, quinn::RecvStream),
+    H2(h2::server::SendResponse<Bytes>, h2::RecvStream),
+    H3(h3::PendingH3),
+}
+impl PendingStream {
+    pub fn kind(&self) -> StreamKind {
+        self.kind
+    }
+    pub async fn respond(
+        self,
+        status: u16,
+        reason: Option<&str>,
+    ) -> Result<(SendStream, RecvStream)> {
+        let mut response = http::Response::builder().status(status);
+        if self.kind.requires_capsules() && status == 200 {
+            response = response.header("capsule-protocol", "?1");
+        }
+        if let Some(reason) = reason {
+            response = response.header("dodo-error", reason);
+        }
+        let response = response.body(())?;
+        match self.inner {
+            PendingInner::Quic(s, r) => {
+                ensure!(status == 200, "legacy QUIC has no HTTP response");
+                Ok((SendStream::Quic(s), RecvStream::Quic(r)))
+            }
+            PendingInner::H2(mut s, r) => Ok((
+                SendStream::H2(s.send_response(response, status != 200)?),
+                RecvStream::H2 {
+                    stream: r,
+                    pending: Bytes::new(),
+                },
+            )),
+            PendingInner::H3(s) => s.respond(response).await,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CloseReason {
+    pub message: String,
+    pub application_code: Option<u64>,
+}
+impl fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for CloseReason {}
+impl From<quinn::ConnectionError> for CloseReason {
+    fn from(e: quinn::ConnectionError) -> Self {
+        let application_code = match &e {
+            quinn::ConnectionError::ApplicationClosed(c) => Some(c.error_code.into_inner()),
+            _ => None,
+        };
+        Self {
+            message: e.to_string(),
+            application_code,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Connection {
+    Quic(quinn::Connection),
+    H3(Arc<h3::H3Session>),
+    H2(Arc<H2Session>),
+    Pool(Arc<ConnectionPool>),
+}
+
+pub struct ConnectionPool {
+    control: Connection,
+    data: std::sync::RwLock<Vec<Connection>>,
+    next: AtomicUsize,
+    shared_udp: AtomicBool,
+}
+impl Drop for ConnectionPool {
+    fn drop(&mut self) {
+        for c in self.data.read().unwrap().iter() {
+            c.close(0u32.into(), b"pool closed");
+        }
+        self.control.close(0u32.into(), b"pool closed");
+    }
+}
+impl ConnectionPool {
+    /// Enable UDP lanes after the authenticated pool peer advertises support.
+    pub fn enable_shared_udp(&self) {
+        self.shared_udp.store(true, Ordering::Relaxed);
+    }
+
+    pub fn shared_udp(&self) -> bool {
+        self.shared_udp.load(Ordering::Relaxed)
+    }
+
+    pub fn replace(&self, slot: usize, conn: Connection) {
+        let old = std::mem::replace(&mut self.data.write().unwrap()[slot], conn);
+        old.close(0u32.into(), b"member replaced");
+    }
+    pub fn members(&self) -> Vec<Connection> {
+        self.data.read().unwrap().clone()
+    }
+    pub fn member(&self, slot: usize) -> Option<Connection> {
+        self.data.read().unwrap().get(slot).cloned()
+    }
+}
+impl From<quinn::Connection> for Connection {
+    fn from(c: quinn::Connection) -> Self {
+        Self::Quic(c)
+    }
+}
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("transport", &self.mode())
+            .field("id", &self.stable_id())
+            .finish()
+    }
+}
+
+type Accepted = (StreamKind, h2::server::SendResponse<Bytes>, h2::RecvStream);
+pub struct H2Session {
+    id: usize,
+    peer: SocketAddr,
+    authority: String,
+    sender: Option<Mutex<h2::client::SendRequest<Bytes>>>,
+    incoming: Mutex<mpsc::Receiver<Accepted>>,
+    close: watch::Sender<Option<CloseReason>>,
+    driver: tokio::task::AbortHandle,
+    receive_window: watch::Sender<u32>,
+    resource_permits: Arc<std::sync::Mutex<Vec<tokio::sync::OwnedSemaphorePermit>>>,
+}
+// Field order makes socket/driver destruction precede permit release on normal
+// completion and task abort, including before any explicit close can run.
+struct H2DriverResources<T> {
+    connection: T,
+    _permits: Arc<std::sync::Mutex<Vec<tokio::sync::OwnedSemaphorePermit>>>,
+}
+
+impl Drop for H2Session {
+    fn drop(&mut self) {
+        // An explicit close gives the driver a bounded chance to flush GOAWAY.
+        if self.close.borrow().is_none() {
+            self.driver.abort();
+        }
+    }
+}
+impl Connection {
+    /// Retain a physical socket/memory slot until both the session and its H2
+    /// driver have gone away, including the bounded GOAWAY flush on close.
+    pub fn retain_resource_permit(&self, permit: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
+        match self {
+            Self::H2(c) => {
+                c.resource_permits.lock().unwrap().push(permit);
+                Ok(())
+            }
+            _ => bail!("physical lifetime permit requires an H2 connection"),
+        }
+    }
+
+    pub fn pooled(control: Connection, data: Vec<Connection>) -> Result<Self> {
+        ensure!(
+            !data.is_empty()
+                && matches!(control, Self::H2(_))
+                && data.iter().all(|c| matches!(c, Self::H2(_))),
+            "invalid TCP pool"
+        );
+        Ok(Self::Pool(Arc::new(ConnectionPool {
+            control,
+            data: std::sync::RwLock::new(data),
+            next: AtomicUsize::new(0),
+            shared_udp: AtomicBool::new(false),
+        })))
+    }
+    pub fn data_channels(&self) -> usize {
+        match self {
+            Self::Pool(p) => p
+                .data
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|c| c.close_reason().is_none())
+                .count(),
+            _ => 0,
+        }
+    }
+    pub fn is_pool(&self) -> bool {
+        matches!(self, Self::Pool(_))
+    }
+    pub fn control_connection(&self) -> &Connection {
+        match self {
+            Self::Pool(p) => &p.control,
+            _ => self,
+        }
+    }
+    /// The connection driver applies this bounded target; no extra receive queue.
+    pub fn set_receive_window(&self, bytes: u32) {
+        if let Self::H2(c) = self {
+            c.receive_window.send_replace(bytes);
+        }
+    }
+    pub fn protocol(&self) -> &'static str {
+        match self {
+            Self::H3(_) => "h3",
+            Self::Quic(_) => "dodo/0",
+            Self::H2(_) | Self::Pool(_) => "h2",
+        }
+    }
+    pub fn mode(&self) -> TransportMode {
+        match self {
+            Self::Quic(_) | Self::H3(_) => TransportMode::Quic,
+            Self::H2(_) => TransportMode::TlsTcp,
+            Self::Pool(_) => TransportMode::TlsTcp,
+        }
+    }
+    pub fn stable_id(&self) -> usize {
+        match self {
+            Self::Quic(c) => c.stable_id(),
+            Self::H3(c) => c.quic.stable_id(),
+            Self::H2(c) => c.id,
+            Self::Pool(p) => p.control.stable_id(),
+        }
+    }
+    pub fn remote_address(&self) -> SocketAddr {
+        match self {
+            Self::Quic(c) => c.remote_address(),
+            Self::H3(c) => c.quic.remote_address(),
+            Self::H2(c) => c.peer,
+            Self::Pool(p) => p.control.remote_address(),
+        }
+    }
+    pub fn quic_stats(&self) -> Option<quinn::ConnectionStats> {
+        match self {
+            Self::Quic(c) => Some(c.stats()),
+            Self::H3(c) => Some(c.quic.stats()),
+            Self::H2(_) => None,
+            Self::Pool(_) => None,
+        }
+    }
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        match self {
+            Self::Quic(c) => c.close_reason().map(Into::into),
+            Self::H3(c) => c.quic.close_reason().map(h3::close_reason),
+            Self::H2(c) => c.close.borrow().clone(),
+            Self::Pool(p) => p.control.close_reason(),
+        }
+    }
+    pub fn close(&self, code: quinn::VarInt, reason: &[u8]) {
+        match self {
+            Self::Pool(p) => {
+                for c in p.data.read().unwrap().iter() {
+                    c.close(code, reason);
+                }
+                p.control.close(code, reason);
+            }
+            // Quinn changes the recorded error to LocallyClosed on close().
+            // A worker unwinding after a remote kick must preserve that reason.
+            Self::Quic(c) => {
+                if c.close_reason().is_none() {
+                    c.close(code, reason);
+                }
+            }
+            Self::H3(c) => {
+                if c.quic.close_reason().is_none() {
+                    h3::close(&c.quic, code, reason);
+                }
+            }
+            Self::H2(c) => {
+                c.close.send_if_modified(|v| {
+                    if v.is_some() {
+                        return false;
+                    }
+                    *v = Some(CloseReason {
+                        message: String::from_utf8_lossy(reason).into(),
+                        application_code: Some(code.into_inner()),
+                    });
+                    true
+                });
+            }
+        }
+    }
+    pub async fn closed(&self) -> CloseReason {
+        match self {
+            Self::Pool(p) => Box::pin(p.control.closed()).await,
+            Self::Quic(c) => c.closed().await.into(),
+            Self::H3(c) => h3::close_reason(c.quic.closed().await),
+            Self::H2(c) => {
+                let mut rx = c.close.subscribe();
+                loop {
+                    if let Some(reason) = rx.borrow().clone() {
+                        return reason;
+                    }
+                    if rx.changed().await.is_err() {
+                        return CloseReason {
+                            message: "driver stopped".into(),
+                            application_code: None,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    pub async fn open_bi(&self) -> Result<(SendStream, RecvStream)> {
+        self.open_packet_stream(false).await
+    }
+    pub async fn open_packet_stream(&self, capsules: bool) -> Result<(SendStream, RecvStream)> {
+        let kind = if capsules {
+            StreamKind::IpCapsule
+        } else {
+            StreamKind::Ip
+        };
+        if let Self::Pool(p) = self {
+            let start = p.next.fetch_add(1, Ordering::Relaxed);
+            let data = p.members();
+            let c = (0..data.len())
+                .map(|n| &data[(start.wrapping_add(n)) % data.len()])
+                .find(|c| c.close_reason().is_none())
+                .context("no healthy TCP data channels")?;
+            return c.open_stream(kind).await;
+        }
+        self.open_stream(kind).await
+    }
+    pub async fn open_stream(&self, kind: StreamKind) -> Result<(SendStream, RecvStream)> {
+        match self {
+            Self::Pool(p) => {
+                ensure!(
+                    kind != StreamKind::UdpLane,
+                    "UDP lane requires an attached H2 member"
+                );
+                if matches!(kind, StreamKind::Connect(_)) {
+                    let start = p.next.fetch_add(1, Ordering::Relaxed);
+                    let data = p.members();
+                    let c = (0..data.len())
+                        .map(|n| &data[start.wrapping_add(n) % data.len()])
+                        .find(|c| c.close_reason().is_none())
+                        .context("no healthy TCP data channels")?;
+                    Box::pin(c.open_stream(kind)).await
+                } else {
+                    Box::pin(p.control.open_stream(kind)).await
+                }
+            }
+            Self::H3(c) => {
+                ensure!(kind != StreamKind::UdpLane, "UDP lane requires H2");
+                c.open(kind).await
+            }
+            Self::Quic(c) => {
+                ensure!(kind != StreamKind::UdpLane, "UDP lane requires H2");
+                ensure!(
+                    !matches!(kind, StreamKind::Connect(_) | StreamKind::IpCapsule),
+                    "legacy QUIC does not support CONNECT"
+                );
+                let (s, r) = c.open_bi().await?;
+                Ok((SendStream::Quic(s), RecvStream::Quic(r)))
+            }
+            Self::H2(c) => {
+                ensure!(self.close_reason().is_none(), "session closed");
+                let sender = c
+                    .sender
+                    .as_ref()
+                    .context("server cannot initiate H2 requests")?;
+                let request = kind.request(&c.authority)?;
+                // Clone the request handle, then release the mutex before waiting for peer credit.
+                let handle = sender.lock().await.clone();
+                let mut sender = handle.ready().await?;
+                let (response, send) = sender.send_request(request, false)?;
+                let mut send = SendStream::H2(send);
+                // The server responds with headers immediately, before reading the streaming body.
+                let response =
+                    tokio::select! { r = response => r?, reason = self.closed() => bail!(reason) };
+                if response.status() != http::StatusCode::OK {
+                    let _ = send.reset(0u32.into());
+                    return Err(response_error(kind, &response));
+                }
+                if kind.requires_capsules() {
+                    ensure!(
+                        kind.capsule_header(response.headers()),
+                        "Capsule negotiation rejected"
+                    );
+                }
+                Ok((
+                    send,
+                    RecvStream::H2 {
+                        stream: response.into_body(),
+                        pending: Bytes::new(),
+                    },
+                ))
+            }
+        }
+    }
+    pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream)> {
+        self.accept_stream(StreamKind::Ip).await
+    }
+    pub async fn accept_stream(&self, expected: StreamKind) -> Result<(SendStream, RecvStream)> {
+        let (kind, send, recv) = self.accept_any(expected).await?;
+        if kind != expected {
+            self.close(1u32.into(), b"invalid stream order");
+            bail!("unexpected stream kind");
+        }
+        Ok((send, recv))
+    }
+    pub async fn accept_any(
+        &self,
+        quic_kind: StreamKind,
+    ) -> Result<(StreamKind, SendStream, RecvStream)> {
+        loop {
+            let pending = self.accept_pending(quic_kind).await?;
+            let kind = pending.kind();
+            // Compatibility callers cannot accidentally acknowledge an outbound
+            // CONNECT before the server has acquired permits and connected.
+            if matches!(kind, StreamKind::Connect(_))
+                || (kind == StreamKind::Ping && quic_kind != StreamKind::Ping)
+                || (kind == StreamKind::UdpLane && quic_kind != StreamKind::UdpLane)
+            {
+                let _ = pending.respond(404, None).await?;
+                continue;
+            }
+            let (send, recv) = pending.respond(200, None).await?;
+            return Ok((kind, send, recv));
+        }
+    }
+    pub async fn accept_pending(&self, expected: StreamKind) -> Result<PendingStream> {
+        match self {
+            Self::Pool(_) => bail!("client pool cannot accept streams"),
+            Self::H3(c) => {
+                ensure!(expected != StreamKind::UdpLane, "UDP lane requires H2");
+                c.accept_pending(expected).await
+            }
+            Self::Quic(c) => {
+                ensure!(expected != StreamKind::UdpLane, "UDP lane requires H2");
+                ensure!(
+                    !matches!(expected, StreamKind::Connect(_) | StreamKind::IpCapsule),
+                    "legacy QUIC does not support CONNECT"
+                );
+                let (s, r) = c.accept_bi().await?;
+                Ok(PendingStream {
+                    kind: expected,
+                    inner: PendingInner::Quic(s, r),
+                })
+            }
+            Self::H2(c) => {
+                let mut incoming = c.incoming.lock().await;
+                loop {
+                    let (kind, mut response, recv) = tokio::select! { r = incoming.recv() => r.context("H2 accept closed")?, reason = self.closed() => bail!(reason) };
+                    if kind.allowed_at(expected) {
+                        return Ok(PendingStream {
+                            kind,
+                            inner: PendingInner::H2(response, recv),
+                        });
+                    }
+                    response
+                        .send_response(http::Response::builder().status(404).body(())?, true)?;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum SendStream {
+    Quic(quinn::SendStream),
+    H3(h3::H3Send),
+    H2(h2::SendStream<Bytes>),
+}
+
+const H2_WRITE_CHUNK: usize = 16 * 1024;
+pub const H2_PACKET_BATCH_LIMIT: usize = 16;
+
+/// Already-framed IP capsules for one bounded H2 write. A single large capsule
+/// can span multiple DATA frames and is always accepted by an empty batch.
+#[derive(Default)]
+pub struct H2PacketBatch {
+    wire: bytes::BytesMut,
+    packets: usize,
+}
+
+impl H2PacketBatch {
+    pub fn try_push(&mut self, body: &[u8], datagram: bool) -> Result<bool> {
+        let header = dodo_core::capsule::encode_ip_header(body.len(), datagram)?;
+        let len = header.len() + body.len();
+        if self.packets >= H2_PACKET_BATCH_LIMIT
+            || (!self.wire.is_empty() && self.wire.len() + len > H2_WRITE_CHUNK)
+        {
+            return Ok(false);
+        }
+        self.wire.reserve(len);
+        self.wire.extend_from_slice(&header);
+        self.wire.extend_from_slice(body);
+        self.packets += 1;
+        Ok(true)
+    }
+
+    pub async fn write(self, send: &mut SendStream) -> Result<()> {
+        debug_assert!(matches!(send, SendStream::H2(_)));
+        send.write_bytes(self.wire.freeze()).await
+    }
+}
+
+impl SendStream {
+    /// Write framing and an already-owned body, coalescing H2 capsules.
+    pub async fn write_ip_packet(
+        &mut self,
+        body: Bytes,
+        capsules: bool,
+        datagram: bool,
+    ) -> Result<()> {
+        if capsules && matches!(self, Self::H2(_)) {
+            let mut batch = H2PacketBatch::default();
+            batch.try_push(&body, datagram)?;
+            return batch.write(self).await;
+        }
+        let header = if capsules {
+            dodo_core::capsule::encode_ip_header(body.len(), datagram)?
+        } else {
+            Bytes::copy_from_slice(&dodo_core::tunnel_frame::encode_header(
+                dodo_core::tunnel_frame::FRAME_TYPE_IP,
+                body.len(),
+            )?)
+        };
+        if let Self::Quic(stream) = self {
+            stream.write_all_chunks(&mut [header, body]).await?;
+        } else {
+            self.write_bytes(header).await?;
+            self.write_bytes(body).await?;
+        }
+        Ok(())
+    }
+    pub async fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
+        match self {
+            Self::H3(s) => s.write_all(data).await?,
+            Self::Quic(s) => {
+                s.write_all(data).await?;
+            }
+            Self::H2(s) => {
+                while !data.is_empty() {
+                    s.reserve_capacity(data.len().min(H2_WRITE_CHUNK));
+                    let n = std::future::poll_fn(|cx| s.poll_capacity(cx))
+                        .await
+                        .context("H2 send closed")??;
+                    let n = n.min(data.len()).min(H2_WRITE_CHUNK);
+                    if n == 0 {
+                        continue;
+                    }
+                    s.send_data(Bytes::copy_from_slice(&data[..n]), false)?;
+                    data = &data[n..];
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Transfer frame ownership to the transport instead of copying its payload.
+    pub async fn write_bytes(&mut self, mut data: Bytes) -> Result<()> {
+        match self {
+            Self::Quic(s) => s.write_chunk(data).await?,
+            Self::H3(s) => s.write_bytes(data).await?,
+            Self::H2(s) => {
+                while !data.is_empty() {
+                    s.reserve_capacity(data.len().min(H2_WRITE_CHUNK));
+                    let capacity = std::future::poll_fn(|cx| s.poll_capacity(cx))
+                        .await
+                        .context("H2 send closed")??;
+                    let len = capacity.min(data.len()).min(H2_WRITE_CHUNK);
+                    if len != 0 {
+                        s.send_data(data.split_to(len), false)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        match self {
+            Self::Quic(s) => s.finish()?,
+            Self::H3(s) => s.finish()?,
+            Self::H2(s) => s.send_data(Bytes::new(), true)?,
+        };
+        Ok(())
+    }
+    pub fn reset(&mut self, code: quinn::VarInt) -> Result<()> {
+        match self {
+            Self::Quic(s) => s.reset(code)?,
+            Self::H3(s) => s.reset(),
+            Self::H2(s) => s.send_reset(h2::Reason::CANCEL),
+        };
+        Ok(())
+    }
+}
+#[derive(Debug)]
+pub enum RecvStream {
+    Quic(quinn::RecvStream),
+    H3 {
+        stream: h3::H3Recv,
+        pending: Bytes,
+    },
+    H2 {
+        stream: h2::RecvStream,
+        pending: Bytes,
+    },
+}
+impl RecvStream {
+    /// Cancel unread bytes. H2 cancellation is connection-wide for both stream
+    /// halves and is issued through the paired SendStream reset guard.
+    pub fn stop(&mut self) {
+        match self {
+            Self::Quic(s) => {
+                let _ = s.stop(0u32.into());
+            }
+            Self::H3 { stream, .. } => stream.stop(),
+            Self::H2 { .. } => {}
+        }
+    }
+    pub async fn read(&mut self, out: &mut [u8]) -> Result<Option<usize>> {
+        if out.is_empty() {
+            return Ok(Some(0));
+        }
+        match self {
+            Self::Quic(s) => Ok(s.read(out).await?),
+            Self::H3 { stream, pending } => stream.read(out, pending).await,
+            Self::H2 { stream, pending } => {
+                while pending.is_empty() {
+                    match stream.data().await {
+                        Some(data) => *pending = data?,
+                        None => return Ok(None),
+                    }
+                }
+                let n = out.len().min(pending.len());
+                out[..n].copy_from_slice(&pending[..n]);
+                pending.advance(n);
+                stream.flow_control().release_capacity(n)?;
+                Ok(Some(n))
+            }
+        }
+    }
+    pub async fn read_exact(&mut self, mut out: &mut [u8]) -> Result<()> {
+        while !out.is_empty() {
+            let n = self.read(out).await?.context("unexpected stream EOF")?;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+    pub async fn read_to_end(&mut self, limit: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut chunk = [0; 8192];
+        while let Some(n) = self.read(&mut chunk).await? {
+            ensure!(out.len() + n <= limit, "stream body exceeds limit");
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_streams: u32,
+    pub stream_window: u32,
+    /// Initial byte credit. Keep this small until the connection role is authenticated.
+    pub connection_window: u32,
+    /// Lifetime connection budget for buffered short-DATA framing overhead.
+    /// Unlike byte credit, h2 cannot resize this after its handshake. Size it for
+    /// the largest receive window this physical connection can use.
+    pub data_frame_budget: usize,
+}
+impl Limits {
+    pub const MIN_DATA_FRAME_BUDGET: usize = 32 * 1024;
+    /// Caps h2's overhead allowance per physical connection, including pending
+    /// authentication: roughly 8192 consecutive unread one-byte frames. Consumed
+    /// frames and larger DATA replenish this allowance; this is separate from
+    /// payload credit, not an allocation or an RSS guarantee.
+    pub const MAX_DATA_FRAME_BUDGET: usize = 2 * 1024 * 1024;
+
+    pub fn data_frame_budget_for_window(max_receive_window: u32) -> usize {
+        // Match h2's window-based policy, but use the final role window instead
+        // of the preauth window and cap overhead even for large byte windows.
+        (max_receive_window as usize / 2)
+            .clamp(Self::MIN_DATA_FRAME_BUDGET, Self::MAX_DATA_FRAME_BUDGET)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (Self::MIN_DATA_FRAME_BUDGET..=Self::MAX_DATA_FRAME_BUDGET)
+                .contains(&self.data_frame_budget),
+            "H2 DATA frame budget outside bounded range"
+        );
+        Ok(())
+    }
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_streams: 1024,
+            stream_window: 4 * 1024 * 1024,
+            connection_window: 16 * 1024 * 1024,
+            data_frame_budget: Self::data_frame_budget_for_window(16 * 1024 * 1024),
+        }
+    }
+}
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+const APPLICATION_GOAWAY: u32 = 0xd0d0_0000;
+fn driver_result(result: std::result::Result<(), h2::Error>) -> Option<CloseReason> {
+    let modern_code = result
+        .as_ref()
+        .err()
+        .filter(|e| e.is_go_away() && e.reason() == Some(h2::Reason::NO_ERROR))
+        .and_then(|e| e.debug_data())
+        .and_then(|data| match data.as_ref() {
+            b"dodo:kick" => Some(2),
+            b"dodo:replace" => Some(3),
+            _ => None,
+        });
+    let application_code = result
+        .as_ref()
+        .err()
+        .filter(|e| e.is_go_away())
+        .and_then(|e| e.reason())
+        .map(u32::from)
+        .filter(|code| code & 0xffff_0000 == APPLICATION_GOAWAY)
+        .map(|code| u64::from(code & 0xffff))
+        .or(modern_code);
+    Some(CloseReason {
+        message: format!("H2 driver: {result:?}"),
+        application_code,
+    })
+}
+
+fn closed(message: impl ToString) -> Option<CloseReason> {
+    Some(CloseReason {
+        message: message.to_string(),
+        application_code: None,
+    })
+}
+
+pub fn client_tls(spec: &TlsSpec) -> Result<Arc<rustls::ClientConfig>> {
+    let camouflage = dodo_core::camouflage_parse("noop");
+    // Existing verifier/material loader is shared. Rebuild with TLS1.3-only for production.
+    let mut cfg = if spec.mode == dodo_core::profile::TlsMode::Dev {
+        (*dodo_core::quic_tls::build_client_config(spec, &*camouflage, false, None)?).clone()
+    } else {
+        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_root_certificates(dodo_core::quic_tls::client_material_from_spec(spec)?.roots)
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    cfg.enable_early_data = false;
+    Ok(Arc::new(cfg))
+}
+pub fn server_tls(spec: &TlsSpec) -> Result<Arc<rustls::ServerConfig>> {
+    let m = dodo_core::quic_tls::server_material_from_spec(spec)?;
+    let mut cfg = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_no_client_auth()
+        .with_single_cert(m.cert_chain, m.key)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    cfg.max_early_data_size = 0;
+    Ok(Arc::new(cfg))
+}
+
+pub async fn dial_h2(
+    peer: SocketAddr,
+    server_name: &str,
+    tls: Arc<rustls::ClientConfig>,
+    limits: Limits,
+) -> Result<Connection> {
+    limits.validate()?;
+    let stream = tokio::net::TcpStream::connect(peer).await?;
+    stream.set_nodelay(true)?;
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_owned())?;
+    let tls = tokio_rustls::TlsConnector::from(tls)
+        .connect(name, stream)
+        .await?;
+    ensure!(
+        tls.get_ref().1.alpn_protocol() == Some(b"h2"),
+        "server did not negotiate h2"
+    );
+    ensure!(
+        tls.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3),
+        "TLS1.3 required"
+    );
+    let (sender, connection) = h2::client::Builder::new()
+        .enable_push(false)
+        .initial_window_size(limits.stream_window)
+        .initial_connection_window_size(limits.connection_window)
+        .data_frame_budget(limits.data_frame_budget)
+        .max_concurrent_streams(limits.max_streams)
+        .max_send_buffer_size(16 * 1024)
+        .max_header_list_size(8192)
+        .max_concurrent_reset_streams(64)
+        .max_local_error_reset_streams(Some(64))
+        .handshake(tls)
+        .await?;
+    let (close, mut cancel) = watch::channel::<Option<CloseReason>>(None);
+    let notify = close.clone();
+    let (receive_window, mut resize) = watch::channel(limits.connection_window);
+    let resource_permits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut driver = H2DriverResources {
+        connection,
+        _permits: resource_permits.clone(),
+    };
+    let task = tokio::spawn(async move {
+        let resources = &mut driver;
+        let mut connection = &mut resources.connection;
+        let mut resize_open = true;
+        let reason = loop {
+            tokio::select! {
+                r = &mut connection => break driver_result(r),
+                _ = cancel.changed() => break None,
+                r = resize.changed(), if resize_open => { if r.is_err() { resize_open = false; } else { connection.set_target_window_size(*resize.borrow()); } }
+            }
+        };
+        if let Some(reason) = reason {
+            notify.send_if_modified(|v| {
+                if v.is_none() {
+                    *v = Some(reason);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    });
+    let (_, rx) = mpsc::channel(1);
+    Ok(Connection::H2(Arc::new(H2Session {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        peer,
+        authority: format!("{server_name}:{}", peer.port()),
+        sender: Some(Mutex::new(sender)),
+        incoming: Mutex::new(rx),
+        close,
+        driver: task.abort_handle(),
+        receive_window,
+        resource_permits,
+    })))
+}
+
+const HOME_HTML: &[u8] = include_bytes!("home.html");
+
+fn home_response<B>(request: &http::Request<B>) -> Option<(http::Response<()>, Bytes)> {
+    if request.uri().path() != "/"
+        || !matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+    {
+        return None;
+    }
+    let response = http::Response::builder()
+        .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(http::header::CONTENT_LENGTH, HOME_HTML.len())
+        .body(())
+        .expect("static homepage headers");
+    let body = if request.method() == http::Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from_static(HOME_HTML)
+    };
+    Some((response, body))
+}
+
+pub async fn accept_h2(
+    stream: tokio::net::TcpStream,
+    tls: Arc<rustls::ServerConfig>,
+    limits: Limits,
+) -> Result<Connection> {
+    limits.validate()?;
+    let peer = stream.peer_addr()?;
+    stream.set_nodelay(true)?;
+    let tls = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await?;
+    ensure!(
+        tls.get_ref().1.alpn_protocol() == Some(b"h2"),
+        "client did not negotiate h2"
+    );
+    #[cfg(target_os = "linux")]
+    h2_tcp::prefer_bbr(tls.get_ref().0);
+    let connection = h2::server::Builder::new()
+        .initial_window_size(limits.stream_window)
+        .initial_connection_window_size(limits.connection_window)
+        .data_frame_budget(limits.data_frame_budget)
+        .max_concurrent_streams(limits.max_streams)
+        .max_send_buffer_size(16 * 1024)
+        .max_header_list_size(8192)
+        .max_concurrent_reset_streams(64)
+        .max_local_error_reset_streams(Some(64))
+        .handshake(tls)
+        .await?;
+    let (tx, rx) = mpsc::channel(limits.max_streams.max(1) as usize);
+    let (close, mut cancel) = watch::channel::<Option<CloseReason>>(None);
+    let notify = close.clone();
+    let (receive_window, mut resize) = watch::channel(limits.connection_window);
+    let resource_permits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut driver = H2DriverResources {
+        connection,
+        _permits: resource_permits.clone(),
+    };
+    let task = tokio::spawn(async move {
+        let resources = &mut driver;
+        let connection = &mut resources.connection;
+        let mut resize_open = true;
+        let mut reason_v1 = false;
+        let result: Result<()> = async {
+            loop {
+                let item = tokio::select! {
+                    r = connection.accept() => r,
+                    r = resize.changed(), if resize_open => { if r.is_err() { resize_open = false; } else { connection.set_target_window_size(*resize.borrow()); } continue; },
+                    _ = cancel.changed() => {
+                        let code = cancel.borrow().as_ref().and_then(|r| r.application_code).unwrap_or(0);
+                        if reason_v1 {
+                            let reason = match code { 2 => b"dodo:kick".as_slice(), 3 => b"dodo:replace".as_slice(), _ => b"" };
+                            connection.abrupt_shutdown_with_debug_data(h2::Reason::NO_ERROR, Bytes::copy_from_slice(reason));
+                        } else {
+                            connection.abrupt_shutdown(h2::Reason::from(APPLICATION_GOAWAY | (code as u32 & 0xffff)));
+                        }
+                        // Poll the driver after scheduling GOAWAY; never retain a wedged peer.
+                        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                            while connection.accept().await.is_some() {}
+                        }).await;
+                        // Keep the socket alive briefly after the GOAWAY flush so concurrent
+                        // peer writes do not turn the terminal reason into an immediate RST.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        return Ok(());
+                    }
+                };
+                let Some(item) = item else { return Ok(()); };
+                let (request, mut respond) = item?;
+                reason_v1 |= request.headers().get("x-dodo-close").is_some_and(|v| v == "reason-v1");
+                if let Some((headers, body)) = home_response(&request) {
+                    if let Ok(mut stream) = respond.send_response(headers, body.is_empty()) {
+                        if !body.is_empty() {
+                            let _ = stream.send_data(body, true);
+                        }
+                    }
+                    continue;
+                }
+                let kind = StreamKind::from_request(&request);
+                if kind.is_none() {
+                    respond.send_response(http::Response::builder().status(404).body(())?, true)?;
+                    continue;
+                }
+                let item = (kind.unwrap(), respond, request.into_body());
+                if let Err(e) = tx.try_send(item) { let (_, mut response, _) = e.into_inner(); response.send_reset(h2::Reason::REFUSED_STREAM); }
+            }
+        }.await;
+        notify.send_if_modified(|v| {
+            if v.is_none() {
+                *v = closed(format!("H2 driver: {result:?}"));
+                true
+            } else {
+                false
+            }
+        });
+    });
+    Ok(Connection::H2(Arc::new(H2Session {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        peer,
+        authority: String::new(),
+        sender: None,
+        incoming: Mutex::new(rx),
+        close,
+        driver: task.abort_handle(),
+        receive_window,
+        resource_permits,
+    })))
+}
+
+/// Bound the complete TCP/TLS/H2 handshake, including a peer that never sends SETTINGS.
+pub async fn accept_h2_bounded(
+    stream: tokio::net::TcpStream,
+    tls: Arc<rustls::ServerConfig>,
+    limits: Limits,
+) -> Result<Connection> {
+    tokio::time::timeout(Duration::from_secs(8), accept_h2(stream, tls, limits))
+        .await
+        .context("TLS/H2 handshake timeout")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn udp_lane_requires_exact_route_and_capsule_header() {
+        let mut request = StreamKind::UdpLane.request("localhost").unwrap();
+        assert_eq!(request.uri().path(), "/dodo/v1/udp-pool");
+        assert_eq!(
+            StreamKind::from_request(&request),
+            Some(StreamKind::UdpLane)
+        );
+        request
+            .headers_mut()
+            .append("capsule-protocol", "?1".parse().unwrap());
+        assert_eq!(StreamKind::from_request(&request), None);
+        request.headers_mut().remove("capsule-protocol");
+        assert_eq!(StreamKind::from_request(&request), None);
+        let legacy = StreamKind::IpCapsule.request("localhost").unwrap();
+        assert_eq!(legacy.uri().path(), "/dodo/v1/ip");
+        assert_eq!(
+            StreamKind::from_request(&legacy),
+            Some(StreamKind::IpCapsule)
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_udp_lane_is_admitted_in_data_stage_with_capsule_framing() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair(Limits::default()).await;
+            let admission = async {
+                let pending = server.accept_pending(StreamKind::Ip).await?;
+                assert_eq!(pending.kind(), StreamKind::UdpLane);
+                pending.respond(200, None).await
+            };
+            let ((mut send, _), (_, mut recv)) =
+                tokio::try_join!(client.open_stream(StreamKind::UdpLane), admission,).unwrap();
+            send.write_ip_packet(Bytes::from_static(b"packet"), true, true)
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            let wire = recv.read_to_end(1024).await.unwrap();
+            let mut wire = bytes::BytesMut::from(&wire[..]);
+            let (datagram, packet) = dodo_core::capsule::decode_ip(&mut wire).unwrap().unwrap();
+            assert!(datagram);
+            assert_eq!(packet, Bytes::from_static(b"packet"));
+            assert!(wire.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn owned_ip_frames_cross_h2_windows_without_payload_changes() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair(Limits::default()).await;
+            for capsules in [false, true] {
+                let kind = if capsules {
+                    StreamKind::IpCapsule
+                } else {
+                    StreamKind::Ip
+                };
+                let (c, s) =
+                    tokio::try_join!(client.open_stream(kind), server.accept_stream(kind)).unwrap();
+                let (mut send, _recv) = c;
+                let (_send, mut recv) = s;
+                let body = Bytes::from(vec![0x45; 65535]);
+                let expected = body.clone();
+                let writer = tokio::spawn(async move {
+                    for datagram in [false, true] {
+                        send.write_ip_packet(body.clone(), capsules, datagram)
+                            .await
+                            .unwrap();
+                    }
+                    send.finish().unwrap();
+                });
+                let wire = recv.read_to_end(140000).await.unwrap();
+                writer.await.unwrap();
+                let mut wire = bytes::BytesMut::from(&wire[..]);
+                for datagram in [false, true] {
+                    let body = if capsules {
+                        let (actual, body) =
+                            dodo_core::capsule::decode_ip(&mut wire).unwrap().unwrap();
+                        assert_eq!(actual, datagram);
+                        body
+                    } else {
+                        dodo_core::tunnel_frame::decode_owned(&mut wire).unwrap().1
+                    };
+                    assert_eq!(body, expected);
+                }
+                assert!(wire.is_empty());
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn h2_capsule_datagrams_and_reliable_ip_share_negotiated_stream() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair(Limits::default()).await;
+            let (c, s) = tokio::try_join!(
+                client.open_stream(StreamKind::IpCapsule),
+                server.accept_stream(StreamKind::IpCapsule)
+            )
+            .unwrap();
+            let (mut send, _recv) = c;
+            let (_send, mut recv) = s;
+            let cases = [
+                (dodo_core::capsule::DATAGRAM, &[0, 0x45, 1][..]),
+                (dodo_core::capsule::IP_PACKET, &[0x45, 2][..]),
+                (dodo_core::capsule::DATAGRAM, &[0, 0x45, 3][..]),
+            ];
+            for (ty, body) in cases {
+                send.write_bytes(dodo_core::capsule::encode(ty, body).unwrap())
+                    .await
+                    .unwrap();
+            }
+            send.finish().unwrap();
+            let wire = recv.read_to_end(1024).await.unwrap();
+            let mut wire = bytes::BytesMut::from(&wire[..]);
+            for (ty, body) in cases {
+                let capsule = dodo_core::capsule::decode(&mut wire).unwrap();
+                assert_eq!(capsule.ty, ty);
+                assert_eq!(&capsule.body[..], body);
+            }
+            assert!(wire.is_empty());
+            assert_eq!(
+                client.send_datagram(Bytes::new()),
+                Err(DatagramError::Disabled)
+            );
+        })
+        .await
+        .unwrap();
+    }
+    #[test]
+    fn core_reserves_the_actual_finite_h2_frame_budget() {
+        for window in [1, 64 * 1024, 512 * 1024, 4 * 1024 * 1024, 64 * 1024 * 1024] {
+            assert_eq!(
+                dodo_core::capacity::h2_frame_reservation(window),
+                Limits::data_frame_budget_for_window(window) as u64
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn physical_permit_lives_through_driver_shutdown_flush() {
+        let (client, server) = pair(Limits::default()).await;
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        server
+            .retain_resource_permit(slots.clone().try_acquire_owned().unwrap())
+            .unwrap();
+        server.close(0u32.into(), b"budget test");
+        drop(server);
+        assert_eq!(slots.available_permits(), 0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "GOAWAY driver still owns the socket"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slots.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver retained physical permit after teardown");
+        client.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn h2_short_data_burst_survives_receive_window_growth() {
+        let (client, server) = pair(Limits {
+            connection_window: 64 * 1024,
+            ..Limits::default()
+        })
+        .await;
+        client.set_receive_window(16 * 1024 * 1024);
+        server.set_receive_window(16 * 1024 * 1024);
+        let (opened, accepted) = tokio::join!(client.open_bi(), server.accept_bi());
+        let (mut client_send, mut client_recv) = opened.unwrap();
+        let (mut server_send, mut server_recv) = accepted.unwrap();
+        for _ in 0..220 {
+            client_send.write_all(&[3; 45]).await.unwrap();
+            server_send.write_all(&[7; 45]).await.unwrap();
+        }
+        client_send.finish().unwrap();
+        server_send.finish().unwrap();
+        // Leave both consumers stalled while the drivers receive the whole burst.
+        let closed = tokio::time::timeout(Duration::from_millis(250), async {
+            tokio::select! { reason = client.closed() => reason, reason = server.closed() => reason }
+        })
+        .await;
+        assert!(closed.is_err(), "short DATA burst closed H2: {closed:?}");
+        assert_eq!(
+            client_recv.read_to_end(16 * 1024).await.unwrap(),
+            vec![7; 220 * 45]
+        );
+        assert_eq!(
+            server_recv.read_to_end(16 * 1024).await.unwrap(),
+            vec![3; 220 * 45]
+        );
+        client.close(0u32.into(), b"done");
+        server.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn h2_multiple_slow_streams_preserve_short_data_and_recover_budget() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair(Limits {
+                connection_window: 64 * 1024,
+                data_frame_budget: Limits::data_frame_budget_for_window(512 * 1024),
+                ..Limits::default()
+            })
+            .await;
+            client.set_receive_window(512 * 1024);
+            server.set_receive_window(512 * 1024);
+            // Each round consumes 185680 overhead units per receiver. Without
+            // releasing consumed DATA, the second round exceeds the 256 KiB cap.
+            for _ in 0..3 {
+                let mut reads = Vec::new();
+                for byte in 0..4 {
+                    let (opened, accepted) = tokio::join!(client.open_bi(), server.accept_bi());
+                    let (mut client_send, client_recv) = opened.unwrap();
+                    let (mut server_send, server_recv) = accepted.unwrap();
+                    for _ in 0..220 {
+                        client_send.write_all(&[byte; 45]).await.unwrap();
+                        server_send.write_all(&[byte + 4; 45]).await.unwrap();
+                    }
+                    client_send.finish().unwrap();
+                    server_send.finish().unwrap();
+                    reads.push((byte, client_recv, server_recv));
+                }
+                let closed = tokio::time::timeout(Duration::from_millis(100), async {
+                    tokio::select! { reason = client.closed() => reason, reason = server.closed() => reason }
+                })
+                .await;
+                assert!(closed.is_err(), "slow streams closed H2: {closed:?}");
+                for (byte, mut client_recv, mut server_recv) in reads {
+                    assert_eq!(client_recv.read_to_end(16 * 1024).await.unwrap(), vec![byte + 4; 220 * 45]);
+                    assert_eq!(server_recv.read_to_end(16 * 1024).await.unwrap(), vec![byte; 220 * 45]);
+                }
+            }
+            client.close(0u32.into(), b"done");
+            server.close(0u32.into(), b"done");
+        })
+        .await
+        .expect("short DATA bursts must make bounded progress");
+    }
+
+    #[tokio::test]
+    async fn h2_preauth_byte_credit_stays_small_until_role_negotiation() {
+        let (client, server) = pair(Limits {
+            connection_window: 64 * 1024,
+            ..Limits::default()
+        })
+        .await;
+        let (opened, accepted) = tokio::join!(client.open_bi(), server.accept_bi());
+        let (mut send, _recv) = opened.unwrap();
+        let (_send, mut recv) = accepted.unwrap();
+        let mut writing = tokio::spawn(async move {
+            send.write_all(&vec![9; 128 * 1024]).await.unwrap();
+            send.finish().unwrap();
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut writing)
+                .await
+                .is_err(),
+            "the larger lifetime frame budget must not expand preauth byte credit"
+        );
+        server.set_receive_window(256 * 1024);
+        tokio::time::timeout(Duration::from_secs(2), writing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recv.read_to_end(128 * 1024).await.unwrap(),
+            vec![9; 128 * 1024]
+        );
+        client.close(0u32.into(), b"done");
+        server.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn h2_unread_tiny_frame_flood_exhausts_finite_budget_in_both_directions() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for to_server in [true, false] {
+                let (client, server) = pair(Limits {
+                    connection_window: 64 * 1024,
+                    ..Limits::default()
+                })
+                .await;
+                let (opened, accepted) = tokio::join!(client.open_bi(), server.accept_bi());
+                let (client_send, _client_recv) = opened.unwrap();
+                let (server_send, _server_recv) = accepted.unwrap();
+                let (mut send, receiver) = if to_server {
+                    (client_send, &server)
+                } else {
+                    (server_send, &client)
+                };
+                // All payload fits preauth byte credit; only the independent
+                // short-DATA budget rejects this unread framing amplification.
+                let frames = Limits::MAX_DATA_FRAME_BUDGET / 255 + 1;
+                assert!(frames < 64 * 1024);
+                for _ in 0..frames {
+                    if send.write_all(&[1]).await.is_err() {
+                        break;
+                    }
+                }
+                let reason = receiver.closed().await;
+                assert!(
+                    reason
+                        .message
+                        .contains("excessive load generating behavior")
+                        || reason.message.contains("ENHANCE_YOUR_CALM, Library"),
+                    "{reason}"
+                );
+                client.close(0u32.into(), b"done");
+                server.close(0u32.into(), b"done");
+            }
+        })
+        .await
+        .expect("unread tiny-frame floods must be rejected within the finite budget");
+    }
+
+    #[tokio::test]
+    async fn h2_empty_nonfinal_data_flood_remains_rejected() {
+        let (client, server) = pair(Limits::default()).await;
+        let (opened, accepted) = tokio::join!(client.open_bi(), server.accept_bi());
+        let (SendStream::H2(mut send), _recv) = opened.unwrap() else {
+            unreachable!()
+        };
+        let (_send, _recv) = accepted.unwrap();
+        // h2 0.4.19 separately limits empty non-final DATA to 100 per connection.
+        for _ in 0..101 {
+            send.send_data(Bytes::new(), false).unwrap();
+        }
+        let reason = tokio::time::timeout(Duration::from_secs(2), server.closed())
+            .await
+            .unwrap();
+        assert!(
+            reason
+                .message
+                .contains("excessive load generating behavior"),
+            "{reason}"
+        );
+        client.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn h2_receive_window_can_grow_after_role_negotiation() {
+        let (client, server) = pair(Limits {
+            connection_window: 64 * 1024,
+            stream_window: 512 * 1024,
+            ..Limits::default()
+        })
+        .await;
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let (mut send, mut recv) = server.accept_bi().await.unwrap();
+            server.set_receive_window(256 * 1024);
+            wait.await.unwrap();
+            assert_eq!(
+                recv.read_to_end(256 * 1024).await.unwrap(),
+                vec![7; 128 * 1024]
+            );
+            send.write_all(b"ok").await.unwrap();
+            send.finish().unwrap();
+            server.closed().await;
+        });
+        let (mut send, mut recv) = client.open_bi().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), send.write_all(&vec![7; 128 * 1024]))
+            .await
+            .unwrap()
+            .unwrap();
+        send.finish().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(recv.read_to_end(10).await.unwrap(), b"ok");
+        client.close(0u32.into(), b"done");
+        worker.await.unwrap();
+    }
+    async fn pair(limits: Limits) -> (Connection, Connection) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cert = dodo_core::quic_tls::generate_dev_cert("localhost").unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert_chain[0].clone()).unwrap();
+        let mut server =
+            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_no_client_auth()
+                .with_single_cert(cert.cert_chain, cert.key)
+                .unwrap();
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let mut client =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        client.alpn_protocols = vec![b"h2".to_vec()];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, s) = tokio::join!(
+            dial_h2(addr, "localhost", Arc::new(client), limits),
+            async { accept_h2(listener.accept().await.unwrap().0, Arc::new(server), limits).await }
+        );
+        (c.unwrap(), s.unwrap())
+    }
+
+    #[tokio::test]
+    async fn h2_packet_batch_has_bounded_data_frames_and_keeps_capsule_order() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair(Limits::default()).await;
+            let (client_stream, server_stream) = tokio::try_join!(
+                client.open_stream(StreamKind::IpCapsule),
+                server.accept_stream(StreamKind::IpCapsule),
+            )
+            .unwrap();
+            let (mut send, _receive) = client_stream;
+            let (_reply, RecvStream::H2 { mut stream, .. }) = server_stream else {
+                unreachable!();
+            };
+
+            let first = [7; 5 * 1024];
+            let second = [8; 10 * 1024];
+            let overflow = [9; 2 * 1024];
+            let mut batch = H2PacketBatch::default();
+            assert!(batch.try_push(&first, true).unwrap());
+            assert!(batch.try_push(&second, false).unwrap());
+            assert!(!batch.try_push(&overflow, true).unwrap());
+            batch.write(&mut send).await.unwrap();
+            let frame = stream.data().await.unwrap().unwrap();
+            let mut wire = bytes::BytesMut::from(frame.as_ref());
+            for (datagram, body) in [(true, first.as_slice()), (false, second.as_slice())] {
+                let actual = dodo_core::capsule::decode_ip(&mut wire).unwrap().unwrap();
+                assert_eq!((actual.0, actual.1.as_ref()), (datagram, body));
+            }
+            assert!(wire.is_empty());
+            stream.flow_control().release_capacity(frame.len()).unwrap();
+
+            let mut batch = H2PacketBatch::default();
+            for _ in 0..H2_PACKET_BATCH_LIMIT {
+                assert!(batch.try_push(&[7], true).unwrap());
+            }
+            assert!(!batch.try_push(&[8], false).unwrap());
+
+            let mut jumbo = H2PacketBatch::default();
+            assert!(jumbo.try_push(&vec![9; H2_WRITE_CHUNK + 1], false).unwrap());
+            assert!(!jumbo.try_push(&[8], false).unwrap());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn h2_concurrent_streams_preserve_payload_and_half_close_under_small_windows() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (client, server) = pair(Limits {
+                max_streams: 32,
+                stream_window: 1024,
+                connection_window: 4096,
+                data_frame_budget: Limits::data_frame_budget_for_window(4096),
+            })
+            .await;
+            let server_conn = server.clone();
+            let responder = tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                for _ in 0..24 {
+                    let (mut send, mut recv) = server_conn.accept_bi().await.unwrap();
+                    tasks.spawn(async move {
+                        let data = recv.read_to_end(256 * 1024).await.unwrap();
+                        send.write_all(&data).await.unwrap();
+                        send.finish().unwrap();
+                    });
+                }
+                while let Some(r) = tasks.join_next().await {
+                    r.unwrap();
+                }
+                server_conn.closed().await;
+            });
+            let mut tasks = tokio::task::JoinSet::new();
+            for i in 0..24u8 {
+                let c = client.clone();
+                tasks.spawn(async move {
+                    let (mut send, mut recv) = c.open_bi().await.unwrap();
+                    let data = vec![i; 128 * 1024 + i as usize];
+                    if i % 2 == 0 {
+                        send.write_bytes(Bytes::copy_from_slice(&data))
+                            .await
+                            .unwrap();
+                    } else {
+                        send.write_all(&data).await.unwrap();
+                    }
+                    send.finish().unwrap();
+                    assert_eq!(recv.read_to_end(256 * 1024).await.unwrap(), data);
+                });
+            }
+            while let Some(r) = tasks.join_next().await {
+                r.unwrap();
+            }
+            client.close(0u32.into(), b"done");
+            responder.await.unwrap();
+        })
+        .await
+        .expect("flow control must make progress");
+    }
+
+    #[tokio::test]
+    async fn h2_reset_isolated_and_close_wakes_waiters() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair(Limits::default()).await;
+            let c = client.clone();
+            let opened = tokio::spawn(async move { c.open_bi().await.unwrap() });
+            let (mut send, _) = server.accept_bi().await.unwrap();
+            let (_, mut recv) = opened.await.unwrap();
+            send.reset(0u32.into()).unwrap();
+            assert!(recv.read_to_end(4096).await.is_err());
+            let c = client.clone();
+            let opened = tokio::spawn(async move { c.open_bi().await.unwrap() });
+            let (mut send, _) = server.accept_bi().await.unwrap();
+            let (_, mut recv) = opened.await.unwrap();
+            send.write_all(b"still alive").await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(4096).await.unwrap(), b"still alive");
+            client.close(0u32.into(), b"done");
+            server.closed().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn h2_modern_kick_uses_no_error_with_debug_data() {
+        let (client, server) = pair(Limits::default()).await;
+        let (c, s) = tokio::try_join!(client.open_bi(), server.accept_bi()).unwrap();
+        for (mut send, _) in [c, s] {
+            send.finish().unwrap();
+        }
+        server.close(2u32.into(), b"kicked");
+        let reason = tokio::time::timeout(Duration::from_secs(2), client.closed())
+            .await
+            .unwrap();
+        assert_eq!(reason.application_code, Some(2), "{reason:?}");
+        assert!(
+            reason.message.contains("NO_ERROR") && reason.message.contains("dodo:kick"),
+            "{reason:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_kick_delivers_terminal_reason() {
+        let (client, server) = pair(Limits::default()).await;
+        server.close(2u32.into(), b"kicked");
+        drop(server);
+        let reason = tokio::time::timeout(Duration::from_secs(2), client.closed())
+            .await
+            .unwrap();
+        assert_eq!(reason.application_code, Some(2), "{reason:?}");
+    }
+
+    #[tokio::test]
+    async fn h2_invalid_handshake_stream_is_rejected() {
+        let (client, server) = pair(Limits::default()).await;
+        let opening = tokio::spawn(async move { client.open_bi().await });
+        assert!(server.accept_stream(StreamKind::Auth).await.is_err());
+        let _ = opening.await;
+        assert!(server.close_reason().is_some());
+    }
+    #[tokio::test]
+    async fn h2_connect_duplex_and_refusal() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (client, server) = pair(Limits::default()).await;
+            let destination = "127.0.0.1:443".parse()?;
+            let (opened, accepted) = tokio::try_join!(
+                client.open_stream(StreamKind::Connect(destination)),
+                async {
+                    server
+                        .accept_pending(StreamKind::Ip)
+                        .await?
+                        .respond(200, None)
+                        .await
+                }
+            )?;
+            let (mut cs, mut cr) = opened;
+            let (mut ss, mut sr) = accepted;
+            let upload = vec![0xa5; 8 * 1024 * 1024];
+            let download = vec![0x3c; 8 * 1024 * 1024];
+            let (_, _, received, response) = tokio::try_join!(
+                async {
+                    cs.write_bytes(bytes::Bytes::copy_from_slice(&upload))
+                        .await?;
+                    cs.finish()
+                },
+                async {
+                    ss.write_bytes(bytes::Bytes::copy_from_slice(&download))
+                        .await?;
+                    ss.finish()
+                },
+                sr.read_to_end(upload.len()),
+                cr.read_to_end(download.len()),
+            )?;
+            assert_eq!(received, upload);
+            assert_eq!(response, download);
+            let (opened, refused) = tokio::join!(
+                client.open_stream(StreamKind::Connect(destination)),
+                async {
+                    server
+                        .accept_pending(StreamKind::Ip)
+                        .await?
+                        .respond(502, Some("refused"))
+                        .await
+                }
+            );
+            let _ = refused?;
+            let error = opened.unwrap_err();
+            let error = error
+                .downcast_ref::<ConnectError>()
+                .expect("typed CONNECT rejection");
+            assert_eq!(error.status, 502);
+            assert_eq!(error.reason.as_deref(), Some("refused"));
+            let (opened, accepted) = tokio::try_join!(
+                client.open_stream(StreamKind::Connect(destination)),
+                async {
+                    server
+                        .accept_pending(StreamKind::Ip)
+                        .await?
+                        .respond(200, None)
+                        .await
+                }
+            )?;
+            let (mut cs, mut cr) = opened;
+            let (mut ss, mut sr) = accepted;
+            ss.finish()?;
+            assert_eq!(cr.read(&mut [0; 1]).await?, None);
+            cs.write_all(b"after server EOF").await?;
+            cs.finish()?;
+            assert_eq!(sr.read_to_end(100).await?, b"after server EOF");
+            let (opened, accepted) = tokio::try_join!(
+                client.open_stream(StreamKind::Connect(destination)),
+                async {
+                    server
+                        .accept_pending(StreamKind::Ip)
+                        .await?
+                        .respond(200, None)
+                        .await
+                }
+            )?;
+            let (mut cs, _cr) = opened;
+            let (_ss, mut sr) = accepted;
+            cs.reset(0u32.into())?;
+            assert!(sr.read(&mut [0; 1]).await.is_err());
+
+            Ok(())
+        })
+        .await?
+    }
+}

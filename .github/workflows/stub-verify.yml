@@ -1,0 +1,47 @@
+name: Stub verify
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  workspace:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: Workspace regression tests
+        run: cargo test --workspace --locked
+      - name: Compile performance benchmarks
+        run: cargo bench --workspace --locked --no-run
+      - name: Mock TUN transport smoke test
+        run: |
+          cargo build --locked -p dodo-client -p dodo-server
+          python3 scripts/bench/test_mock_pair.py
+          python3 scripts/bench/test_compare.py
+          python3 scripts/bench/test_run.py
+
+  stub:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: P9 rules
+        run: ./scripts/verify-p9-rules.sh
+      - name: P10 DNS stub
+        run: ./scripts/verify-p10-dns-stub.sh
+      - name: P11 ICMP/TCP stub
+        run: ./scripts/verify-p11-icmp-tcp-stub.sh
+      - name: S1–S5 stub suite
+        run: ./scripts/verify-s1-s5-stub.sh
+      - name: Config profile stub
+        run: ./scripts/verify-config-stub.sh
+      - name: Stub suite 2–8
+        run: ./scripts/verify-stub-suite-2-8.sh
+
+  # P12 real 3142 needs interactive sudo + macOS networksetup — run manually:
+  #   ./scripts/verify-p12-real-3142.sh

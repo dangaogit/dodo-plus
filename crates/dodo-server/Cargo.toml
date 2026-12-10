@@ -1,0 +1,27 @@
+[package]
+name = "dodo-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Dodo Plus HTTP/3 (QUIC) and HTTP/2 (TLS-TCP) tunnel server"
+
+[[bin]]
+name = "dodo-server"
+path = "src/main.rs"
+
+[dependencies]
+dodo-transport.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+dodo-core = { workspace = true, features = ["quic"] }
+quinn.workspace = true
+rustls.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -1,0 +1,50 @@
+[package]
+name = "dodo-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Dodo Plus shared core: profiles, split-routing rule engine, TLS/QUIC, and userspace TCP/UDP relays"
+
+[dependencies]
+bytes.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+serde_json.workspace = true
+ipnet.workspace = true
+idna.workspace = true
+tracing.workspace = true
+regex.workspace = true
+regex-automata = "=0.4.15"
+rustls = { workspace = true }
+rustls-pemfile.workspace = true
+rcgen = { workspace = true }
+argon2.workspace = true
+password-hash.workspace = true
+rand_core.workspace = true
+base64.workspace = true
+maxminddb.workspace = true
+libc.workspace = true
+tokio.workspace = true
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno", "assembler-max-segment-count-16"] }
+quinn = { workspace = true, optional = true }
+
+[features]
+default = []
+quic = ["dep:quinn"]
+
+[[bin]]
+name = "hash_password"
+path = "src/bin/hash_password.rs"
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+criterion = { version = "0.5", features = ["async_tokio"] }
+
+[[bench]]
+name = "hot_paths"
+harness = false

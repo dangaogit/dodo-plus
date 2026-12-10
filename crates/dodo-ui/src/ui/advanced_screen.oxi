@@ -1,0 +1,20 @@
+// Advanced diagnostics screen (S5: DNS hit log, 3-tool network toolbox, and live core logs).
+
+use crate::ui::advanced_screen::{
+    advanced_root, diagnostics_card, dns_log_card, live_logs_card, lower_grid,
+};
+use crate::ui::ScreenProps;
+
+/// Mounts the DNS hit log, 3-tool diagnostics toolbox, and live core console.
+pub(crate) view advanced_screen(props: ScreenProps) {
+    let dns = dns_log_card(&props.model);
+    let toolbox = diagnostics_card(&props.model);
+    let logs = live_logs_card(&props.model);
+    <Node style_patch={advanced_root()}>
+        {dns}
+        <Node style_patch={lower_grid()}>
+            {toolbox}
+            {logs}
+        </Node>
+    </Node>
+}

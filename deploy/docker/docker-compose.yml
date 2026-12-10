@@ -1,0 +1,85 @@
+# Local / CI: Debian image by default (faster than AlmaLinux on Apple Silicon).
+# From repo root:
+#   docker compose -f deploy/docker/docker-compose.yml up -d --build
+#   docker compose -f deploy/docker/docker-compose.yml down
+
+services:
+  dodo-server:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.debian
+    image: dodo-server:debian
+    command: ["dodo-server", "--listen", "0.0.0.0:4433", "--datapath", "udp"]
+    ports:
+      - "4433:4433/udp"
+    restart: unless-stopped
+    depends_on:
+      udp-echo:
+        condition: service_healthy
+      tcp-echo:
+        condition: service_healthy
+
+  # UDP echo sidecar — host inject uses this container's IP :12345
+  udp-echo:
+    image: python:3.12-alpine
+    command:
+      - python3
+      - -u
+      - -c
+      - |
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("0.0.0.0", 12345))
+        while True:
+            data, addr = s.recvfrom(65535)
+            s.sendto(data, addr)
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(1);s.sendto(b'hc',('127.0.0.1',12345));s.recvfrom(64)\"",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+
+  # TCP echo sidecar — App Probe TCP / verify-p5 uses IP :23456
+  tcp-echo:
+    image: python:3.12-alpine
+    command:
+      - python3
+      - -u
+      - -c
+      - |
+        import socket, threading
+        def handle(c):
+            with c:
+                c.settimeout(5)
+                try:
+                    while True:
+                        data = c.recv(65535)
+                        if not data:
+                            break
+                        c.sendall(data)
+                except Exception:
+                    pass
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", 23456))
+        s.listen(128)
+        while True:
+            c, _ = s.accept()
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import socket;s=socket.create_connection(('127.0.0.1',23456),1);s.sendall(b'hc');assert s.recv(64)==b'hc';s.close()\"",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped

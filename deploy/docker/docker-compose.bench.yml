@@ -1,0 +1,30 @@
+services:
+  server:
+    image: dodo-phase1-bench:local
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.bench
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+    cap_add: [NET_ADMIN]
+    volumes:
+      - ../../scripts/bench:/src/scripts/bench:ro
+    command: [sh, -c, "ip addr add 198.18.0.1/32 dev lo || exit; python3 /src/scripts/bench/sidecar.py & exec dodo-server --listen 0.0.0.0:4433 --tls-tcp-listen 0.0.0.0:8443 --datapath udp --require-session"]
+    cpuset: "2,3"
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+  client:
+    image: dodo-phase1-bench:local
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+    cap_add: [NET_ADMIN]
+    command: [sleep, infinity]
+    cpuset: "4,5"
+    volumes:
+      - ${BENCH_OUT:?set BENCH_OUT}:/out
+      - ../../scripts/bench:/src/scripts/bench:ro
+    depends_on: [server]
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}

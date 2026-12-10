@@ -1,0 +1,21 @@
+// Persistent Dodo Plus desktop window shell mounted once per window lifetime.
+
+use crate::ui::shell::{body_area, bundle_modal, content_column, header_bar, root_layout};
+use crate::ui::sidebar::sidebar;
+use crate::ui::{ScreenProps, roles};
+
+/// Mounts the persistent Dodo Plus desktop shell with sidebar, header, active screen, and modal.
+pub(crate) view app_shell(props: ScreenProps) {
+    let nav_props = props.clone();
+    let header = header_bar(&props.model);
+    let workspace = body_area(&props.model);
+    let modal = bundle_modal(&props.model);
+    <Node theme_type={roles::CANVAS} style_patch={root_layout()}>
+        <sidebar props={nav_props}/>
+        <Node style_patch={content_column()}>
+            {header}
+            {workspace}
+        </Node>
+        {modal}
+    </Node>
+}

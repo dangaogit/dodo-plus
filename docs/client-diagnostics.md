@@ -1,0 +1,67 @@
+# QUIC / TCP 连接故障诊断
+
+默认开启，无需 DEBUG。覆盖“已有 QUIC 断开、随后新连接也失败、切回 TCP 正常”的时间线；不会自动切换用户选择的传输、修改系统路由或调整 QUIC 超时。
+
+## 使用
+
+1. 构建并使用新版 App：`./scripts/rebuild-macos-app.sh --embed-helpers`。完全退出旧 App 后打开新 App；连接时按现有流程更新内置 helper。旧客户端/旧 helper 不具备新增采集能力。
+2. 正常使用 QUIC。采集自动进行；故障时无需先开日志或终端。
+3. 下次异常后进入「高级 → 导出诊断包 → 保存为文件」或「复制全部」。可以先切回 TCP，故障历史仍保留；重启客户端后持久化历史仍可导出。
+4. 报告保留 IP、端口、路由、接口、域名与时间戳，便于对应路由器/服务端日志。凭据、token、内联私钥和配置中的 auth 会脱敏。抓取的业务载荷、TLS 密钥和原始 pcap 不会写入诊断包。
+
+`get_diagnostics` 控制请求也可直接读取，`live: true` 加做当前网络对照；`live: false` 只导出现有历史。响应包含 schema、run_id、current、events、incident_before、persisted、collector error/timeout、截断与丢弃计数。旧客户端不支持时 UI 显式报告错误并继续收集宿主日志，不能把该部分视为“正常”。
+
+## 覆盖矩阵
+
+| 证据 | 采集点 | 能区分什么 |
+| --- | --- | --- |
+| UTC epoch 毫秒、进程单调时间、run_id、attempt_id | 每次启动/拨号/阶段失败/结束 | 跨进程时间线、重试次数、手动取消与失败、日志对应的拨号 |
+| QUIC UDP socket_id、本地 IP/端口、目标、累计收发和字节、最近收发间隔、OS 错误码 | socket 建立、每 2 秒、销毁；握手完成前也采集 | 新握手到底有没有发包；无回包与本机发送报错；重连是否换了端口 |
+| UDP 包大小分桶（<1200、1200、1201–1399、≥1400）、初始 socket 缓冲区 | 实际 Quinn socket，正确计入 GSO/GRO 分段 | 大小包差异、发送突发；不读取载荷 |
+| RTT、拥塞窗口、MTU、丢包/丢字节、拥塞事件、MTU 探测/丢失/黑洞、全部 frame 计数 | 活跃会话每 5 秒；原日志还保留连接/周期/关闭/清理快照 | UDP 黑洞、拥塞、MTU 探测异常、流控/stream 信用阻塞 |
+| TUN reader 阶段/停留时间、包数、流数、队列、预算、FD、累计上下行 | 会话快照 | 网络没回应与本地数据面卡住/资源耗尽 |
+| 握手、PING、认证、tunnel、helper、路由安装、ready、关闭原因、自动重试退避 | 原有 `[DODO-DIAG]` 埋点进入独立记录器 | 哪个阶段失败、握手超时与应用拒绝、自动重连是否实际执行 |
+| 到服务器和默认网关的路由、接口地址/MTU、接口错误/丢包、ARP、UDP 系统计数、DNS、网络可达性、客户端 CPU/RSS | 建连、QUIC 每分钟基线、异常自动触发、手动导出 | 接口/路由/DNS 变化、局域网异常、进程资源压力；失败前后可比 |
+| 同配置服务器 TCP 端点的直接 connect + TLS/H2 PING；macOS 网关/服务器 ICMP Echo | 同上，带耗时、成功/拒绝/超时及 OS 错误 | QUIC 不通时 TCP/TLS 是否仍可达；ICMP Echo 单独列出，不当作 UDP 测试 |
+| IPv4 ICMP type/code、来源、目的、next-hop MTU、引用的原始 UDP 五元组/DF/长度 | helper 在物理接口持续观察，仅匹配配置服务器 UDP 端点 | 端口不可达、管理策略拒绝、需要分片、路由错误与具体 QUIC socket 的对应 |
+| 服务端接收 QUIC、握手结果、PING UUID、传输快照、FD/容量、拒绝连接累计数 | 新版 server 的 INFO 日志 | 服务端是否见到握手/应用 PING、服务端资源是否拒绝连接 |
+
+TCP/TLS 对照只发送 PING，不发送 AUTH/SESSION，也不注册或替换业务会话。只访问配置中的 TCP 端点，不猜测端口、不扫描网络；未配置时标明 skipped。macOS TCP connect 绑定物理接口；TLS/H2 PING 使用服务器排除路由，并同时记录实际路由。生产配置必须通过正常 TLS 校验。
+
+自动网络采集同时最多一组；常规采集和故障采集各有 30 秒限频，触发被合并时会记录 skipped。每个系统命令最多 2 秒、stdout 16 KiB / stderr 4 KiB；TCP connect 最多 3 秒，TLS/H2 PING 最多 5 秒。正常 QUIC 基线每分钟一次。命令失败、权限不足、无 helper、旧 helper、不支持的抓包链路类型都显式记录。
+
+ICMP observer 由现有授权 helper 启动固定 tcpdump 命令，snaplen 160，原始数据只在管道中解析。仅保留最近 128 条相关 ICMP 头。每 30 秒续租，65 秒无续租停止；helper 即使意外退出，管道关闭也会让监督进程结束并回收 tcpdump。观察器开始前存在短暂窗口，status=starting 不等于已经捕获；换接口时旧记录随下一次读取一起返回。
+
+## 持久化和故障窗口
+
+目录：`~/.config/dodo-plus/diagnostics/`；支持现有 `DODO_STATE_DIR`。目录权限 0700，文件 0600。
+
+- 内存最多 2048 条 / 2 MiB；普通日志洪泛不会挤占独立诊断记录器。
+- `events.jsonl`、`events.1.jsonl`、`events.2.jsonl`：每份最多 4 MiB，循环保留。
+- `incident.json`：首次故障时固定最近最多 256 条事件，防止重试洪泛马上覆盖。10 分钟内合并到同一故障窗口。
+- `incident-after.jsonl`：故障后 5 分钟的追加证据，最多 2 MiB，满时显式标记 recording_truncated。
+- 下一次新窗口把上述故障文件移为 previous，因此保留最近两次窗口。切回 TCP 或重启不会主动清空它们。
+- 导出包含当前内存、两次故障窗口、每份滚动日志最后 512 KiB，以及宿主/Helper 日志尾部。所有截断和读文件失败都显示在报告中。磁盘队列有界；写入失败/队列丢弃也显示，不能无条件保证掉电瞬间尚未落盘的最后几条事件。
+
+进程内 `connection_id` 与 `session_gen` 不跨重启唯一，必须连同 run_id 使用。客户端/服务端可通过非认证用途的 PING UUID 对应；NAT 后的客户端公网端口应以服务端看到的 remote 为准。QUIC/UDP 是累计计数，需比较连续样本增量；TUN 字节是进程累计，队列/FD 是瞬时值。单调时间与 UTC 同时保留，用于识别时钟校正/睡眠造成的时间差。
+
+## 判读和观测边界
+
+- 新 socket 发包增加、收包保持 0，同时同服务器 TCP/TLS 成功：支持“QUIC/UDP 路径或服务端 UDP 处理异常”，不能仅凭客户端确定是核心交换机、边界路由器、运营商还是远端防火墙。
+- socket 有 UDP 回包但握手仍失败：检查握手/TLS 错误；QUIC 会话有 ACK 但数据不前进：检查 frame、流控、TUN reader 和容量。
+- ICMP Type 3 / Code 3：引用端口不可达；Code 4：结合 MTU 和 next-hop MTU；Code 13：管理策略拒绝。必须核对引用的 UDP 地址/端口，而不是只看 ICMP 来源。
+- 客户端只能收到到达物理网卡的 ICMP。**被边界路由器在 WAN 侧丢弃的 ICMP，任何客户端采集都无法补回**；仍需要路由器同时间段的 ICMP type/code/地址/动作，或 WAN 侧抓包。
+- 当前 ICMP 解析覆盖产品 IPv4 路径；IPv6、抓包权限不足、未安装 tcpdump、未更新 helper 或未知链路封装会明确报告不可用。没有 ICMP 记录不能证明路径正常。
+- UDP send 成功只代表本地 socket 接受，不证明报文离开网卡或到达服务器。诊断不将这一点当成端到端送达。
+- 服务端新增埋点需要更新服务端二进制才生效；客户端包不能自动读取远程主机或交换机管理信息。
+- TCP 模式下的速度上限不是这次补丁的修复目标；诊断也不宣称已经修复原始 QUIC 断连。
+
+## 验证
+
+- `cargo test -p dodo-client -p dodo-helper -p dodo-bridge -p dodo-server`：socket 黑洞、TCP 拒绝/成功、ICMP 引用头/MTU、抓包进程回收、循环持久化、协议兼容等。
+- `cargo test -p dodo-ui` + `cargo run -q -p dodo-ui -- --headless`：验证诊断包格式化、脱敏与全屏幕渲染。
+- `cargo build -p dodo-client -p dodo-server && python3 scripts/verify-client-diagnostics.py`：仅 localhost，先建立 QUIC，再用 UDP relay 静默丢包，等待实际 45 秒路径检测和新建连接失败；断言握手发送无回包但 TCP/TLS 正常，切回 TCP 后证据保留，重启后从磁盘恢复。不会使用 helper、改变系统 DNS/路由或干扰现有 VPN。
+
+## 历史记录：旧壳层 FD 耗尽已随纯 Rust UI 架构彻底移除
+
+早期 macOS 壳层在反复拉起子进程时曾出现日志句柄泄漏；当前 `dodo-ui` 采用纯 Rust `oxiview` 客户端直连 `dodo-client` 控制套接字，不再存在旧壳层进程托管泄漏路径。

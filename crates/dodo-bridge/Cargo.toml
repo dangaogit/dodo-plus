@@ -1,0 +1,18 @@
+[package]
+name = "dodo-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Control socket, privileged helper IPC, and daemon lifecycle wire types"
+
+[dependencies]
+anyhow.workspace = true
+dodo-core.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

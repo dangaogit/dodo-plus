@@ -1,0 +1,29 @@
+[package]
+name = "dodo-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Unified HTTP/3 (QUIC) and HTTP/2 (TLS-TCP) transport framing and connection pooling"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+dodo-core.workspace = true
+h2.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+h3-datagram.workspace = true
+http.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

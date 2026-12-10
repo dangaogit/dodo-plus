@@ -1,0 +1,25 @@
+// Status screen shell (S1 connected dashboard and S2 unconfigured/holding/alert states).
+
+use crate::ui::status_screen::{
+    connection_strip, datapath_card, holding_banner, noconfig_card, status_col, telemetry_row,
+    throughput_card,
+};
+use crate::ui::ScreenProps;
+
+/// Mounts the Status overview workspace for Dodo Plus.
+pub(crate) view status_screen(props: ScreenProps) {
+    let empty = noconfig_card(&props.model);
+    let hold = holding_banner(&props.model);
+    let strip = connection_strip(&props.model);
+    let chart = throughput_card(&props.model);
+    let health = datapath_card(&props.model);
+    <Node style_patch={status_col()}>
+        {empty}
+        {hold}
+        {strip}
+        <Node style_patch={telemetry_row()}>
+            {chart}
+            {health}
+        </Node>
+    </Node>
+}

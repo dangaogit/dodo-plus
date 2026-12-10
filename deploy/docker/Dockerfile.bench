@@ -1,0 +1,15 @@
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY vendor ./vendor
+RUN --mount=type=cache,id=dodo-phase1-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=dodo-phase1-target,target=/src/target,sharing=locked \
+    cargo build --locked --release -p dodo-client -p dodo-server -p dodo-bench && \
+    mkdir -p /out && cp target/release/dodo-client target/release/dodo-server target/release/dodo-bench /out/
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3 iproute2 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/dodo-client /out/dodo-server /out/dodo-bench /usr/local/bin/
+WORKDIR /src
+COPY scripts/bench /src/scripts/bench

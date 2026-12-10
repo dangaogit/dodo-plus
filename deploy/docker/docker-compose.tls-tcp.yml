@@ -1,0 +1,22 @@
+# Optional dual-transport deployment with a production profile and mounted certificates.
+# DODO_SERVER_CONFIG_DIR must contain server.yaml and certs/, with container paths /etc/dodo-plus/...
+# docker compose -f deploy/docker/docker-compose.tls-tcp.yml up -d --build
+services:
+  dodo-server:
+    build:
+      context: ../..
+      dockerfile: ${DODO_DOCKERFILE:-deploy/docker/Dockerfile.debian}
+    image: ${DODO_SERVER_IMAGE:-dodo-server:tls-tcp}
+    command: [dodo-server, --profile, /etc/dodo-plus/server.yaml, --strict-files, --tls-tcp-listen, "0.0.0.0:8443"]
+    volumes:
+      - ${DODO_SERVER_CONFIG_DIR:?Set DODO_SERVER_CONFIG_DIR to an absolute config directory}:/etc/dodo-plus:ro
+    ports:
+      - "${DODO_QUIC_PORT:-4433}:443/udp"
+      - "${DODO_TCP_PORT:-8443}:8443/tcp"
+    environment:
+      RUST_LOG: dodo_server=info
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    restart: unless-stopped

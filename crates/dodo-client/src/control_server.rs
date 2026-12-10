@@ -1,0 +1,2527 @@
+//! Unix-stream JSON-line control protocol for shell ↔ dodo-client.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use dodo_bridge::control::{ControlRequest, ControlResponse};
+use dodo_bridge::lifecycle::{self, InstanceLock};
+use dodo_core::{Config, GeoDb, MatchInput, Mode, RuleEngine, TlsMode, default_geoip_path};
+
+use dodo_transport::Connection;
+use quinn::Endpoint;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Mutex, Notify, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::delivery::{self, DeliveryHandle};
+use crate::dns_pave;
+use crate::dns_stub;
+use crate::helper_client;
+use crate::quic;
+use crate::tun_pump;
+use crate::tunnel::{self, TunnelStreams};
+
+#[path = "session_lifecycle.rs"]
+mod session_lifecycle;
+use session_lifecycle::{
+    auto_reconnect_loop, do_connect, do_reconnect, sync_global_routes, teardown_session,
+};
+
+pub struct ControlConfig {
+    pub sock_path: PathBuf,
+    pub server: Option<SocketAddr>,
+    pub transport: dodo_core::profile::ClientTransport,
+    pub transport_override: Option<dodo_core::profile::TransportMode>,
+    pub tcp_server: Option<SocketAddr>,
+    pub transport_key: String,
+    pub helper_sock: PathBuf,
+    pub no_helper: bool,
+    pub tun_mock_pair: Option<PathBuf>,
+    /// When true, hijack DNS + pave server host route via helper on connect.
+    pub apply_netcfg: bool,
+    /// When true, never spawn utun↔tunnel pump (keep stream for debug probes).
+    pub no_tun_pump: bool,
+    /// Initial rules YAML (default: built-in example).
+    pub initial_config: Config,
+    /// Optional local DNS stub for resolve_dns / route_* (no system hijack).
+    pub dns_stub: Option<SocketAddr>,
+    /// When set, send SESSION after PING (server `--require-session`).
+    pub session_token: Option<String>,
+    /// Username/password for AUTH (UI / profile); preferred over session_token when both set.
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// TLS profile (dev / files / inline).
+    pub tls: dodo_core::TlsSpec,
+    /// Camouflage spec string (e.g. `chrome_quic_v1:host`).
+    pub camouflage: String,
+    pub ech_enabled: bool,
+    pub ech_config_list_b64: Option<String>,
+    pub sni: Option<String>,
+    /// Full client profile YAML (for export / import_profile).
+    pub profile_yaml: Option<String>,
+    /// If true, SIGTERM (then SIGKILL) the previous client recorded in the pidfile
+    /// before acquiring the instance lock.
+    pub replace: bool,
+    /// Optional path for rules hot-reload (persisted rules.yaml).
+    pub initial_config_path: Option<PathBuf>,
+}
+
+pub struct AppState {
+    pub mode: Mode,
+    pub connected: bool,
+    pub server: Option<SocketAddr>,
+    pub transport: dodo_core::profile::ClientTransport,
+    pub transport_override: Option<dodo_core::profile::TransportMode>,
+    pub tcp_server: Option<SocketAddr>,
+    pub transport_key: String,
+    pub helper_sock: PathBuf,
+    pub no_helper: bool,
+    pub tun_mock_pair: Option<PathBuf>,
+    pub apply_netcfg: bool,
+    pub no_tun_pump: bool,
+    pub tun_name: Option<String>,
+    tun_fd: Option<OwnedFd>,
+    endpoint: Option<Endpoint>,
+    connection: Option<Connection>,
+    /// Post-PING tunnel bi-stream (held for `debug_inject` when pump is skipped).
+    tunnel: Option<TunnelStreams>,
+    /// Live utun ↔ tunnel pump (real TUN only). Abort + await to close the FD.
+    pump: Option<JoinHandle<()>>,
+    pump_session: Option<tun_pump::PumpSession>,
+    /// Bumped on clear; used to ignore stale connection-close watchers.
+    session_gen: u64,
+    connect_revision: u64,
+    lifecycle: Arc<Mutex<()>>,
+    connect_cancel: Arc<Notify>,
+    /// Ifaces we hijacked DNS on (for restore on disconnect).
+    dns_ifaces: Option<Vec<String>>,
+    /// Host route dest paved for the server peer.
+    route_dest: Option<String>,
+    /// Whether OpenVPN-style global split-default routes are installed.
+    global_routes: bool,
+    /// Product rule engine.
+    rules: RuleEngine,
+    /// Local DNS stub address (e.g. 127.0.0.1:15353).
+    dns_stub: Option<SocketAddr>,
+    /// Optional SESSION token after PING.
+    session_token: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    tls: dodo_core::TlsSpec,
+    camouflage: String,
+    ech_enabled: bool,
+    ech_config_list_b64: Option<String>,
+    sni: Option<String>,
+    profile_yaml: Option<String>,
+    ipv6: dodo_core::profile::Ipv6Policy,
+    kill_switch: bool,
+    dns_epoch: watch::Sender<u64>,
+    /// Last successfully loaded rules document (for export / reload).
+    config_doc: Config,
+    /// Path used by last `load_config` with `path` (hot-reload stub).
+    last_config_path: Option<PathBuf>,
+    /// mtime of `last_config_path` when last loaded (file-watch hot reload).
+    config_mtime: Option<std::time::SystemTime>,
+    /// Last connect/teardown error for status page.
+    last_error: Option<String>,
+    /// User still wants a tunnel. Cleared only by Disconnect / shutdown.
+    want_connected: bool,
+    /// At least one session reached `connected`. Gates auto-retry.
+    session_was_up: bool,
+    /// Wakes the auto-reconnect loop (unexpected close, failed retry, DidWake).
+    reconnect_nudge: Arc<Notify>,
+    /// Cumulative L3 bytes through the TUN pump.
+    traffic: tun_pump::TrafficCounters,
+    /// Datapath gauges for the status panel.
+    health: crate::health::HealthCounters,
+    last_dns_diagnostic: Option<Instant>,
+    /// Classify / DNS identity / GeoIP for the TUN pump.
+    delivery: DeliveryHandle,
+    /// Short-TTL A cache so the stub storm does not serialize on the probe stream.
+    dns_cache: HashMap<String, CachedDns>,
+    /// NXDOMAIN / NODATA — Firefox STUN junk must not retry every 2s.
+    dns_neg: HashMap<String, Instant>,
+    /// DHCP resolver snapshotted around connect (before DNS hijack).
+    system_dns: Option<String>,
+    /// Recent unique DNS hits for the toolbox (capped, in-memory).
+    dns_log: crate::dns_log::DnsLog,
+}
+
+#[derive(Clone)]
+struct CachedDns {
+    ip: std::net::Ipv4Addr,
+    outbound: String,
+    upstream: String,
+    via_tunnel: bool,
+    via: String,
+    at: Instant,
+}
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_NEG_TTL: Duration = Duration::from_secs(15);
+const TUNNEL_DNS_WAIT: Duration = Duration::from_millis(2000);
+const TUNNEL_DNS_HEDGE: Duration = Duration::from_millis(400);
+const DIRECT_DNS_WAIT: Duration = Duration::from_millis(1500);
+const DIRECT_DNS_HEDGE: Duration = Duration::from_millis(100);
+
+impl AppState {
+    fn diagnostic_target(&self) -> Option<crate::network_evidence::Target> {
+        let camouflage = dodo_core::camouflage_parse(&self.camouflage);
+        Some(crate::network_evidence::Target {
+            peer: self.server?,
+            tcp_peer: self.tcp_server,
+            tls: self.tls.clone(),
+            sni: self
+                .sni
+                .as_deref()
+                .or_else(|| camouflage.sni_hint())
+                .unwrap_or("localhost")
+                .to_string(),
+            helper: (!self.no_helper).then(|| self.helper_sock.clone()),
+        })
+    }
+    pub fn new(cfg: &ControlConfig) -> Self {
+        let rules = RuleEngine::from_config(&cfg.initial_config)
+            .expect("initial config must build a valid RuleEngine");
+        let geo = GeoDb::open(default_geoip_path())
+            .ok()
+            .map(std::sync::Arc::new);
+        if geo.is_some() {
+            tracing::info!(
+                path = %default_geoip_path().display(),
+                "GeoIP db loaded"
+            );
+        } else {
+            tracing::info!(
+                path = %default_geoip_path().display(),
+                "GeoIP db missing; country rules skipped until DODO_GEOIP_DB is set"
+            );
+        }
+        let delivery = DeliveryHandle::from_parts(cfg.initial_config.clone(), rules.clone(), geo);
+        Self {
+            mode: cfg.initial_config.mode,
+            connected: false,
+            server: cfg.server,
+            transport: cfg.transport.clone(),
+            transport_override: cfg.transport_override,
+            tcp_server: cfg.tcp_server,
+            transport_key: cfg.transport_key.clone(),
+            helper_sock: cfg.helper_sock.clone(),
+            no_helper: cfg.no_helper,
+            tun_mock_pair: cfg.tun_mock_pair.clone(),
+            apply_netcfg: cfg.apply_netcfg,
+            no_tun_pump: cfg.no_tun_pump,
+            tun_name: None,
+            tun_fd: None,
+            endpoint: None,
+            connection: None,
+            tunnel: None,
+            pump: None,
+            pump_session: None,
+            session_gen: 0,
+            connect_revision: 0,
+            lifecycle: Arc::new(Mutex::new(())),
+            connect_cancel: Arc::new(Notify::new()),
+            dns_ifaces: None,
+            route_dest: None,
+            global_routes: false,
+            rules,
+            dns_stub: cfg.dns_stub,
+            session_token: cfg.session_token.clone(),
+            username: cfg.username.clone(),
+            password: cfg.password.clone(),
+            tls: cfg.tls.clone(),
+            camouflage: cfg.camouflage.clone(),
+            ech_enabled: cfg.ech_enabled,
+            ech_config_list_b64: cfg.ech_config_list_b64.clone(),
+            sni: cfg.sni.clone(),
+            profile_yaml: cfg.profile_yaml.clone(),
+            dns_epoch: watch::channel(0).0,
+            kill_switch: cfg
+                .profile_yaml
+                .as_deref()
+                .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok())
+                .map(|p| p.kill_switch)
+                .unwrap_or(true),
+            ipv6: cfg
+                .profile_yaml
+                .as_deref()
+                .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok())
+                .map(|p| p.ipv6)
+                .unwrap_or_default(),
+            config_doc: cfg.initial_config.clone(),
+            last_config_path: cfg.initial_config_path.clone(),
+            config_mtime: cfg
+                .initial_config_path
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok())),
+            last_error: None,
+            want_connected: false,
+            session_was_up: false,
+            reconnect_nudge: Arc::new(Notify::new()),
+            traffic: tun_pump::TrafficCounters::default(),
+            health: crate::health::HealthCounters::default(),
+            last_dns_diagnostic: None,
+            delivery,
+            dns_cache: HashMap::new(),
+            dns_neg: HashMap::new(),
+            system_dns: None,
+            dns_log: crate::dns_log::DnsLog::default(),
+        }
+    }
+
+    fn transport_mode(&self) -> dodo_core::profile::TransportMode {
+        self.transport_override
+            .or_else(|| {
+                crate::persist::load_prefs()
+                    .transport_by_profile
+                    .get(&self.transport_key)
+                    .copied()
+            })
+            .unwrap_or(self.transport.mode)
+    }
+
+    fn state_response(&self) -> ControlResponse {
+        ControlResponse::State {
+            mode: self.mode,
+            connected: self.connected,
+            server: self.server.map(|s| s.to_string()),
+            tun_name: self.tun_name.clone(),
+            want_connected: self.want_connected,
+        }
+    }
+}
+
+type SharedState = Arc<Mutex<AppState>>;
+
+fn probe_io_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn take_probe_streams(state: &SharedState) -> Result<(TunnelStreams, u64)> {
+    let mut st = state.lock().await;
+    if !st.connected {
+        anyhow::bail!("not connected");
+    }
+    let streams = st
+        .tunnel
+        .take()
+        .context("no tunnel stream (not connected)")?;
+    Ok((streams, st.session_gen))
+}
+
+async fn restore_probe_streams(state: &SharedState, mut streams: TunnelStreams, session_id: u64) {
+    let mut st = state.lock().await;
+    if st.session_gen == session_id && st.tunnel.is_none() {
+        st.tunnel = Some(streams);
+    } else {
+        let _ = streams.send.finish();
+    }
+}
+
+fn next_dns_sport() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    40_000 + (NEXT.fetch_add(1, Ordering::Relaxed) % 20_000)
+}
+
+type DnsInflight = HashMap<String, tokio::sync::broadcast::Sender<Result<CachedDns, String>>>;
+fn dns_inflight() -> &'static std::sync::Mutex<DnsInflight> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<DnsInflight>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+struct DnsLeader {
+    name: String,
+    sender: tokio::sync::broadcast::Sender<Result<CachedDns, String>>,
+}
+impl Drop for DnsLeader {
+    fn drop(&mut self) {
+        let mut map = dns_inflight().lock().expect("DNS inflight");
+        if map
+            .get(&self.name)
+            .is_some_and(|sender| sender.same_channel(&self.sender))
+        {
+            map.remove(&self.name);
+            let _ = self.sender.send(Err("DNS lookup cancelled".into()));
+        }
+    }
+}
+#[derive(Debug)]
+struct DnsPaused;
+impl std::fmt::Display for DnsPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DNS paused during transport transition")
+    }
+}
+impl std::error::Error for DnsPaused {}
+
+fn dup_owned_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
+    let duped = unsafe { libc::dup(fd.as_raw_fd()) };
+    if duped < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+}
+
+/// Drop TUN fd / QUIC session and ask helper to restore netcfg + destroy_tun bookkeeping.
+async fn do_set_mode(state: &SharedState, mode: Mode) -> Result<ControlResponse> {
+    {
+        let mut st = state.lock().await;
+        st.mode = mode;
+        st.rules.set_mode(mode);
+        st.delivery.set_mode(mode);
+    }
+    sync_global_routes(state).await?;
+    Ok(ControlResponse::Ok)
+}
+
+/// Install or clear OpenVPN-style split-default when mode/connection/tun change.
+pub async fn run(cfg: ControlConfig) -> Result<()> {
+    let sock_path = cfg.sock_path.clone();
+
+    if cfg.replace {
+        if let Some(pid) = lifecycle::read_pidfile(&sock_path)? {
+            warn!(pid, "replace: terminating previous client");
+            lifecycle::terminate_pid(pid, lifecycle::CLIENT_REPLACE_GRACE_MS);
+        }
+    }
+
+    let _lock = match InstanceLock::try_acquire(&sock_path) {
+        Ok(l) => l,
+        Err(e) if !cfg.replace => return Err(e),
+        Err(_) => {
+            if let Some(pid) = lifecycle::read_pidfile(&sock_path)? {
+                warn!(pid, "replace: retry terminate after lock failure");
+                lifecycle::terminate_pid(pid, lifecycle::CLIENT_REPLACE_GRACE_MS);
+            }
+            InstanceLock::try_acquire(&sock_path)?
+        }
+    };
+
+    if sock_path.exists() {
+        std::fs::remove_file(&sock_path)
+            .with_context(|| format!("remove stale sock {}", sock_path.display()))?;
+    }
+
+    let listener =
+        UnixListener::bind(&sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
+    info!(
+        version = dodo_core::VERSION,
+        git_sha = dodo_core::GIT_SHA,
+        git_dirty = dodo_core::GIT_DIRTY,
+        path = %sock_path.display(),
+        server = ?cfg.server,
+        helper_sock = %cfg.helper_sock.display(),
+        no_helper = cfg.no_helper,
+        apply_netcfg = cfg.apply_netcfg,
+        no_tun_pump = cfg.no_tun_pump,
+        dns_stub = ?cfg.dns_stub,
+        replace = cfg.replace,
+        "control sock listening"
+    );
+
+    // Previous client may have been SIGKILL'd mid-teardown; helper still holds Capture.
+    if cfg.apply_netcfg && !cfg.no_helper {
+        let helper = cfg.helper_sock.clone();
+        match tokio::task::spawn_blocking(move || helper_client::reset_netcfg(&helper)).await {
+            Ok(Ok(())) => info!("startup helper reset_netcfg ok"),
+            Ok(Err(e)) => warn!(error = %e, "startup helper reset_netcfg skipped"),
+            Err(e) => warn!(error = %e, "startup helper reset_netcfg join"),
+        }
+    }
+    maybe_flush_system_dns(cfg.helper_sock.clone(), cfg.no_helper).await;
+
+    let state = Arc::new(Mutex::new(AppState::new(&cfg)));
+    {
+        let prefetch = Arc::clone(&state);
+        tokio::spawn(async move {
+            ensure_system_dns(&prefetch).await;
+        });
+    }
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    {
+        let loop_state = Arc::clone(&state);
+        let mut loop_shutdown = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            auto_reconnect_loop(loop_state, &mut loop_shutdown).await;
+        });
+    }
+
+    // Hot-reload: poll mtime of last `load_config` path.
+    {
+        let watch_state = Arc::clone(&state);
+        let mut watch_shutdown = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            config_file_watch_loop(watch_state, &mut watch_shutdown).await;
+        });
+    }
+
+    // Clean up sock file on exit.
+    let sock_cleanup = sock_path.clone();
+    let _guard = SockGuard(sock_cleanup);
+
+    let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM watcher")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT watcher")?;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("shutdown requested");
+                    break;
+                }
+            }
+            _ = sigterm.recv() => {
+                info!("SIGTERM");
+                let _ = shutdown_tx.send(true);
+            }
+            _ = sigint.recv() => {
+                info!("SIGINT");
+                let _ = shutdown_tx.send(true);
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _addr)) => {
+                        let state = Arc::clone(&state);
+                        let shutdown_tx = shutdown_tx.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_client(stream, state, shutdown_tx).await {
+                                warn!(error = %e, "control client error");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "accept failed");
+                    }
+                }
+            }
+        }
+    }
+
+    // Disconnect-equivalent cleanup (TUN fd + helper netcfg), not clear_session alone.
+    {
+        let mut st = state.lock().await;
+        st.want_connected = false;
+        st.connect_revision = st.connect_revision.wrapping_add(1);
+        st.connect_cancel.notify_waiters();
+        st.session_was_up = false;
+    }
+    teardown_session(&state).await;
+
+    Ok(())
+}
+
+struct SockGuard(PathBuf);
+
+impl Drop for SockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn handle_client(
+    stream: UnixStream,
+    state: SharedState,
+    shutdown_tx: watch::Sender<bool>,
+) -> Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+
+    while let Some(line) = lines.next_line().await.context("read line")? {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let req: ControlRequest = match serde_json::from_str(line) {
+            Ok(r) => r,
+            Err(e) => {
+                let resp = ControlResponse::Error {
+                    code: "bad_request".into(),
+                    message: format!("{e:#}"),
+                };
+                write_response(&mut writer, &resp).await?;
+                continue;
+            }
+        };
+
+        let (resp, do_shutdown) = dispatch(req, &state).await;
+        write_response(&mut writer, &resp).await?;
+        if do_shutdown {
+            let _ = shutdown_tx.send(true);
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+async fn write_response(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    resp: &ControlResponse,
+) -> Result<()> {
+    let mut line = serde_json::to_string(resp).context("serialize response")?;
+    line.push('\n');
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .context("write response")?;
+    writer.flush().await.context("flush response")?;
+    Ok(())
+}
+
+async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse, bool) {
+    match req {
+        ControlRequest::Ping => (ControlResponse::Pong, false),
+        ControlRequest::GetState => {
+            let st = state.lock().await;
+            (st.state_response(), false)
+        }
+        ControlRequest::SetMode { mode } => match do_set_mode(state, mode).await {
+            Ok(resp) => (resp, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "set_mode_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::EvalRule {
+            domain,
+            ip,
+            country,
+        } => {
+            match do_eval_rule(state, domain.as_deref(), ip.as_deref(), country.as_deref()).await {
+                Ok(outbound) => (ControlResponse::RuleResult { outbound }, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "eval_rule_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::Connect => {
+            {
+                let mut st = state.lock().await;
+                if st.server.is_none() {
+                    st.last_error = Some("请先导入配置".into());
+                    return (
+                        ControlResponse::Error {
+                            code: dodo_bridge::control::ERR_NO_PROFILE.into(),
+                            message: "请先导入配置，或显式指定 --server".into(),
+                        },
+                        false,
+                    );
+                }
+                st.want_connected = true;
+            }
+            match do_connect(state).await {
+                Ok(resp) => (resp, false),
+                Err(e) => {
+                    let retry = {
+                        let st = state.lock().await;
+                        crate::reconnect::should_auto_reconnect(
+                            st.want_connected,
+                            st.connected,
+                            st.session_was_up,
+                        )
+                    };
+                    if retry {
+                        state.lock().await.reconnect_nudge.notify_one();
+                    }
+                    (
+                        ControlResponse::Error {
+                            code: "connect_failed".into(),
+                            message: format!("{e:#}"),
+                        },
+                        false,
+                    )
+                }
+            }
+        }
+        ControlRequest::Disconnect => {
+            {
+                let mut st = state.lock().await;
+                st.want_connected = false;
+                st.connect_revision = st.connect_revision.wrapping_add(1);
+                st.connect_cancel.notify_waiters();
+                st.session_was_up = false;
+            }
+            teardown_session(state).await;
+            let st = state.lock().await;
+            (st.state_response(), false)
+        }
+        ControlRequest::DebugInject { hex } => match do_debug_inject(state, &hex).await {
+            Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "debug_inject_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::DebugProbe { dst, payload } => {
+            match do_debug_probe(state, &dst, &payload).await {
+                Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "debug_probe_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::DebugTcpProbe { dst, payload } => {
+            match do_debug_tcp_probe(state, &dst, &payload).await {
+                Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "debug_tcp_probe_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::DebugIcmpProbe { dst } => match do_debug_icmp_probe(state, &dst).await {
+            Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "debug_icmp_probe_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::GetNetcfg => match do_get_netcfg(state).await {
+            Ok(resp) => (resp, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "get_netcfg_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::LoadConfig { path, yaml } => {
+            match do_load_config(state, path.as_deref(), yaml.as_deref()).await {
+                Ok(()) => (ControlResponse::Ok, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "load_config_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::PutConfigYaml { yaml } => {
+            match do_load_config(state, None, Some(&yaml)).await {
+                Ok(()) => (ControlResponse::Ok, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "put_config_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::ReloadConfig => match do_reload_config(state).await {
+            Ok(()) => (ControlResponse::Ok, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "reload_config_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::GetConfigYaml => match do_get_config_yaml(state).await {
+            Ok(yaml) => (ControlResponse::ConfigYaml { yaml }, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "get_config_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::GetStatus => {
+            let st = state.lock().await;
+            let (bytes_up, bytes_down) = st.traffic.snapshot();
+            let has_password = st.password.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
+            let datapath = st.health.snapshot(st.connected);
+            (
+                ControlResponse::Status {
+                    state: if st.holding() {
+                        "holding"
+                    } else if st.connected {
+                        "connected"
+                    } else if st.want_connected {
+                        "dialing"
+                    } else {
+                        "idle"
+                    }
+                    .into(),
+                    profile_loaded: st.profile_yaml.is_some(),
+                    diagnostics_schema: 1,
+                    connected: st.connected,
+                    mode: st.mode,
+                    server: st.server.map(|s| s.to_string()),
+                    tun_name: st.tun_name.clone(),
+                    last_error: st.last_error.clone(),
+                    session_gen: st.session_gen,
+                    can_reconnect: st.server.is_some(),
+                    want_connected: st.want_connected,
+                    camouflage: Some(st.camouflage.clone()),
+                    tls_mode: Some(format!("{:?}", st.tls.mode).to_ascii_lowercase()),
+                    ech_enabled: st.ech_enabled,
+                    username: st.username.clone(),
+                    bytes_up,
+                    bytes_down,
+                    has_password,
+                    version: dodo_core::VERSION.into(),
+                    git_sha: dodo_core::GIT_SHA.into(),
+                    git_dirty: dodo_core::GIT_DIRTY,
+                    transport: dodo_bridge::control::TransportStatus {
+                        tcp_mode: st.connection.as_ref().map(|_| {
+                            if st.health.connect_relay.lock().unwrap().upgrade().is_some() {
+                                "connect"
+                            } else {
+                                "packet"
+                            }
+                            .into()
+                        }),
+                        data_channels: st
+                            .connection
+                            .as_ref()
+                            .map_or(0, |c| c.data_channels() as u32),
+                        reserved_channels: st
+                            .connection
+                            .as_ref()
+                            .map_or(0, |c| u32::from(c.is_pool())),
+                        configured: st.transport_mode(),
+                        active: st.connection.as_ref().map(|c| c.mode()),
+                        protocol: st.connection.as_ref().map(|c| c.protocol().into()),
+                        state: if st.connected {
+                            "connected"
+                        } else if st.holding() {
+                            "holding"
+                        } else {
+                            "disconnected"
+                        }
+                        .into(),
+                    },
+                    datapath,
+                },
+                false,
+            )
+        }
+        ControlRequest::GetDiagnostics { live } => {
+            let context = tokio::time::timeout(Duration::from_millis(500), state.lock()).await;
+            let (target, current) = match context {
+                Ok(st) => (
+                    st.diagnostic_target(),
+                    serde_json::json!({"connected":st.connected,"want_connected":st.want_connected,
+                    "session_gen":st.session_gen,"revision":st.connect_revision,"transport":st.transport_mode(),"tun":st.tun_name,
+                    "last_error":st.last_error.as_deref().map(crate::flight_recorder::redact),"datapath":st.health.snapshot(st.connected),
+                    "quic_peer":st.server,"tcp_peer":st.tcp_server}),
+                ),
+                Err(_) => (
+                    None,
+                    serde_json::json!({"error":"control state lock busy; history still available"}),
+                ),
+            };
+            if live {
+                if let Some(target) = target {
+                    tokio::join!(
+                        crate::network_evidence::collect(target.clone(), "manual_export"),
+                        crate::network_evidence::observe_icmp(target)
+                    );
+                }
+            }
+            let mut data = crate::flight_recorder::export();
+            data["current"] = current;
+            data["persisted"] = tokio::task::spawn_blocking(crate::flight_recorder::persisted)
+                .await
+                .unwrap_or_else(|e| serde_json::json!({"error":e.to_string()}));
+            (ControlResponse::Diagnostics { data }, false)
+        }
+        ControlRequest::Reconnect => match do_reconnect(state).await {
+            Ok(resp) => (resp, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "reconnect_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::ImportProfile { yaml } => match apply_import_profile(state, &yaml).await {
+            Ok(()) => (ControlResponse::Ok, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "import_profile_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::GetProfile => {
+            let st = state.lock().await;
+            match &st.profile_yaml {
+                Some(yaml) => (ControlResponse::ProfileYaml { yaml: yaml.clone() }, false),
+                None => (
+                    ControlResponse::Error {
+                        code: "no_profile".into(),
+                        message: "no connection profile imported".into(),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::GetPrefs => {
+            let prefs = crate::persist::load_prefs();
+            let st = state.lock().await;
+            (
+                ControlResponse::Prefs {
+                    flush_dns_on_start: prefs.flush_dns_on_start,
+                    capacity: prefs.capacity,
+                    transport_mode: st.transport_mode(),
+                    tcp_available: st.tcp_server.is_some(),
+                },
+                false,
+            )
+        }
+        ControlRequest::SetPrefs {
+            flush_dns_on_start,
+            capacity,
+            transport_mode,
+        } => {
+            let mut prefs = crate::persist::load_prefs();
+            prefs.flush_dns_on_start = flush_dns_on_start;
+            if let Some(capacity) = capacity {
+                prefs.capacity = capacity;
+            }
+            let st = state.lock().await;
+            if st.connected
+                && st
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| c.mode() == dodo_core::profile::TransportMode::TlsTcp)
+            {
+                if let Some(n) = prefs.capacity.tcp_channels {
+                    let max = st.health.limits.peer_tcp_channels;
+                    if n > max {
+                        return (
+                            ControlResponse::Error {
+                                code: "invalid_tcp_channels".into(),
+                                message: format!(
+                                    "TCP data channels must not exceed server limit {max}"
+                                ),
+                            },
+                            false,
+                        );
+                    }
+                }
+            }
+            if transport_mode == Some(dodo_core::profile::TransportMode::TlsTcp)
+                && st.tcp_server.is_none()
+            {
+                return (
+                    ControlResponse::Error {
+                        code: "invalid_transport".into(),
+                        message: "profile has no TCP endpoint".into(),
+                    },
+                    false,
+                );
+            }
+            if let Some(mode) = transport_mode {
+                prefs
+                    .transport_by_profile
+                    .insert(st.transport_key.clone(), mode);
+            }
+            match crate::persist::write_prefs(&prefs) {
+                Ok(()) => (
+                    ControlResponse::Prefs {
+                        flush_dns_on_start,
+                        capacity: prefs.capacity,
+                        transport_mode: st.transport_mode(),
+                        tcp_available: st.tcp_server.is_some(),
+                    },
+                    false,
+                ),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "set_prefs_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::SetCredentials { username, password } => {
+            if let Err(e) = crate::persist::write_credentials(&crate::persist::StoredCredentials {
+                username: username.clone(),
+                password: password.clone(),
+            }) {
+                (
+                    ControlResponse::Error {
+                        code: "persist_credentials_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                )
+            } else {
+                let mut st = state.lock().await;
+                st.username = Some(username);
+                st.password = Some(password);
+                (ControlResponse::Ok, false)
+            }
+        }
+        ControlRequest::ResolveDns { name, system } => {
+            match do_resolve_dns(state, &name, system).await {
+                Ok((n, ip, via)) => {
+                    let _ = do_notify_dns_answers(state, &n, &[ip.to_string()]).await;
+                    (
+                        ControlResponse::DnsResult {
+                            name: n,
+                            ip: ip.to_string(),
+                            via: Some(via),
+                        },
+                        false,
+                    )
+                }
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "resolve_dns_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::NotifyDnsAnswers { domain, ips } => {
+            match do_notify_dns_answers(state, &domain, &ips).await {
+                Ok(()) => (ControlResponse::Ok, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "notify_dns_answers_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::GetDnsPolicy => {
+            let st = state.lock().await;
+            let hold = st.holding();
+            let capture_active = (st.connected || hold) && st.mode != Mode::Off;
+            (
+                ControlResponse::DnsPolicy {
+                    filter_aaaa: capture_active && st.ipv6.filter_aaaa,
+                    hold,
+                    capture_active,
+                },
+                false,
+            )
+        }
+        ControlRequest::DnsQuery { name } => match do_dns_query(state, &name).await {
+            Ok(resp) => (resp, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: if e.is::<DnsPaused>() || state.lock().await.holding() {
+                        "hold"
+                    } else {
+                        "dns_query_failed"
+                    }
+                    .into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::RouteDecide { domain } => match do_route_decide(state, &domain).await {
+            Ok(resp) => {
+                if let ControlResponse::RouteResult {
+                    ref domain,
+                    ref ip,
+                    skipped: _,
+                    ..
+                } = resp
+                {
+                    if let Some(ip) = ip {
+                        let _ = do_notify_dns_answers(state, domain, &[ip.clone()]).await;
+                    }
+                }
+                (resp, false)
+            }
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "route_decide_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::RouteProbe {
+            domain,
+            port,
+            payload,
+        } => match do_route_probe(state, &domain, port, &payload).await {
+            Ok(resp) => (resp, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "route_probe_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::TracePath { target } => match do_trace_path(state, &target).await {
+            Ok(resp) => (resp, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: "trace_path_failed".into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
+        ControlRequest::GetDnsLog => (dns_log_response(state).await, false),
+        ControlRequest::ClearDnsLog => {
+            state.lock().await.dns_log.clear();
+            (dns_log_response(state).await, false)
+        }
+        ControlRequest::PinDomain { suffix, outbound } => {
+            match do_pin_domain(state, &suffix, &outbound).await {
+                Ok(resp) => (resp, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "pin_domain_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
+        ControlRequest::Shutdown => (ControlResponse::Ok, true),
+    }
+}
+
+async fn do_load_config(state: &SharedState, path: Option<&str>, yaml: Option<&str>) -> Result<()> {
+    let (cfg, stored_path) = if let Some(p) = path.filter(|s| !s.is_empty()) {
+        let text = std::fs::read_to_string(p).with_context(|| format!("read config path {p}"))?;
+        (
+            dodo_core::parse_config_yaml(&text)
+                .with_context(|| format!("parse config path {p}"))?,
+            Some(PathBuf::from(p)),
+        )
+    } else if let Some(y) = yaml.filter(|s| !s.is_empty()) {
+        let cfg = dodo_core::parse_config_yaml(y).context("parse config yaml")?;
+        // Persist editor applies so rules survive client restart.
+        let serialized = serde_yaml::to_string(&cfg).context("serialize rules")?;
+        let path = crate::persist::write_rules_yaml(&serialized).context("persist rules.yaml")?;
+        // Keep profile.rules in sync so import_profile / get_profile don't show empty rules.
+        if let Err(e) = crate::persist::sync_rules_into_profile(&cfg) {
+            warn!(error = %e, "sync rules into profile failed");
+        }
+        (cfg, Some(path))
+    } else {
+        anyhow::bail!("load_config requires path or yaml");
+    };
+    let engine = RuleEngine::from_config(&cfg).context("build RuleEngine")?;
+    let mtime = if let Some(ref p) = stored_path {
+        std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
+    } else {
+        None
+    };
+    {
+        let mut st = state.lock().await;
+        st.mode = cfg.mode;
+        st.delivery.replace(cfg.clone(), engine.clone());
+        st.rules = engine;
+        st.config_doc = cfg.clone();
+        if stored_path.is_some() {
+            st.last_config_path = stored_path;
+            st.config_mtime = mtime;
+        }
+        // Inline put keeps previous watch path (editor apply without dropping hot-reload).
+        st.last_error = None;
+        info!(mode = ?cfg.mode, rules = cfg.rules.len(), "config loaded");
+    }
+    if let Err(e) = sync_global_routes(state).await {
+        warn!(error = %e, "capture sync after load_config failed");
+    }
+    Ok(())
+}
+
+async fn config_file_watch_loop(state: SharedState, shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(750)) => {}
+        }
+        let path = {
+            let st = state.lock().await;
+            st.last_config_path.clone()
+        };
+        let Some(path) = path else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else { continue };
+        let prev = {
+            let st = state.lock().await;
+            st.config_mtime
+        };
+        match prev {
+            None => {
+                let mut st = state.lock().await;
+                st.config_mtime = Some(mtime);
+            }
+            Some(prev) if mtime > prev => {
+                info!(path = %path.display(), "config file changed; hot-reloading");
+                if let Err(e) =
+                    do_load_config(&state, Some(path.to_str().unwrap_or("")), None).await
+                {
+                    warn!(error = %e, "config hot-reload failed");
+                }
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+async fn do_reload_config(state: &SharedState) -> Result<()> {
+    let path = {
+        let st = state.lock().await;
+        st.last_config_path
+            .clone()
+            .context("no prior load_config path to reload")?
+    };
+    do_load_config(state, Some(path.to_str().unwrap_or("")), None).await
+}
+
+async fn do_get_config_yaml(state: &SharedState) -> Result<String> {
+    let st = state.lock().await;
+    Ok(serde_yaml::to_string(&st.config_doc)?)
+}
+
+async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
+    let profile = dodo_core::ClientProfile::from_yaml_str(yaml).context("parse profile")?;
+    let report = profile.verify(&dodo_core::VerifyOptions::default())?;
+    info!(summary = %report.summary, "import_profile verified");
+    let server = profile.remote_addr()?;
+    let tcp_server = if profile.transport.tls_tcp_remote.is_some() {
+        Some(profile.tls_tcp_addr(server)?)
+    } else {
+        None
+    };
+    let dns_stub = profile
+        .dns_stub
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .context("dns_stub")?;
+    let lifecycle = state.lock().await.lifecycle.clone();
+    let _operation = lifecycle.lock().await;
+    let mut st = state.lock().await;
+    anyhow::ensure!(
+        !st.connected && !st.want_connected,
+        "disconnect before importing a profile"
+    );
+    st.connect_revision = st.connect_revision.wrapping_add(1);
+    st.server = Some(server);
+    st.ipv6 = profile.ipv6;
+    st.kill_switch = profile.kill_switch;
+    st.tcp_server = tcp_server;
+    st.transport_key = profile.transport_key();
+    st.transport = profile.transport.clone();
+    st.helper_sock = profile.helper_sock.clone();
+    st.no_helper = profile.no_helper;
+    st.apply_netcfg = st.apply_netcfg || profile.apply_netcfg;
+    st.no_tun_pump = st.no_tun_pump || profile.no_tun_pump;
+    if st.tun_mock_pair.is_some() {
+        st.no_helper = true;
+        st.apply_netcfg = false;
+        st.no_tun_pump = false;
+    }
+    if dns_stub.is_some() {
+        st.dns_stub = dns_stub;
+    }
+    st.tls = profile.tls.clone();
+    st.camouflage = profile.camouflage_spec();
+    st.ech_enabled = profile.ech.enabled;
+    st.ech_config_list_b64 = profile.ech.config_list_b64.clone();
+    st.sni = profile.sni.clone();
+    if let Some(ref u) = profile.auth.username {
+        if !u.is_empty() {
+            st.username = Some(u.clone());
+        }
+    }
+    if let Some(ref p) = profile.auth.password {
+        if !p.is_empty() {
+            st.password = Some(p.clone());
+        }
+    }
+    if let Some(ref t) = profile.auth.session_token {
+        if !t.is_empty() {
+            st.session_token = Some(t.clone());
+        }
+    }
+    if let Ok(rules) = profile.load_rules() {
+        let disk = crate::persist::load_disk_rules().ok().flatten();
+        let chosen = crate::persist::prefer_rules(Some(rules), disk);
+        // Never replace a live non-empty config with empty profile rules.
+        if chosen.rules.is_empty() && !st.config_doc.rules.is_empty() {
+            info!("import_profile: keeping live rules (profile/disk rules empty)");
+        } else {
+            let engine = dodo_core::RuleEngine::from_config(&chosen)?;
+            st.delivery.replace(chosen.clone(), engine.clone());
+            st.rules = engine;
+            st.config_doc = chosen;
+            st.mode = st.config_doc.mode;
+        }
+    }
+    st.profile_yaml = Some(yaml.to_string());
+    if let Err(e) = crate::persist::write_profile_yaml(yaml) {
+        warn!(error = %e, "failed to persist imported profile");
+    }
+    // Persist username/password sidecar when present in imported YAML.
+    // Username-only is still written so UI can show the account after restart
+    // even before the user re-enters the password.
+    let user = st.username.clone().unwrap_or_default();
+    let pass = st.password.clone().unwrap_or_default();
+    if !user.is_empty() {
+        if let Err(e) = crate::persist::write_credentials(&crate::persist::StoredCredentials {
+            username: user,
+            password: pass,
+        }) {
+            warn!(error = %e, "failed to persist credentials from profile");
+        }
+    }
+    Ok(())
+}
+
+async fn do_resolve_dns(
+    state: &SharedState,
+    name: &str,
+    system: bool,
+) -> Result<(String, std::net::Ipv4Addr, String)> {
+    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty() {
+        anyhow::bail!("empty DNS name");
+    }
+    if system {
+        // Prefer tunnel inject (same path as ICMP probe) when connected — OS UDP via
+        // utun is flaky until SNAT/DNS hijack are solid. Fall back to stub / UDP / getaddrinfo.
+        let connected = {
+            let st = state.lock().await;
+            st.connected
+        };
+        if connected {
+            match lookup_a_via_tunnel(state, &name).await {
+                Ok((ip, via)) => return Ok((name, ip, via)),
+                Err(e) => warn!(%name, error = %e, "tunnel DNS failed; trying local paths"),
+            }
+        }
+        let (ip, via) = lookup_a_for_toolbox(&name).await?;
+        return Ok((name, ip, via));
+    }
+    let stub = {
+        let st = state.lock().await;
+        st.dns_stub
+            .context("dns stub not configured (pass --dns-stub)")?
+    };
+    let ip = dns_stub::lookup_a(stub, &name).await?;
+    Ok((name, ip, "stub".into()))
+}
+
+/// Toolbox DNS: UDP to 1.1.1.1 / 8.8.8.8, then timed getaddrinfo.
+async fn lookup_a_for_toolbox(name: &str) -> Result<(std::net::Ipv4Addr, String)> {
+    let resolvers: &[(&str, std::net::SocketAddr)] = &[
+        ("udp:1.1.1.1", "1.1.1.1:53".parse().expect("static")),
+        ("udp:8.8.8.8", "8.8.8.8:53".parse().expect("static")),
+    ];
+    let mut last = None;
+    for (via, addr) in resolvers {
+        match dns_stub::lookup_a_at(*addr, name, std::time::Duration::from_secs(2)).await {
+            Ok(ip) => return Ok((ip, (*via).into())),
+            Err(e) => {
+                warn!(%name, resolver = %via, error = %e, "toolbox DNS attempt failed");
+                last = Some(e);
+            }
+        }
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(2), lookup_a_system(name)).await {
+        Ok(Ok(ip)) => Ok((ip, "system".into())),
+        Ok(Err(e)) => Err(last.unwrap_or(e)),
+        Err(_) => Err(last.unwrap_or_else(|| {
+            anyhow::anyhow!(
+                "system lookup_host timed out for {name} (global mode often breaks LAN DNS)"
+            )
+        })),
+    }
+}
+
+/// DNS A query via the probe tunnel stream (server UDP egress) to `upstream` (`ip:port`).
+async fn lookup_a_via_tunnel_upstream(
+    state: &SharedState,
+    name: &str,
+    upstream: &str,
+) -> Result<(std::net::Ipv4Addr, String)> {
+    let (pkt, id) = build_probe_dns_query(name, upstream)?;
+    lookup_a_via_tunnel_upstream_gated(state, name, upstream, pkt, id, false).await
+}
+
+async fn try_lookup_a_via_tunnel_upstream(
+    state: &SharedState,
+    name: &str,
+    upstream: &str,
+) -> Result<(std::net::Ipv4Addr, String)> {
+    let (pkt, id) = build_probe_dns_query(name, upstream)?;
+    lookup_a_via_tunnel_upstream_gated(state, name, upstream, pkt, id, true).await
+}
+
+fn build_probe_dns_query(name: &str, upstream: &str) -> Result<(Vec<u8>, u16)> {
+    use dodo_core::{UdpV4Packet, build_udp_v4};
+
+    let (host, port) = match upstream.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(53)),
+        None => (upstream, 53),
+    };
+    let dst_ip: std::net::Ipv4Addr = host
+        .parse()
+        .with_context(|| format!("dns upstream host {host}"))?;
+    let id = dns_stub::fresh_dns_id();
+    let q = dns_stub::build_a_query_with_id(name, id)?;
+    let src_port = next_dns_sport();
+    let pkt = build_udp_v4(&UdpV4Packet {
+        src: "10.8.0.2".parse().expect("static"),
+        dst: dst_ip,
+        src_port,
+        dst_port: port,
+        payload: q,
+    })
+    .context("build DNS UDP")?;
+    debug!(%name, %upstream, src_port, id, "tunnel DNS query");
+    Ok((pkt, id))
+}
+
+async fn lookup_a_via_tunnel_upstream_gated(
+    state: &SharedState,
+    name: &str,
+    upstream: &str,
+    pkt: Vec<u8>,
+    id: u16,
+    try_only: bool,
+) -> Result<(std::net::Ipv4Addr, String)> {
+    let _gate = if try_only {
+        probe_io_gate()
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("probe DNS gate busy"))?
+    } else {
+        probe_io_gate().lock().await
+    };
+    let (mut streams, session_id) = take_probe_streams(state).await?;
+    let result = inject_dns_until_match(&mut streams, &pkt, id, name).await;
+    restore_probe_streams(state, streams, session_id).await;
+    let ip = result?;
+    Ok((ip, format!("tunnel:{upstream}")))
+}
+
+async fn inject_dns_until_match(
+    streams: &mut TunnelStreams,
+    pkt: &[u8],
+    id: u16,
+    name: &str,
+) -> Result<std::net::Ipv4Addr> {
+    use dodo_core::{FRAME_TYPE_IP, view_udp_v4};
+
+    tunnel::send_ip_frame(&mut streams.send, pkt).await?;
+    let deadline = tokio::time::Instant::now() + TUNNEL_DNS_WAIT;
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            anyhow::bail!("tunnel DNS timeout for {name}");
+        }
+        let (ty, reply) = tokio::time::timeout(
+            remain,
+            tunnel::read_one_frame(&mut streams.recv, &mut streams.recv_buf),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("tunnel DNS timeout for {name}"))??;
+        if ty != FRAME_TYPE_IP {
+            continue;
+        }
+        let Ok(udp) = view_udp_v4(&reply) else {
+            continue;
+        };
+        if udp.src_port != 53 {
+            continue;
+        }
+        match dns_stub::match_a_answer(&udp.payload, id, name) {
+            Ok(dns_stub::DnsAMatch::Answer(ip)) => return Ok(ip),
+            Ok(dns_stub::DnsAMatch::Finished(why)) => {
+                anyhow::bail!("tunnel DNS {name}: {why}");
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+async fn lookup_a_via_tunnel(
+    state: &SharedState,
+    name: &str,
+) -> Result<(std::net::Ipv4Addr, String)> {
+    lookup_a_via_tunnel_upstream(state, name, "1.1.1.1:53").await
+}
+
+/// Rule-aware DNS A for the local stub: PROXY → tunnel upstream, DIRECT → local UDP.
+async fn do_dns_query(state: &SharedState, name: &str) -> Result<ControlResponse> {
+    let mut epoch = state.lock().await.dns_epoch.subscribe();
+    tokio::select! {
+        biased;
+        _ = epoch.changed() => Err(anyhow::Error::new(DnsPaused)),
+        response = do_dns_query_inner(state, name) => response,
+    }
+}
+
+async fn do_dns_query_inner(state: &SharedState, name: &str) -> Result<ControlResponse> {
+    anyhow::ensure!(
+        !state.lock().await.holding(),
+        "DNS paused while reconnecting"
+    );
+    let started = Instant::now();
+    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty() {
+        anyhow::bail!("empty DNS name");
+    }
+    if !dns_stub::is_plausible_qname(&name) {
+        anyhow::bail!("invalid DNS name {name}");
+    }
+
+    {
+        let mut st = state.lock().await;
+        if let Some(hit) = st.dns_cache.get(&name).cloned() {
+            if hit.at.elapsed() < DNS_CACHE_TTL {
+                record_dns_hit(&mut st, &name, &hit);
+                return Ok(ControlResponse::DnsQueryResult {
+                    name,
+                    ips: vec![hit.ip.to_string()],
+                    outbound: hit.outbound.clone(),
+                    upstream: hit.upstream.clone(),
+                    via_tunnel: hit.via_tunnel,
+                });
+            }
+        }
+        if let Some(at) = st.dns_neg.get(&name) {
+            if at.elapsed() < DNS_NEG_TTL {
+                anyhow::bail!("cached NXDOMAIN/NODATA for {name}");
+            }
+        }
+    }
+
+    let (waiter, _leader) = {
+        let mut inflight = dns_inflight().lock().expect("DNS inflight");
+        if let Some(tx) = inflight.get(&name) {
+            (Some(tx.subscribe()), None)
+        } else {
+            let (tx, _) = tokio::sync::broadcast::channel(1);
+            inflight.insert(name.clone(), tx.clone());
+            (
+                None,
+                Some(DnsLeader {
+                    name: name.clone(),
+                    sender: tx,
+                }),
+            )
+        }
+    };
+    if let Some(mut rx) = waiter {
+        match rx.recv().await {
+            Ok(Ok(hit)) => {
+                {
+                    let mut st = state.lock().await;
+                    record_dns_hit(&mut st, &name, &hit);
+                }
+                return Ok(ControlResponse::DnsQueryResult {
+                    name,
+                    ips: vec![hit.ip.to_string()],
+                    outbound: hit.outbound,
+                    upstream: hit.upstream,
+                    via_tunnel: hit.via_tunnel,
+                });
+            }
+            Ok(Err(e)) => anyhow::bail!("{e}"),
+            Err(_) => anyhow::bail!("in-flight DNS dropped for {name}"),
+        }
+    }
+
+    let result = dns_query_uncached(state, &name).await;
+    {
+        let mut inflight = dns_inflight().lock().expect("DNS inflight");
+        if let Some(tx) = inflight.remove(&name) {
+            match &result {
+                Ok(hit) => {
+                    let _ = tx.send(Ok(hit.clone()));
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                }
+            }
+        }
+    }
+    if let Err(ref e) = result {
+        if dns_stub::is_finished_dns_err(e) {
+            let mut st = state.lock().await;
+            st.dns_neg.insert(name.clone(), Instant::now());
+            if st.dns_neg.len() > 2048 {
+                st.dns_neg.retain(|_, at| at.elapsed() < DNS_NEG_TTL);
+            }
+        }
+    }
+    let hit = result?;
+    {
+        let mut st = state.lock().await;
+        record_dns_hit(&mut st, &name, &hit);
+    }
+    info!(
+        %name,
+        ip = %hit.ip,
+        outbound = %hit.outbound,
+        upstream = %hit.upstream,
+        via_tunnel = hit.via_tunnel,
+        via = %hit.via,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "dns_query"
+    );
+    Ok(ControlResponse::DnsQueryResult {
+        name,
+        ips: vec![hit.ip.to_string()],
+        outbound: hit.outbound,
+        upstream: hit.upstream,
+        via_tunnel: hit.via_tunnel,
+    })
+}
+
+fn discover_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn ensure_system_dns(state: &SharedState) {
+    if state.lock().await.system_dns.is_some() {
+        return;
+    }
+    let _gate = discover_gate().lock().await;
+    if state.lock().await.system_dns.is_some() {
+        return;
+    }
+    let found = tokio::task::spawn_blocking(crate::system_dns::discover)
+        .await
+        .ok()
+        .flatten();
+    let mut st = state.lock().await;
+    if st.system_dns.is_none() {
+        st.system_dns = found;
+    }
+}
+
+async fn lookup_a_direct(
+    state: &SharedState,
+    name: &str,
+    upstream_sa: std::net::SocketAddr,
+    upstream: &str,
+) -> Result<(std::net::Ipv4Addr, String)> {
+    let fallbacks = {
+        let st = state.lock().await;
+        if st.system_dns.as_deref() == Some(upstream) {
+            crate::system_dns::cached_fallbacks()
+        } else {
+            Vec::new()
+        }
+    };
+    let fb_sa: Vec<std::net::SocketAddr> = fallbacks
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .filter(|sa| *sa != upstream_sa)
+        .take(1)
+        .collect();
+    let (ip, used) =
+        dns_stub::lookup_a_hedged(upstream_sa, &fb_sa, name, DIRECT_DNS_WAIT, DIRECT_DNS_HEDGE)
+            .await?;
+    Ok((ip, format!("direct:{used}")))
+}
+
+async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns> {
+    ensure_system_dns(state).await;
+    let (route, connected, pump_up) = {
+        let st = state.lock().await;
+        let route = dodo_core::resolve_dns_route_with(
+            &st.config_doc,
+            &st.rules,
+            name,
+            st.system_dns.as_deref(),
+        );
+        (route, st.connected, st.pump.is_some())
+    };
+
+    if route.reject {
+        anyhow::bail!("outbound REJECT for {name}");
+    }
+
+    let upstream = route.server.clone();
+    let upstream_sa: std::net::SocketAddr = upstream
+        .parse()
+        .with_context(|| format!("parse upstream {upstream}"))?;
+
+    // Compat: pave upstream DNS host when DODO_DNS_PAVE=1 (Capture already covers it).
+    if dns_pave::pave_enabled() && route.via_tunnel && connected {
+        if let std::net::IpAddr::V4(ip) = upstream_sa.ip() {
+            let (helper, tun, no_helper) = {
+                let st = state.lock().await;
+                (st.helper_sock.clone(), st.tun_name.clone(), st.no_helper)
+            };
+            if !no_helper {
+                if let Some(tun) = tun {
+                    let dest = ip.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        helper_client::ensure_host_route(&helper, dest, None, Some(tun))
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+
+    let (ip, via) = if route.via_tunnel {
+        if connected && pump_up {
+            // Capture/TUN first (hedged public DNS). Probe-stream fallback is
+            // try_lock only so a busy ping/trace cannot queue page DNS.
+            let hedge = dns_stub::public_dns_hedge(upstream_sa);
+            match dns_stub::lookup_a_hedged(
+                upstream_sa,
+                &hedge,
+                name,
+                TUNNEL_DNS_WAIT,
+                TUNNEL_DNS_HEDGE,
+            )
+            .await
+            {
+                Ok((ip, used)) => (ip, format!("capture:{used}")),
+                Err(e) => {
+                    warn!(%name, %upstream, error = %e, "capture DNS failed");
+                    log_dns_failure_snapshot(state).await;
+                    match try_lookup_a_via_tunnel_upstream(state, name, &upstream).await {
+                        Ok(hit) => {
+                            info!(%name, via = %hit.1, "capture DNS recovered via probe stream");
+                            hit
+                        }
+                        Err(probe_e) => {
+                            warn!(%name, error = %probe_e, "probe DNS fallback failed");
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        } else if connected {
+            lookup_a_via_tunnel_upstream(state, name, &upstream).await?
+        } else {
+            lookup_a_direct(state, name, upstream_sa, &upstream).await?
+        }
+    } else {
+        lookup_a_direct(state, name, upstream_sa, &upstream).await?
+    };
+
+    let _ = do_notify_dns_answers(state, name, &[ip.to_string()]).await;
+
+    let hit = CachedDns {
+        ip,
+        outbound: route.outbound,
+        upstream,
+        via_tunnel: route.via_tunnel,
+        via,
+        at: Instant::now(),
+    };
+    {
+        let mut st = state.lock().await;
+        st.dns_cache.insert(name.to_string(), hit.clone());
+        if st.dns_cache.len() > 2048 {
+            st.dns_cache.retain(|_, v| v.at.elapsed() < DNS_CACHE_TTL);
+        }
+    }
+    Ok(hit)
+}
+
+/// Extra snapshots are bounded across all DNS names, not one timer per name.
+async fn log_dns_failure_snapshot(state: &SharedState) {
+    let snapshot = {
+        let mut st = state.lock().await;
+        if st
+            .last_dns_diagnostic
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        st.last_dns_diagnostic = Some(Instant::now());
+        info!(session_gen = st.session_gen, connected = st.connected,
+            want_connected = st.want_connected,
+            pump_finished = ?st.pump.as_ref().map(|p| p.is_finished()),
+            global_routes = st.global_routes, tun = ?st.tun_name,
+            "[DODO-DIAG] DNS failure state");
+        st.connection
+            .clone()
+            .map(|conn| (st.session_gen, conn, st.health.clone(), st.traffic.clone()))
+    };
+    if let Some((session, conn, health, traffic)) = snapshot {
+        crate::diagnostics::log_snapshot("capture_dns_failure", session, &conn, &health, &traffic);
+    }
+}
+
+/// Real OS resolver (getaddrinfo) — not the local fake-ip stub.
+async fn lookup_a_system(name: &str) -> Result<std::net::Ipv4Addr> {
+    let host = format!("{name}:0");
+    let mut addrs = tokio::net::lookup_host(&host)
+        .await
+        .with_context(|| format!("system lookup_host {name}"))?;
+    while let Some(sa) = addrs.next() {
+        if let std::net::SocketAddr::V4(v4) = sa {
+            return Ok(*v4.ip());
+        }
+    }
+    anyhow::bail!("no A record from system resolver for {name}");
+}
+
+/// Remember A records for classify; pave host routes only when `DODO_DNS_PAVE=1`.
+async fn do_notify_dns_answers(state: &SharedState, domain: &str, ips: &[String]) -> Result<()> {
+    let parsed: Vec<std::net::Ipv4Addr> = ips.iter().filter_map(|s| s.parse().ok()).collect();
+    if parsed.is_empty() {
+        return Ok(());
+    }
+
+    let (to_pave, helper, tun) = {
+        let st = state.lock().await;
+        st.delivery.remember(domain, &parsed);
+        if !dns_pave::pave_enabled() || !st.connected || st.no_helper {
+            return Ok(());
+        }
+        let Some(tun) = st.tun_name.clone() else {
+            return Ok(());
+        };
+        let peer = st
+            .server
+            .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
+            .and_then(|s| s.parse().ok());
+        let to_pave =
+            dns_pave::ips_to_pave(st.mode, &st.rules, &st.config_doc, domain, &parsed, peer);
+        (to_pave, st.helper_sock.clone(), tun)
+    };
+
+    if to_pave.is_empty() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || dns_pave::pave_host_routes(&helper, &tun, &to_pave))
+        .await
+        .context("dns pave join")??;
+    Ok(())
+}
+
+#[derive(Debug)]
+enum TraceKind {
+    Domain(String),
+    Ipv4(std::net::Ipv4Addr),
+}
+
+fn parse_trace_target(raw: &str) -> Result<TraceKind> {
+    let s = raw.trim();
+    if s.is_empty() {
+        anyhow::bail!("empty target");
+    }
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    let s = s.split(['/', '?', '#']).next().unwrap_or(s).trim();
+    let s = s.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+        return Ok(TraceKind::Ipv4(ip));
+    }
+    if let Some((host, port)) = s.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                return Ok(TraceKind::Ipv4(ip));
+            }
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            if !name.is_empty() {
+                return Ok(TraceKind::Domain(name));
+            }
+        }
+    }
+    let name = s.trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty() {
+        anyhow::bail!("empty target");
+    }
+    Ok(TraceKind::Domain(name))
+}
+
+fn delivery_label(d: dodo_core::Delivery) -> String {
+    match d {
+        dodo_core::Delivery::Direct => "direct".into(),
+        dodo_core::Delivery::Tunnel => "tunnel".into(),
+        dodo_core::Delivery::Reject => "reject".into(),
+    }
+}
+
+async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlResponse> {
+    let started = Instant::now();
+    ensure_system_dns(state).await;
+    let kind = parse_trace_target(target)?;
+    let (mode, connected, system_dns, server_peer) = {
+        let st = state.lock().await;
+        let peer = st
+            .server
+            .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
+            .and_then(|s| s.parse().ok());
+        (st.mode, st.connected, st.system_dns.clone(), peer)
+    };
+
+    match kind {
+        TraceKind::Ipv4(ip) => {
+            let remembered = {
+                let st = state.lock().await;
+                st.delivery.name_for(ip)
+            };
+            let exp = {
+                let st = state.lock().await;
+                dodo_core::classify_geo_explain(
+                    &st.config_doc,
+                    &st.rules,
+                    std::net::IpAddr::V4(ip),
+                    remembered.as_deref(),
+                    server_peer,
+                    st.delivery.geo.as_deref(),
+                )
+            };
+            Ok(ControlResponse::PathTrace {
+                target: ip.to_string(),
+                kind: "ipv4".into(),
+                mode,
+                connected,
+                delivery: delivery_label(exp.delivery),
+                outbound: exp.outbound,
+                ip: Some(ip.to_string()),
+                country: exp.country,
+                reserved: exp.reserved,
+                reserved_why: exp.reserved_why,
+                rule_kind: Some(exp.rule_kind),
+                rule: exp.rule,
+                likely_cn: remembered
+                    .as_deref()
+                    .is_some_and(dodo_core::likely_cn_domain),
+                likely_cn_override: exp.likely_cn_override,
+                dns_outbound: None,
+                dns_upstream: None,
+                dns_via: None,
+                dns_via_tunnel: None,
+                system_dns,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: None,
+            })
+        }
+        TraceKind::Domain(name) => {
+            let dns_route = {
+                let st = state.lock().await;
+                dodo_core::resolve_dns_route_with(
+                    &st.config_doc,
+                    &st.rules,
+                    &name,
+                    st.system_dns.as_deref(),
+                )
+            };
+            let query = dns_query_uncached(state, &name).await;
+            let (ip, dns_via, dns_err) = match &query {
+                Ok(hit) => (Some(hit.ip), Some(hit.via.clone()), None),
+                Err(e) => (None, None, Some(format!("{e:#}"))),
+            };
+            let exp = if let Some(ip) = ip {
+                let st = state.lock().await;
+                Some(dodo_core::classify_geo_explain(
+                    &st.config_doc,
+                    &st.rules,
+                    std::net::IpAddr::V4(ip),
+                    Some(&name),
+                    server_peer,
+                    st.delivery.geo.as_deref(),
+                ))
+            } else {
+                None
+            };
+            let delivery = exp
+                .as_ref()
+                .map(|e| delivery_label(e.delivery))
+                .unwrap_or_else(|| {
+                    if dns_route.reject {
+                        "reject".into()
+                    } else if dns_route.via_tunnel {
+                        "tunnel".into()
+                    } else {
+                        "direct".into()
+                    }
+                });
+            let outbound = exp
+                .as_ref()
+                .map(|e| e.outbound.clone())
+                .unwrap_or_else(|| dns_route.outbound.clone());
+            Ok(ControlResponse::PathTrace {
+                target: name.clone(),
+                kind: "domain".into(),
+                mode,
+                connected,
+                delivery,
+                outbound,
+                ip: ip.map(|a| a.to_string()),
+                country: exp.as_ref().and_then(|e| e.country.clone()),
+                reserved: exp.as_ref().is_some_and(|e| e.reserved),
+                reserved_why: exp.as_ref().and_then(|e| e.reserved_why.clone()),
+                rule_kind: exp.as_ref().map(|e| e.rule_kind.clone()),
+                rule: exp.as_ref().and_then(|e| e.rule.clone()),
+                likely_cn: dodo_core::likely_cn_domain(&name),
+                likely_cn_override: exp.as_ref().is_some_and(|e| e.likely_cn_override),
+                dns_outbound: Some(dns_route.outbound),
+                dns_upstream: Some(dns_route.server),
+                dns_via,
+                dns_via_tunnel: Some(dns_route.via_tunnel),
+                system_dns,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: dns_err,
+            })
+        }
+    }
+}
+
+fn record_dns_hit(st: &mut AppState, name: &str, hit: &CachedDns) {
+    let country = st
+        .delivery
+        .geo
+        .as_ref()
+        .and_then(|g| g.country(std::net::IpAddr::V4(hit.ip)));
+    st.dns_log.record(
+        name,
+        hit.ip,
+        country,
+        &hit.outbound,
+        hit.via_tunnel,
+        &hit.upstream,
+        &hit.via,
+    );
+}
+
+async fn dns_log_response(state: &SharedState) -> ControlResponse {
+    let st = state.lock().await;
+    let count = crate::dns_log::count_domain_rules(&st.config_doc);
+    let entries = st
+        .dns_log
+        .snapshot()
+        .into_iter()
+        .map(|e| {
+            let pin = crate::dns_log::covering_pin(&st.config_doc, &e.name);
+            dodo_bridge::control::DnsLogEntry {
+                name: e.name,
+                suffix: e.suffix,
+                ip: e.ip.to_string(),
+                country: e.country,
+                outbound: e.outbound,
+                via_tunnel: e.via_tunnel,
+                upstream: e.upstream,
+                via: e.via,
+                hits: e.hits,
+                last_unix: e.last_unix,
+                pinned_suffix: pin.as_ref().map(|(s, _)| s.clone()),
+                pinned_outbound: pin.as_ref().map(|(_, o)| o.clone()),
+            }
+        })
+        .collect();
+    ControlResponse::DnsLog {
+        entries,
+        domain_rule_count: count,
+        domain_rule_soft: crate::dns_log::DOMAIN_RULE_SOFT,
+        domain_rule_max: crate::dns_log::DOMAIN_RULE_MAX,
+    }
+}
+
+async fn do_pin_domain(
+    state: &SharedState,
+    suffix: &str,
+    outbound: &str,
+) -> Result<ControlResponse> {
+    let suffix = crate::dns_log::normalize_pin_suffix(suffix)?;
+    let outbound = crate::dns_log::normalize_pin_outbound(outbound)?;
+    let cfg = {
+        let st = state.lock().await;
+        let mut cfg = st.config_doc.clone();
+        crate::dns_log::pin_domain_rule(&mut cfg, &suffix, &outbound);
+        cfg
+    };
+    let yaml = serde_yaml::to_string(&cfg).context("serialize pinned rules")?;
+    do_load_config(state, None, Some(&yaml)).await?;
+    let count = crate::dns_log::count_domain_rules(&cfg);
+    info!(%suffix, %outbound, domain_rules = count, "pin_domain");
+    Ok(ControlResponse::PinResult {
+        suffix,
+        outbound,
+        domain_rule_count: count,
+        domain_rule_soft: crate::dns_log::DOMAIN_RULE_SOFT,
+        domain_rule_max: crate::dns_log::DOMAIN_RULE_MAX,
+    })
+}
+
+async fn do_route_decide(state: &SharedState, domain: &str) -> Result<ControlResponse> {
+    let stub = {
+        let st = state.lock().await;
+        st.dns_stub
+    };
+    let ip = if let Some(stub) = stub {
+        Some(dns_stub::lookup_a(stub, domain).await?)
+    } else {
+        None
+    };
+    let outbound = {
+        let st = state.lock().await;
+        st.rules
+            .match_route(&MatchInput {
+                ip: ip.map(std::net::IpAddr::V4),
+                domain: Some(domain),
+                country: None,
+            })
+            .outbound
+    };
+    Ok(ControlResponse::RouteResult {
+        domain: domain.to_string(),
+        outbound,
+        ip: ip.map(|a| a.to_string()),
+        skipped: true,
+        reply_hex: None,
+    })
+}
+
+async fn do_route_probe(
+    state: &SharedState,
+    domain: &str,
+    port: u16,
+    payload: &str,
+) -> Result<ControlResponse> {
+    let stub = {
+        let st = state.lock().await;
+        st.dns_stub.context("route_probe requires --dns-stub")?
+    };
+    let ip = dns_stub::lookup_a(stub, domain).await?;
+    let outbound = {
+        let st = state.lock().await;
+        st.rules
+            .match_route(&MatchInput {
+                ip: Some(std::net::IpAddr::V4(ip)),
+                domain: Some(domain),
+                country: None,
+            })
+            .outbound
+    };
+
+    if outbound == "REJECT" {
+        anyhow::bail!("outbound REJECT for {domain}");
+    }
+    if outbound == "DIRECT" {
+        return Ok(ControlResponse::RouteResult {
+            domain: domain.to_string(),
+            outbound,
+            ip: Some(ip.to_string()),
+            skipped: true,
+            reply_hex: None,
+        });
+    }
+    // TUNNEL (or any other tunnel-like name): inject UDP probe.
+    let dst = format!("{ip}:{port}");
+    let reply_hex = do_debug_probe(state, &dst, payload).await?;
+    Ok(ControlResponse::RouteResult {
+        domain: domain.to_string(),
+        outbound,
+        ip: Some(ip.to_string()),
+        skipped: false,
+        reply_hex: Some(reply_hex),
+    })
+}
+
+async fn do_eval_rule(
+    state: &SharedState,
+    domain: Option<&str>,
+    ip: Option<&str>,
+    country: Option<&str>,
+) -> Result<String> {
+    let ip_addr = match ip {
+        Some(s) if !s.is_empty() => Some(
+            s.parse::<std::net::IpAddr>()
+                .with_context(|| format!("invalid ip: {s}"))?,
+        ),
+        _ => None,
+    };
+    let st = state.lock().await;
+    let outcome = st.rules.match_route(&MatchInput {
+        ip: ip_addr,
+        domain,
+        country,
+    });
+    Ok(outcome.outbound)
+}
+
+async fn do_debug_probe(state: &SharedState, dst: &str, payload: &str) -> Result<String> {
+    let (dst_ip, dst_port) = parse_host_port(dst)?;
+    let packet = dodo_core::build_udp_v4(&dodo_core::UdpV4Packet {
+        src: "10.0.0.2".parse().expect("static"),
+        dst: dst_ip,
+        src_port: 40000,
+        dst_port,
+        payload: payload.as_bytes().to_vec(),
+    })
+    .context("build_udp_v4")?;
+    let hex = tunnel::encode_hex(&packet);
+    info!(%dst, bytes = payload.len(), "debug_probe");
+    do_debug_inject(state, &hex).await
+}
+
+async fn do_debug_icmp_probe(state: &SharedState, dst: &str) -> Result<String> {
+    use dodo_core::{
+        ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IcmpEchoV4Packet, build_icmp_echo_v4,
+        parse_icmp_echo_v4,
+    };
+
+    let dst_ip: std::net::Ipv4Addr = dst
+        .parse()
+        .with_context(|| format!("dst must be ipv4, got {dst}"))?;
+    let req = IcmpEchoV4Packet {
+        src: "10.0.0.2".parse().expect("static"),
+        dst: dst_ip,
+        icmp_type: ICMP_ECHO_REQUEST,
+        code: 0,
+        identifier: 0xd0d0,
+        sequence: 1,
+        payload: b"ping-icmp".to_vec(),
+    };
+    let packet = build_icmp_echo_v4(&req).context("build_icmp_echo_v4")?;
+    let hex = tunnel::encode_hex(&packet);
+    info!(%dst, "debug_icmp_probe");
+    let reply_hex = do_debug_inject(state, &hex).await?;
+    let reply_ip = tunnel::decode_hex(&reply_hex).context("decode icmp reply hex")?;
+    let reply = parse_icmp_echo_v4(&reply_ip).context("parse icmp reply")?;
+    anyhow::ensure!(
+        reply.icmp_type == ICMP_ECHO_REPLY,
+        "expected echo reply, got type {}",
+        reply.icmp_type
+    );
+    anyhow::ensure!(
+        reply.identifier == req.identifier && reply.sequence == req.sequence,
+        "icmp id/seq mismatch"
+    );
+    anyhow::ensure!(reply.payload == req.payload, "icmp payload mismatch");
+    Ok(reply_hex)
+}
+
+async fn do_debug_tcp_probe(state: &SharedState, dst: &str, payload: &str) -> Result<String> {
+    let (dst_ip, dst_port) = parse_host_port(dst)?;
+    let src_ip: std::net::Ipv4Addr = "10.0.0.2".parse().expect("static");
+    let src_port = 40_000u16;
+    let client_isn = 1000u32;
+
+    info!(%dst, bytes = payload.len(), "debug_tcp_probe");
+
+    let pooled = state
+        .lock()
+        .await
+        .connection
+        .clone()
+        .filter(|c| c.is_pool());
+    if let Some(conn) = pooled {
+        let (send, recv) = conn.open_bi().await?;
+        let mut streams = TunnelStreams {
+            send,
+            recv,
+            recv_buf: bytes::BytesMut::new(),
+            capsules: false,
+        };
+        return debug_tcp_probe_on(
+            &mut streams,
+            dst_ip,
+            dst_port,
+            src_ip,
+            src_port,
+            client_isn,
+            payload,
+        )
+        .await;
+    }
+    let payload = payload.to_string();
+    let _gate = probe_io_gate().lock().await;
+    let (mut streams, session_id) = take_probe_streams(state).await?;
+    let result = debug_tcp_probe_on(
+        &mut streams,
+        dst_ip,
+        dst_port,
+        src_ip,
+        src_port,
+        client_isn,
+        &payload,
+    )
+    .await;
+    restore_probe_streams(state, streams, session_id).await;
+    result
+}
+
+async fn debug_tcp_probe_on(
+    streams: &mut TunnelStreams,
+    dst_ip: std::net::Ipv4Addr,
+    dst_port: u16,
+    src_ip: std::net::Ipv4Addr,
+    src_port: u16,
+    client_isn: u32,
+    payload: &str,
+) -> Result<String> {
+    use dodo_core::{TCP_ACK, TCP_PSH, TCP_SYN, TcpV4Packet, build_tcp_v4, view_tcp_v4};
+    let capsules = streams.capsules;
+    let syn = TcpV4Packet {
+        src: src_ip,
+        dst: dst_ip,
+        src_port,
+        dst_port,
+        seq: client_isn,
+        ack: 0,
+        flags: TCP_SYN,
+        window: 65535,
+        payload: Vec::new(),
+    };
+    let syn_ip = build_tcp_v4(&syn).context("build SYN")?;
+    tunnel::send_ip_frame_framed(&mut streams.send, &syn_ip, capsules, false).await?;
+    let (ty, syn_ack_ip) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tunnel::read_one_frame_framed(&mut streams.recv, &mut streams.recv_buf, capsules),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("TCP SYN-ACK timed out"))??;
+    anyhow::ensure!(ty == dodo_core::FRAME_TYPE_IP, "unexpected frame type");
+    let syn_ack = view_tcp_v4(&syn_ack_ip).context("parse SYN-ACK")?;
+    anyhow::ensure!(
+        syn_ack.flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK),
+        "expected SYN-ACK flags, got {:#x}",
+        syn_ack.flags
+    );
+    let server_isn = syn_ack.seq;
+
+    let ack = TcpV4Packet {
+        src: src_ip,
+        dst: dst_ip,
+        src_port,
+        dst_port,
+        seq: client_isn.wrapping_add(1),
+        ack: server_isn.wrapping_add(1),
+        flags: TCP_ACK,
+        window: 65535,
+        payload: Vec::new(),
+    };
+    tunnel::send_ip_frame_framed(
+        &mut streams.send,
+        &build_tcp_v4(&ack).context("build ACK")?,
+        capsules,
+        false,
+    )
+    .await?;
+
+    let data = TcpV4Packet {
+        src: src_ip,
+        dst: dst_ip,
+        src_port,
+        dst_port,
+        seq: client_isn.wrapping_add(1),
+        ack: server_isn.wrapping_add(1),
+        flags: TCP_ACK | TCP_PSH,
+        window: 65535,
+        payload: payload.as_bytes().to_vec(),
+    };
+    tunnel::send_ip_frame_framed(
+        &mut streams.send,
+        &build_tcp_v4(&data).context("build data")?,
+        capsules,
+        false,
+    )
+    .await?;
+
+    // Skip empty ACKs until we see payload (or timeout).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            anyhow::bail!("TCP data reply timed out");
+        }
+        let (ty, reply_ip) = tokio::time::timeout(
+            remain,
+            tunnel::read_one_frame_framed(&mut streams.recv, &mut streams.recv_buf, capsules),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("TCP data reply timed out"))??;
+        anyhow::ensure!(ty == dodo_core::FRAME_TYPE_IP, "unexpected frame type");
+        let seg = view_tcp_v4(&reply_ip).context("parse TCP reply")?;
+        if !seg.payload.is_empty() {
+            anyhow::ensure!(
+                seg.payload == payload.as_bytes(),
+                "TCP echo mismatch: got {:?}",
+                String::from_utf8_lossy(&seg.payload)
+            );
+            return Ok(tunnel::encode_hex(&reply_ip));
+        }
+    }
+}
+
+fn parse_host_port(s: &str) -> Result<(std::net::Ipv4Addr, u16)> {
+    let (host, port_s) = s.rsplit_once(':').context("dst must be ipv4:port")?;
+    let ip: std::net::Ipv4Addr = host.parse().context("dst ipv4")?;
+    let port: u16 = port_s.parse().context("dst port")?;
+    Ok((ip, port))
+}
+
+async fn do_debug_inject(state: &SharedState, hex: &str) -> Result<String> {
+    let body = tunnel::decode_hex(hex).context("decode hex")?;
+    let n = body.len();
+    let _gate = probe_io_gate().lock().await;
+    let (mut streams, session_id) = take_probe_streams(state).await?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        tunnel::inject_and_reply(&mut streams, &body),
+    )
+    .await;
+    restore_probe_streams(state, streams, session_id).await;
+    let reply = result
+        .map_err(|_| anyhow::anyhow!("debug_inject timed out after 5s"))?
+        .context("inject_and_reply")?;
+    let reply_hex = tunnel::encode_hex(&reply);
+    debug!(
+        bytes = n,
+        reply_bytes = reply.len(),
+        "debug_inject reply ok"
+    );
+    Ok(reply_hex)
+}
+
+async fn maybe_flush_system_dns(helper_sock: PathBuf, no_helper: bool) {
+    if no_helper {
+        return;
+    }
+    if !crate::persist::load_prefs().flush_dns_on_start {
+        info!("skip flush_dns_cache (prefs.flush_dns_on_start=false)");
+        return;
+    }
+    match tokio::task::spawn_blocking(move || helper_client::flush_dns_cache(&helper_sock)).await {
+        Ok(Ok(())) => info!("flush_dns_cache ok"),
+        Ok(Err(e)) => warn!(error = %e, "flush_dns_cache skipped"),
+        Err(e) => warn!(error = %e, "flush_dns_cache join"),
+    }
+}
+
+async fn do_get_netcfg(state: &SharedState) -> Result<ControlResponse> {
+    let (helper_sock, no_helper) = {
+        let st = state.lock().await;
+        (st.helper_sock.clone(), st.no_helper)
+    };
+    if no_helper {
+        anyhow::bail!("no helper (--no-helper); netcfg unavailable");
+    }
+    match helper_client::get_netcfg_async(helper_sock).await? {
+        dodo_bridge::helper::HelperResponse::Netcfg { mock, dns, routes } => {
+            Ok(ControlResponse::Netcfg { mock, dns, routes })
+        }
+        other => anyhow::bail!("unexpected helper reply: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod trace_target_tests {
+    use super::{DnsLeader, TraceKind, dns_inflight, parse_trace_target};
+
+    #[tokio::test]
+    async fn cancelled_dns_leader_releases_waiters_and_preserves_replacement() {
+        let name = "cancelled-leader.test".to_owned();
+        let (sender, mut receiver) = tokio::sync::broadcast::channel(1);
+        dns_inflight()
+            .lock()
+            .unwrap()
+            .insert(name.clone(), sender.clone());
+        drop(DnsLeader {
+            name: name.clone(),
+            sender,
+        });
+        assert!(receiver.recv().await.unwrap().is_err());
+        assert!(!dns_inflight().lock().unwrap().contains_key(&name));
+        let (old, _) = tokio::sync::broadcast::channel(1);
+        let (new, _) = tokio::sync::broadcast::channel(1);
+        dns_inflight()
+            .lock()
+            .unwrap()
+            .insert(name.clone(), new.clone());
+        drop(DnsLeader {
+            name: name.clone(),
+            sender: old,
+        });
+        assert!(
+            dns_inflight()
+                .lock()
+                .unwrap()
+                .get(&name)
+                .unwrap()
+                .same_channel(&new)
+        );
+        dns_inflight().lock().unwrap().remove(&name);
+    }
+
+    #[test]
+    fn parses_domain_url_and_port() {
+        match parse_trace_target("https://api2.cursor.sh/path").unwrap() {
+            TraceKind::Domain(d) => assert_eq!(d, "api2.cursor.sh"),
+            other => panic!("{other:?}"),
+        }
+        match parse_trace_target("cursor.sh:443").unwrap() {
+            TraceKind::Domain(d) => assert_eq!(d, "cursor.sh"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_ipv4_and_port() {
+        match parse_trace_target("8.8.8.8").unwrap() {
+            TraceKind::Ipv4(ip) => assert_eq!(ip.to_string(), "8.8.8.8"),
+            other => panic!("{other:?}"),
+        }
+        match parse_trace_target("1.1.1.1:53").unwrap() {
+            TraceKind::Ipv4(ip) => assert_eq!(ip.to_string(), "1.1.1.1"),
+            other => panic!("{other:?}"),
+        }
+    }
+}

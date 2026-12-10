@@ -1,0 +1,6 @@
+kind: server
+listen: 127.0.0.1:4433
+datapath: udp
+tls:
+  mode: dev
+alpn: dodo/0

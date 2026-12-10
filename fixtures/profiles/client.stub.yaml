@@ -1,0 +1,11 @@
+kind: client
+remote: 127.0.0.1:4433
+tls:
+  mode: dev
+alpn: dodo/0
+helper_sock: /tmp/dodo-plus-helper.sock
+apply_netcfg: false
+dns_stub: 127.0.0.1:15353
+no_helper: false
+no_tun_pump: false
+rules_file: fixtures/stub-rules.yaml
