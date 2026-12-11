@@ -583,11 +583,11 @@ fn credentials_card(model: &AppModel) -> View {
                     node()
                         .style_patch(StylePatch::layout(LayoutPatch::column(px(4.0)).fill()))
                         .child(tlabel(loc, "密码", "Password", TypeRole::LabelSm, roles::SECONDARY))
-                        .child(
-                            TextField::new("")
-                                .with_placeholder("******")
-                                .bound_view("Password", typeface(TypeRole::CodeSm), pass_sig),
-                        )
+                        .child(password_input().bound_view(
+                            "Password",
+                            typeface(TypeRole::CodeSm),
+                            pass_sig,
+                        ))
                         .child(saved_hint),
                 ),
         )
@@ -609,6 +609,11 @@ fn credentials_card(model: &AppModel) -> View {
                 )),
         )
         .child(feedback)
+}
+
+/// Masked credential input: paste is allowed, copy/cut are blocked by `oxiview`.
+pub(crate) fn password_input() -> TextField {
+    TextField::new("").with_placeholder("******").secure(true)
 }
 
 fn system_card(model: &AppModel) -> View {

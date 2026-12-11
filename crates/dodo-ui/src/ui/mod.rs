@@ -7,6 +7,9 @@ pub mod shell;
 pub mod sidebar;
 pub mod status_screen;
 
+#[cfg(test)]
+mod clipboard_tests;
+
 use crate::i18n::Locale;
 use crate::state::AppModel;
 use oxiview::base::{Color, PointerCursor};

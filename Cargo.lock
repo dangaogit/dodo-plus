@@ -1026,8 +1026,8 @@ dependencies = [
  "read-fonts 0.46.0",
  "roxmltree",
  "smallvec",
- "windows 0.62.2",
- "windows-core 0.62.2",
+ "windows",
+ "windows-core",
  "yeslogic-fontconfig-sys",
 ]
 
@@ -1189,7 +1189,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror",
- "windows 0.60.0",
+ "windows",
 ]
 
 [[package]]
@@ -1590,7 +1590,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror",
  "walkdir",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -1803,7 +1803,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -2329,9 +2329,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ee15bcfd04d6f6d1fe82a511d3e94f273edee84269c39672e6941b92bfb739"
+checksum = "6f3e9adacaf4b585c19c15450091693da134d1b600cb8fdd232f8bcb01927c01"
 dependencies = [
  "oxiview-app",
  "oxiview-base",
@@ -2349,9 +2349,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-app"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62c6c5e2bdebbf70cc9e95840da728e153d864281525c722771c87bfd917bb05"
+checksum = "afa1c7991d2c099581f14e86c43bdb5095126aaacb6eb0134c6a96cf254ebe10"
 dependencies = [
  "notify",
  "oxiview-base",
@@ -2371,9 +2371,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-base"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24469ffefa61169091a43a8835b91e6d8ce45f3eff9e64bd5a294bd661c6b51e"
+checksum = "e3e36bafe8b87a182169566111fbb1fb4e2d192e060de4a24a52e873a602edc1"
 dependencies = [
  "kurbo",
  "peniko",
@@ -2383,9 +2383,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-core"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83e6385309aae81fbd3a5f5613f2c42f69f3f274de9af3df464ca3c15e63e2d2"
+checksum = "c34acddb8b6609ef64a753e2410c2fb71fc0bc1cc18f1a4ff2b894615dc9d6d5"
 dependencies = [
  "oxiview-base",
  "oxiview-layout",
@@ -2401,9 +2401,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-layout"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55d6032133b8fd1a7470e216acaf12a470d9c2d0116473c221c169c8a4a6d339"
+checksum = "9cfd3105364fb68f08d459c5d6392aef6b346c8bd742c5ddfac1750cd11263df"
 dependencies = [
  "oxiview-base",
  "taffy",
@@ -2413,9 +2413,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-macros"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0650b58eb56e67f064439c36122e5cb0dcba050c62d148b72a296f38a79ed15c"
+checksum = "15c41e2227bbb05365aa05cd1beb78399ea8427f4ec057453c891e38ab069e2b"
 dependencies = [
  "oxiview-syntax",
  "proc-macro2",
@@ -2425,9 +2425,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-media-macos"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38388c700c976f248f57dbddb63b65815e66992ca04d893380529079e5a08051"
+checksum = "9d576c7cafddf4f3a547b62a64f95dd611361694c31312ccb39d6df77b4603f6"
 dependencies = [
  "block2",
  "objc2",
@@ -2441,9 +2441,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-platform"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f313e684058f92c2a5a7536debfffbcf0c659879bca73b73193f95d931d20613"
+checksum = "5ad4363ff8fdc9a5e3610092f61195509fc9b4bc3656eeb6efa8e9578877338b"
 dependencies = [
  "oxiview-base",
  "thiserror",
@@ -2451,9 +2451,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-platform-headless"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8671d9df66f93e6659d16aa812721eb77799f23e7fc535cc9608a57cb0f60e7"
+checksum = "bfeb261da203285dba0185e7e63a6ebd9d94d5f6eb3c37160b86769297a857c2"
 dependencies = [
  "oxiview-base",
  "oxiview-platform",
@@ -2463,9 +2463,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-platform-macos"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58641f770d084729ca67e5941eb0cb347d0777bfeafa783aff57f806b0bdefb0"
+checksum = "4647c9f84c86cccfa488331ce0decc49de67b992980279abea89e652d23f02e8"
 dependencies = [
  "block2",
  "objc2",
@@ -2480,9 +2480,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-reactive"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d2414f3b1ced68bb7b32d680c61fab52c44912dbfddab640725756314a2c25"
+checksum = "e397e09e4f157ca55801b5c4ba88af8976784cbf123048dfd670d23e29580a5e"
 dependencies = [
  "thiserror",
  "tracing",
@@ -2490,9 +2490,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-render-cpu"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1f15a454d1c681f6b3616635b6eaa997e7c6f3de5a43f99e78727e1cf8015c1"
+checksum = "f41bc5913232a06b0b6c9dee5fdc5de6cdc8fec3d6d46713e893eb8b699d89bb"
 dependencies = [
  "fearless_simd",
  "oxiview-base",
@@ -2505,9 +2505,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-render-wgpu"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de2de53f1b8b66e7d57ac5c65fc1c9260894f04678e33a6e608f67ee2aac2bef"
+checksum = "af55376c7f572ea1a832e4cb9d7d427c1dbba5e2eac1f4595f3151e060bc076d"
 dependencies = [
  "block2",
  "glifo",
@@ -2528,9 +2528,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-scene"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0028acc7dd4eb0a451812fd0cb0adc7771f2521d103ae4a4347d9d51e60cb7b6"
+checksum = "0a0f2dddb72c2c01ad705c5215494f63cb8db6c49c404af067682360928b5a36"
 dependencies = [
  "oxiview-base",
  "thiserror",
@@ -2539,9 +2539,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-style"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66b6da4123af6634fc00a69e387096bd6531bc8b94df668d5ab0014ff50b25c5"
+checksum = "d8beae2b5fe703be1c3bbc9c87cbac087c1d5b7aca77c42405fd4c9b3b91c6cc"
 dependencies = [
  "oxiview-base",
  "thiserror",
@@ -2551,9 +2551,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-syntax"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17f49fbba14c9a5311d77c749809efb5c530386b6927e8f99f75b6bc70a5824b"
+checksum = "925303424a474be8348c63d89f3dc39c47de65f672d0e94cf59d5d2f722ada33"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2562,9 +2562,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-text"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f45c529235a7693c823688b5ac2991cd3c8704e15fe9dadbc93821e5e4977530"
+checksum = "10cd1b86a6140e0cd6c38fec8a70bac6ba5707bed6011061a915b5d9925730d8"
 dependencies = [
  "fontique",
  "icu_segmenter",
@@ -2578,9 +2578,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-vello-cpu"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b62901ed8d1dcd1038bd825d0df10947b7e01951965c45692237034ecb01f7f"
+checksum = "77bd2e4c245b300bd1991b7698e0df5c263da7abcebf8f8d3cbf094876c0bedb"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -2592,9 +2592,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-widgets"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76416301861004fb470884482823eecfe1121f3b9c5977b659bd21af0301316b"
+checksum = "01a51c91ce46018c2dfa6d16a8b3296bb617a362bc59cdb274d662237d4be8a3"
 dependencies = [
  "oxiview-base",
  "oxiview-core",
@@ -2610,9 +2610,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-window"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "847d83acdbc516a3af12ef6ee7e695280b72e02c093523dffbb0c5c905feb8f3"
+checksum = "7ca91afbeabbe7c535d477bfd108932793ceb45bf1121765fd95ea1e6fa21aee"
 dependencies = [
  "oxiview-base",
  "oxiview-platform",
@@ -2642,7 +2642,7 @@ dependencies = [
  "libc",
  "redox_syscall",
  "smallvec",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -4246,8 +4246,8 @@ dependencies = [
  "thiserror",
  "wgpu-naga-bridge",
  "wgpu-types",
- "windows 0.62.2",
- "windows-core 0.62.2",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -4315,36 +4315,14 @@ dependencies = [
 
 [[package]]
 name = "windows"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddf874e74c7a99773e62b1c671427abf01a425e77c3d3fb9fb1e4883ea934529"
-dependencies = [
- "windows-collections 0.1.1",
- "windows-core 0.60.1",
- "windows-future 0.1.1",
- "windows-link 0.1.3",
- "windows-numerics 0.1.1",
-]
-
-[[package]]
-name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
 dependencies = [
- "windows-collections 0.3.2",
- "windows-core 0.62.2",
- "windows-future 0.3.2",
- "windows-numerics 0.3.1",
-]
-
-[[package]]
-name = "windows-collections"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5467f79cc1ba3f52ebb2ed41dbb459b8e7db636cc3429458d9a852e15bc24dec"
-dependencies = [
- "windows-core 0.60.1",
+ "windows-collections",
+ "windows-core",
+ "windows-future",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -4353,20 +4331,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
 dependencies = [
- "windows-core 0.62.2",
-]
-
-[[package]]
-name = "windows-core"
-version = "0.60.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca21a92a9cae9bf4ccae5cf8368dce0837100ddf6e6d57936749e85f152f6247"
-dependencies = [
- "windows-implement 0.59.0",
- "windows-interface",
- "windows-link 0.1.3",
- "windows-result 0.3.4",
- "windows-strings 0.3.1",
+ "windows-core",
 ]
 
 [[package]]
@@ -4375,21 +4340,11 @@ version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
- "windows-implement 0.60.2",
+ "windows-implement",
  "windows-interface",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
- "windows-strings 0.5.1",
-]
-
-[[package]]
-name = "windows-future"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a787db4595e7eb80239b74ce8babfb1363d8e343ab072f2ffe901400c03349f0"
-dependencies = [
- "windows-core 0.60.1",
- "windows-link 0.1.3",
+ "windows-link",
+ "windows-result",
+ "windows-strings",
 ]
 
 [[package]]
@@ -4398,20 +4353,9 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
- "windows-core 0.62.2",
- "windows-link 0.2.1",
+ "windows-core",
+ "windows-link",
  "windows-threading",
-]
-
-[[package]]
-name = "windows-implement"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83577b051e2f49a058c308f17f273b570a6a758386fc291b5f6a934dd84e48c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -4438,25 +4382,9 @@ dependencies = [
 
 [[package]]
 name = "windows-link"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e6ad25900d524eaabdbbb96d20b4311e1e7ae1699af4fb28c17ae66c80d798a"
-
-[[package]]
-name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-numerics"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "005dea54e2f6499f2cee279b8f703b3cf3b5734a2d8d21867c8f44003182eeed"
-dependencies = [
- "windows-core 0.60.1",
- "windows-link 0.1.3",
-]
 
 [[package]]
 name = "windows-numerics"
@@ -4464,17 +4392,8 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
- "windows-core 0.62.2",
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-result"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56f42bd332cc6c8eac5af113fc0c1fd6a8fd2aa08a0119358686e5160d0586c6"
-dependencies = [
- "windows-link 0.1.3",
+ "windows-core",
+ "windows-link",
 ]
 
 [[package]]
@@ -4483,16 +4402,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87fa48cc5d406560701792be122a10132491cff9d0aeb23583cc2dcafc847319"
-dependencies = [
- "windows-link 0.1.3",
+ "windows-link",
 ]
 
 [[package]]
@@ -4501,7 +4411,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -4519,7 +4429,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -4544,7 +4454,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]

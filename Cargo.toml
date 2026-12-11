@@ -67,9 +67,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 regex = "1"
-oxiview = "0.0.1-alpha.1"
-oxiview-macros = "0.0.1-alpha.1"
-oxiview-style = "0.0.1-alpha.1"
+oxiview = "0.0.1-alpha.2"
+oxiview-macros = "0.0.1-alpha.2"
+oxiview-style = "0.0.1-alpha.2"
 png = "0.18"
 
 [profile.dev.package.vello_common]
