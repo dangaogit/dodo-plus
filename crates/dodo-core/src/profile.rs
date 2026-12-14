@@ -126,21 +126,250 @@ impl TlsSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_user_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthUser {
     pub name: String,
     /// argon2id PHC string.
     pub password_hash: String,
+    /// `false` keeps the account on disk but rejects new logins.
+    #[serde(default = "default_user_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for AuthUser {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            password_hash: String::new(),
+            enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ServerAuthSpec {
     #[serde(default)]
     pub require_session: bool,
+    /// Credentials live in this file. Relative paths resolve against the server profile directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users_file: Option<PathBuf>,
+    /// Legacy inline accounts. Rejected when `users_file` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<AuthUser>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<String>,
+}
+
+/// Account document pointed at by `auth.users_file`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UsersFile {
     #[serde(default)]
     pub users: Vec<AuthUser>,
     #[serde(default)]
     pub tokens: Vec<String>,
+}
+
+/// Accounts the server should enforce, after resolving `users_file`.
+#[derive(Debug, Clone)]
+pub struct ResolvedAuth {
+    pub users: Vec<AuthUser>,
+    pub tokens: Vec<String>,
+    pub users_path: Option<PathBuf>,
+}
+
+impl UsersFile {
+    pub fn parse(bytes: &[u8]) -> Result<Self, ProfileError> {
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(ProfileError::msg("users file is empty"));
+        }
+        let file: Self = serde_yaml::from_slice(bytes)?;
+        file.validate()?;
+        Ok(file)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, ProfileError> {
+        let bytes = fs::read(path)?;
+        Self::parse(&bytes).map_err(|e| ProfileError::msg(format!("{}: {e}", path.display())))
+    }
+
+    pub fn to_yaml(&self) -> Result<Vec<u8>, ProfileError> {
+        self.validate()?;
+        Ok(serde_yaml::to_string(self)?.into_bytes())
+    }
+
+    /// Atomically replace `path`. When `owner_from` exists, copy its uid/gid onto the new file.
+    pub fn save(&self, path: &Path, owner_from: Option<&Path>) -> Result<Vec<u8>, ProfileError> {
+        let bytes = self.to_yaml()?;
+        atomic_write(path, &bytes, 0o640)?;
+        if let Some(src) = owner_from.filter(|p| p.is_file()) {
+            if copy_owner(src, path).is_err() && is_root() {
+                set_mode(path, 0o644)?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        let mut names = std::collections::BTreeSet::new();
+        for user in &self.users {
+            if !valid_username(&user.name) {
+                return Err(ProfileError::msg(format!(
+                    "invalid username {:?}",
+                    user.name
+                )));
+            }
+            if user.password_hash.trim().is_empty() {
+                return Err(ProfileError::msg(format!(
+                    "user {:?} is missing password_hash",
+                    user.name
+                )));
+            }
+            if !names.insert(user.name.as_str()) {
+                return Err(ProfileError::msg(format!(
+                    "duplicate username {:?}",
+                    user.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upsert(&mut self, name: &str, password_hash: String) -> Result<(), ProfileError> {
+        if !valid_username(name) {
+            return Err(ProfileError::msg(format!("invalid username {name:?}")));
+        }
+        if let Some(user) = self.users.iter_mut().find(|u| u.name == name) {
+            user.password_hash = password_hash;
+            user.enabled = true;
+        } else {
+            self.users.push(AuthUser {
+                name: name.to_string(),
+                password_hash,
+                enabled: true,
+            });
+        }
+        self.validate()
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<(), ProfileError> {
+        let before = self.users.len();
+        self.users.retain(|u| u.name != name);
+        if self.users.len() == before {
+            return Err(ProfileError::msg(format!("unknown user {name:?}")));
+        }
+        Ok(())
+    }
+
+    pub fn set_enabled(&mut self, name: &str, enabled: bool) -> Result<(), ProfileError> {
+        let Some(user) = self.users.iter_mut().find(|u| u.name == name) else {
+            return Err(ProfileError::msg(format!("unknown user {name:?}")));
+        };
+        user.enabled = enabled;
+        Ok(())
+    }
+}
+
+pub fn valid_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.chars().any(char::is_whitespace)
+        && !name.starts_with('-')
+}
+
+fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), ProfileError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
+}
+
+fn copy_owner(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let meta = fs::metadata(from)?;
+        chown(to, Some(meta.uid()), Some(meta.gid()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (from, to);
+    }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> Result<(), ProfileError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(ProfileError::msg(format!(
+                "refusing to replace symlink {}",
+                path.display()
+            )));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("users.yaml");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        uuid_nonce()
+    ));
+    let write_res = (|| -> Result<(), ProfileError> {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        use std::io::Write;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        set_mode(&tmp_path, mode)?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn uuid_nonce() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -428,6 +657,8 @@ impl ProfileError {
 #[derive(Debug, Clone, Default)]
 pub struct VerifyOptions {
     pub strict_files: bool,
+    /// Directory used to resolve a relative `auth.users_file`.
+    pub base_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,6 +722,32 @@ impl ServerProfile {
             .map_err(|e| ProfileError::msg(format!("invalid listen {:?}: {e}", self.listen)))
     }
 
+    pub fn resolve_auth(&self, base_dir: &Path) -> Result<ResolvedAuth, ProfileError> {
+        if let Some(ref users_file) = self.auth.users_file {
+            if !self.auth.users.is_empty() || !self.auth.tokens.is_empty() {
+                return Err(ProfileError::msg(
+                    "auth.users_file is set; remove inline auth.users and auth.tokens from the server profile",
+                ));
+            }
+            let path = if users_file.is_absolute() {
+                users_file.clone()
+            } else {
+                base_dir.join(users_file)
+            };
+            let file = UsersFile::load(&path)?;
+            return Ok(ResolvedAuth {
+                users: file.users,
+                tokens: file.tokens,
+                users_path: Some(path),
+            });
+        }
+        Ok(ResolvedAuth {
+            users: self.auth.users.clone(),
+            tokens: self.auth.tokens.clone(),
+            users_path: None,
+        })
+    }
+
     pub fn verify(&self, opts: &VerifyOptions) -> Result<VerifyReport, ProfileError> {
         self.verify_with_insecure_dev(opts, false)
     }
@@ -510,8 +767,8 @@ impl ServerProfile {
                 "auth.require_session must be true in production profiles",
             ));
         }
-        if self
-            .auth
+        let resolved = self.resolve_auth(opts.base_dir.as_deref().unwrap_or(Path::new(".")))?;
+        if resolved
             .tokens
             .iter()
             .any(|t| crate::auth::is_weak_production_token(t))
@@ -608,15 +865,14 @@ impl ServerProfile {
                 notes.push("tls.mode=inline (PEM embedded)".into());
             }
         }
-        if !self.auth.require_session
-            && (!self.auth.users.is_empty() || !self.auth.tokens.is_empty())
+        let resolved = self.resolve_auth(opts.base_dir.as_deref().unwrap_or(Path::new(".")))?;
+        if !self.auth.require_session && (!resolved.users.is_empty() || !resolved.tokens.is_empty())
         {
             return Err(ProfileError::msg(
                 "auth.users or auth.tokens configured while auth.require_session is false",
             ));
         }
-        if self
-            .auth
+        if resolved
             .tokens
             .iter()
             .any(|t| crate::auth::is_placeholder_token(t))
@@ -626,8 +882,7 @@ impl ServerProfile {
             ));
         }
         if !addr.ip().is_loopback()
-            && self
-                .auth
+            && resolved
                 .tokens
                 .iter()
                 .any(|t| crate::auth::is_weak_production_token(t))
@@ -636,17 +891,18 @@ impl ServerProfile {
                 "auth.tokens contains weak (<16 chars) or placeholder token for non-loopback server",
             ));
         }
-        if self.auth.require_session && self.auth.users.is_empty() && self.auth.tokens.is_empty() {
+        let enabled = resolved.users.iter().filter(|u| u.enabled).count();
+        if self.auth.require_session && enabled == 0 && resolved.tokens.is_empty() {
             return Err(ProfileError::msg(
                 "auth.require_session needs auth.users and/or auth.tokens",
             ));
         }
         if self.auth.require_session {
-            notes.push(format!(
-                "auth: users={} tokens={}",
-                self.auth.users.len(),
-                self.auth.tokens.len()
-            ));
+            let mut note = format!("auth: users={enabled} tokens={}", resolved.tokens.len());
+            if let Some(path) = &resolved.users_path {
+                note.push_str(&format!(" file={}", path.display()));
+            }
+            notes.push(note);
         }
         if self.ech.enabled {
             notes.push("ech.enabled (client GREASE/Enable; server notes only)".into());
@@ -851,7 +1107,9 @@ impl ClientProfile {
                     "ech.config_list_b64 is not supported by current QUIC transport (cleartext SNI would be sent)",
                 ));
             }
-            notes.push("warning: ech.enabled is ignored by QUIC transport (cleartext SNI sent)".into());
+            notes.push(
+                "warning: ech.enabled is ignored by QUIC transport (cleartext SNI sent)".into(),
+            );
         }
         if self.apply_netcfg {
             notes.push(
@@ -1013,19 +1271,6 @@ impl ServerProfile {
         Err(ProfileError::msg(
             "no CA for client issue: set server tls.ca / tls.ca_pem or pass --ca",
         ))
-    }
-
-    /// Append or replace a user (argon2 hash already computed).
-    pub fn upsert_user(&mut self, name: &str, password_hash: String) {
-        if let Some(u) = self.auth.users.iter_mut().find(|u| u.name == name) {
-            u.password_hash = password_hash;
-        } else {
-            self.auth.users.push(AuthUser {
-                name: name.to_string(),
-                password_hash,
-            });
-        }
-        self.auth.require_session = true;
     }
 }
 
@@ -1553,6 +1798,49 @@ rules:
         s.auth.require_session = true;
         s.auth.tokens.push("m1-test-token".into());
         assert!(s.verify(&VerifyOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn users_file_round_trip_leaves_server_profile_untouched() {
+        let dir = std::env::temp_dir().join(format!("dodo-users-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let server_path = dir.join("server.yaml");
+        let users_path = dir.join("users.yaml");
+        let server_yaml = "kind: server\nlisten: 127.0.0.1:4433\nauth:\n  require_session: true\n  users_file: users.yaml\n";
+        fs::write(&server_path, server_yaml).unwrap();
+
+        let mut users = UsersFile::default();
+        users
+            .upsert("alice", "$argon2id$v=19$m=19,t=2,p=1$c2FsdA$aGFzaA".into())
+            .unwrap();
+        users.tokens.push("machine-token-1".into());
+        users.set_enabled("alice", false).unwrap();
+        users.save(&users_path, Some(&server_path)).unwrap();
+        users.set_enabled("alice", true).unwrap();
+        users.save(&users_path, Some(&server_path)).unwrap();
+
+        assert_eq!(fs::read(&server_path).unwrap(), server_yaml.as_bytes());
+        let loaded = UsersFile::load(&users_path).unwrap();
+        assert_eq!(loaded.users.len(), 1);
+        assert!(loaded.users[0].enabled);
+        assert_eq!(loaded.tokens, vec!["machine-token-1".to_string()]);
+
+        let server = ServerProfile::from_path(&server_path).unwrap();
+        let resolved = server.resolve_auth(&dir).unwrap();
+        assert_eq!(resolved.users[0].name, "alice");
+        assert_eq!(resolved.users_path.unwrap(), users_path);
+
+        let mut both = server.clone();
+        both.auth.users.push(AuthUser {
+            name: "bob".into(),
+            password_hash: "hash".into(),
+            enabled: true,
+        });
+        let err = both.resolve_auth(&dir).unwrap_err().to_string();
+        assert!(err.contains("remove inline"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -157,7 +157,9 @@ mod tests {
     #[test]
     fn snat_fragmented_udp_and_tcp_preserve_reassembled_checksums() {
         use crate::ipv4_frag::Reassembler;
-        use crate::ipv4_tcp::{TCP_ACK, TcpV4Packet, build_tcp_v4, parse_tcp_v4, verify_tcp_v4_checksums};
+        use crate::ipv4_tcp::{
+            TCP_ACK, TcpV4Packet, build_tcp_v4, parse_tcp_v4, verify_tcp_v4_checksums,
+        };
         use std::time::Instant;
 
         fn split_fragments(full: &[u8], split_at: usize, id: u16) -> (Vec<u8>, Vec<u8>) {

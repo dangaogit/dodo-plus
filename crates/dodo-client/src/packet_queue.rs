@@ -182,7 +182,10 @@ mod tests {
 
         assert_eq!(a.try_send(b"a"), SendOutcome::Queued);
         let inflight = a_rx.recv().await.unwrap();
-        assert_eq!(a.try_send(b"too large for remaining bytes"), SendOutcome::Full);
+        assert_eq!(
+            a.try_send(b"too large for remaining bytes"),
+            SendOutcome::Full
+        );
         assert_eq!(overflow.available_permits(), 2);
         assert_eq!(a.try_send(b"b"), SendOutcome::Queued);
         assert_eq!(a.try_send(b"c"), SendOutcome::Queued);
@@ -190,7 +193,10 @@ mod tests {
         // The physical queue has room, but the in-flight packet still owns a
         // slot and the last slot is reserved for the other shard.
         assert_eq!(a.try_send(b"d"), SendOutcome::Full);
-        assert_eq!(b.try_send(b"too large for remaining bytes"), SendOutcome::Full);
+        assert_eq!(
+            b.try_send(b"too large for remaining bytes"),
+            SendOutcome::Full
+        );
         assert_eq!(b.try_send(b"d"), SendOutcome::Queued);
         assert_eq!(budget.available_permits(), 0);
         assert_eq!(b.try_send(b"e"), SendOutcome::Full);

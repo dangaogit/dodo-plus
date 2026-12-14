@@ -1,6 +1,7 @@
 use dodo_server::{capacity, datapath};
 mod session;
 mod session_registry;
+mod users;
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -18,7 +19,7 @@ use quinn::{Endpoint, ServerConfig as QuinnServerConfig};
 use tracing::{info, warn};
 
 use datapath::DatapathMode;
-use session::AuthGate;
+use session::{AuthGate, SharedAuth};
 use session_registry::SessionRegistry;
 
 const ADMIN_LINE_LIMIT: usize = 4096;
@@ -99,17 +100,29 @@ struct Args {
     #[arg(long)]
     remote: Option<String>,
 
-    /// Username embedded in issued client profile / for `--add-user`.
+    /// Username embedded in issued client profile / for account commands.
     #[arg(long)]
     username: Option<String>,
 
-    /// Password for `--add-user` (hashed into server profile). Prefer env `DODO_PASSWORD`.
+    /// Password for `--add-user`. Prefer env `DODO_PASSWORD`.
     #[arg(long)]
     password: Option<String>,
 
-    /// Add/update `auth.users` in `--profile` then write back (needs `--username` + password).
+    /// Add or replace a user in `auth.users_file` and mark the account online.
     #[arg(long, default_value_t = false)]
     add_user: bool,
+
+    /// Remove a user from `auth.users_file`.
+    #[arg(long, default_value_t = false)]
+    remove_user: bool,
+
+    /// Mark a user online in `auth.users_file`.
+    #[arg(long, default_value_t = false)]
+    enable_user: bool,
+
+    /// Mark a user offline in `auth.users_file`. Existing sessions are dropped on reload.
+    #[arg(long, default_value_t = false)]
+    disable_user: bool,
 
     /// CA PEM file for issued client (overrides server tls.ca / tls.ca_pem).
     #[arg(long)]
@@ -167,6 +180,7 @@ fn write_secret_file_0600(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_profile_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     #[cfg(unix)]
     let target_mode = {
@@ -288,28 +302,44 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if args.add_user {
+    let user_ops = [
+        args.add_user,
+        args.remove_user,
+        args.enable_user,
+        args.disable_user,
+    ]
+    .into_iter()
+    .filter(|on| *on)
+    .count();
+    if user_ops > 0 {
+        anyhow::ensure!(
+            user_ops == 1,
+            "pass only one of --add-user, --remove-user, --enable-user, --disable-user"
+        );
         let path = args
             .profile
             .clone()
-            .context("--add-user requires --profile <server.yaml>")?;
+            .context("account commands require --profile <server.yaml>")?;
         let username = args
             .username
             .clone()
-            .context("--add-user requires --username")?;
+            .context("account commands require --username")?;
         let password = args
             .password
             .clone()
-            .or_else(|| std::env::var("DODO_PASSWORD").ok())
-            .context("--add-user requires --password or DODO_PASSWORD")?;
-        let mut server =
-            ServerProfile::from_path(&path).with_context(|| format!("load {}", path.display()))?;
-        let hash = dodo_core::hash_password(&password).context("hash password")?;
-        server.upsert_user(&username, hash);
-        let yaml = serde_yaml::to_string(&server)?;
-        write_profile_atomic(&path, yaml.as_bytes())
-            .with_context(|| format!("write {}", path.display()))?;
-        println!("ok: added user {username} → {}", path.display());
+            .or_else(|| std::env::var("DODO_PASSWORD").ok());
+        let op = if args.add_user {
+            users::UserOp::Add
+        } else if args.remove_user {
+            users::UserOp::Remove
+        } else if args.enable_user {
+            users::UserOp::Enable
+        } else {
+            users::UserOp::Disable
+        };
+        let written = users::mutate_users_file(&path, &username, op, password.as_deref())?;
+        users::notify_reload(&args.admin_sock);
+        println!("ok: updated user {username} → {}", written.display());
         if !args.issue_client_profile {
             return Ok(());
         }
@@ -332,10 +362,11 @@ async fn main() -> Result<()> {
             }
             None => None,
         };
-        let session_token = args
-            .session_token
-            .clone()
-            .or_else(|| std::env::var("DODO_SESSION_TOKEN").ok().filter(|s| !s.is_empty()));
+        let session_token = args.session_token.clone().or_else(|| {
+            std::env::var("DODO_SESSION_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
         let client = issue_client_profile(
             &server,
             IssueClientOpts {
@@ -366,6 +397,7 @@ async fn main() -> Result<()> {
     if let Some(path) = args.verify_config {
         let opts = VerifyOptions {
             strict_files: args.strict_files,
+            base_dir: path.parent().map(Path::to_path_buf),
         };
         let server = ServerProfile::from_path(&path)
             .with_context(|| format!("load server profile {}", path.display()))?;
@@ -385,7 +417,8 @@ async fn main() -> Result<()> {
     let mut tcp_listen = args.tls_tcp_listen;
     let mut datapath = args.datapath;
     let mut require_session = args.require_session;
-    let mut auth_gate: Option<AuthGate> = None;
+    let mut auth_gate: Option<SharedAuth> = None;
+    let mut users_path: Option<std::path::PathBuf> = None;
     let mut legacy_dodo0 = true;
     let mut capacity = dodo_core::capacity::ServerCapacity::default();
     let mut egress_spec = dodo_core::ServerEgressSpec::default();
@@ -399,12 +432,13 @@ async fn main() -> Result<()> {
             !args.dev_allow_any_token,
             "--dev-allow-any-token cannot be combined with --profile"
         );
-        let raw_yaml =
-            std::fs::read_to_string(path).with_context(|| format!("load profile {}", path.display()))?;
+        let raw_yaml = std::fs::read_to_string(path)
+            .with_context(|| format!("load profile {}", path.display()))?;
         let profile = ServerProfile::from_yaml_str(&raw_yaml)
             .with_context(|| format!("parse profile {}", path.display()))?;
         let opts = VerifyOptions {
             strict_files: args.strict_files,
+            base_dir: path.parent().map(Path::to_path_buf),
         };
         let report =
             profile.verify_with_insecure_dev(&opts, args.insecure_allow_unauthenticated)?;
@@ -426,31 +460,41 @@ async fn main() -> Result<()> {
         capacity = profile.capacity.clone();
         egress_spec = profile.egress.clone();
         legacy_dodo0 = resolve_legacy_dodo0(&profile, &raw_yaml)?;
+        let base = path.parent().unwrap_or(std::path::Path::new("."));
+        let resolved = profile
+            .resolve_auth(base)
+            .with_context(|| format!("load accounts for {}", path.display()))?;
+        users_path = resolved.users_path.clone();
+        let enabled = resolved.users.iter().filter(|u| u.enabled).count();
         if args.require_session
             || profile.auth.require_session
-            || !profile.auth.users.is_empty()
-            || !profile.auth.tokens.is_empty()
+            || enabled > 0
+            || !resolved.tokens.is_empty()
         {
             require_session = true;
             anyhow::ensure!(
-                !profile.auth.users.is_empty() || !profile.auth.tokens.is_empty(),
-                "session auth enabled with --profile requires non-empty auth.users and/or auth.tokens"
+                enabled > 0 || !resolved.tokens.is_empty(),
+                "session auth enabled with --profile requires an enabled user and/or auth.tokens"
             );
-            auth_gate = Some(AuthGate::from_profile(&profile.auth));
+            auth_gate = Some(SharedAuth::new(AuthGate::from_accounts(
+                &resolved.users,
+                &resolved.tokens,
+            )));
         }
     } else if require_session {
         anyhow::ensure!(
             args.dev_allow_any_token,
             "--require-session without --profile requires --dev-allow-any-token (or use --profile with auth.users/auth.tokens)"
         );
-        auth_gate = Some(AuthGate::allow_any());
+        auth_gate = Some(SharedAuth::new(AuthGate::allow_any()));
     }
 
+    let startup_gate = auth_gate.as_ref().map(SharedAuth::snapshot);
     validate_non_loopback_bind(
         listen,
         tcp_listen,
         require_session,
-        auth_gate.as_ref(),
+        startup_gate.as_ref(),
         &tls_spec,
         args.insecure_allow_unauthenticated,
     )?;
@@ -566,11 +610,28 @@ async fn main() -> Result<()> {
         "listening"
     );
 
+    let live_users = match (users_path, auth_gate.clone(), registry.clone()) {
+        (Some(path), Some(shared), Some(reg)) => {
+            let profile = args
+                .profile
+                .clone()
+                .context("users_file requires --profile")?;
+            let live = Arc::new(std::sync::Mutex::new(users::LiveUsers::open(
+                path, profile, shared, reg,
+            )?));
+            let watch = live.clone();
+            tokio::spawn(async move { users::watch(watch).await });
+            Some(live)
+        }
+        _ => None,
+    };
+
     if let Some(ref reg) = registry {
         let admin = args.admin_sock.clone();
         let reg = reg.clone();
+        let live_users = live_users.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_admin_sock(admin, reg).await {
+            if let Err(e) = run_admin_sock(admin, reg, live_users).await {
                 warn!(error = %e, "admin sock exited");
             }
         });
@@ -778,7 +839,11 @@ fn prepare_admin_sock_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn run_admin_sock(path: PathBuf, registry: SessionRegistry) -> Result<()> {
+async fn run_admin_sock(
+    path: PathBuf,
+    registry: SessionRegistry,
+    users: Option<Arc<std::sync::Mutex<users::LiveUsers>>>,
+) -> Result<()> {
     use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     prepare_admin_sock_path(&path)?;
@@ -806,9 +871,13 @@ async fn run_admin_sock(path: PathBuf, registry: SessionRegistry) -> Result<()> 
         {
             let expected_uid = unsafe { libc::geteuid() } as u32;
             match stream.peer_cred() {
-                Ok(cred) if u32::from(cred.uid()) == 0 || u32::from(cred.uid()) == expected_uid => {}
+                Ok(cred) if u32::from(cred.uid()) == 0 || u32::from(cred.uid()) == expected_uid => {
+                }
                 Ok(cred) => {
-                    warn!(peer_uid = cred.uid(), expected_uid, "rejected unauthorized admin_sock peer");
+                    warn!(
+                        peer_uid = cred.uid(),
+                        expected_uid, "rejected unauthorized admin_sock peer"
+                    );
                     drop(stream);
                     continue;
                 }
@@ -820,13 +889,23 @@ async fn run_admin_sock(path: PathBuf, registry: SessionRegistry) -> Result<()> 
             }
         }
         let reg = registry.clone();
+        let users = users.clone();
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
             let mut reader = BufReader::with_capacity(ADMIN_LINE_LIMIT, r);
             while let Ok(Some(line)) = read_bounded_line(&mut reader, ADMIN_LINE_LIMIT).await {
                 let mut parts = line.split_whitespace();
                 let cmd = parts.next().unwrap_or("");
-                let reply = match cmd {
+                let reply = if line == "users"
+                    || line == "reload-users"
+                    || line.starts_with("user-")
+                {
+                    match &users {
+                        Some(live) => live.lock().expect("users").apply_command(&line),
+                        None => "err users_file not configured\n".into(),
+                    }
+                } else {
+                    match cmd {
                     "list" => {
                         let list = reg.list();
                         list.iter()
@@ -854,7 +933,8 @@ async fn run_admin_sock(path: PathBuf, registry: SessionRegistry) -> Result<()> 
                             dodo_core::prometheus_fd_metrics()
                         )
                     }
-                    _ => "err unknown (list|kick <token>|count|health|metrics|version)\n".into(),
+                    _ => "err unknown (list|kick <token>|count|health|metrics|version|users|user-add|user-del|user-on|user-off|reload-users)\n".into(),
+                }
                 };
                 if w.write_all(reply.as_bytes()).await.is_err() {
                     break;
@@ -950,6 +1030,7 @@ mod tests {
         let any_gate = AuthGate::allow_any();
         let real_gate = AuthGate::from_profile(&dodo_core::ServerAuthSpec {
             require_session: true,
+            users_file: None,
             users: vec![],
             tokens: vec!["strong-random-token-123456".into()],
         });

@@ -168,17 +168,17 @@ tls:
   ca: /etc/dodo-plus/certs/ca.crt
 auth:
   require_session: true
-  users: []                    # 第四步将自动写入 Argon2id 密码哈希
+  users_file: /etc/dodo-plus/users.yaml
 ```
 
 随后在云厂商安全组与服务器系统防火墙（`ufw` 或 `firewalld`）中放行 **`443/udp`**（若启用了 `tls_tcp`，同时放行 **`8443/tcp`**）。更多容器部署与 Linux 内核 BBR 调优说明见 [`docs/deploy-server.md`](docs/deploy-server.md) 与 [`docs/production-server.md`](docs/production-server.md)。
 
 ### 第四步：创建账号并签发客户端 Profile
 
-继续在 Linux 服务器上执行一条命令，将新用户密码以 Argon2id 哈希写入 `/etc/dodo-plus/server.yaml`，并同时导出一份单文件客户端配置 `alice.dodo.yaml`（内含服务器地址、SNI、TCP 备用地址与内联 CA 证书，**不会**写入明文密码；详见 [`scripts/issue-client-profile.sh`](scripts/issue-client-profile.sh) 与 [`docs/prod-tls.md`](docs/prod-tls.md)）：
+继续在 Linux 服务器上执行一条命令，将新用户密码以 Argon2id 哈希写入 `/etc/dodo-plus/users.yaml`，并同时导出一份单文件客户端配置 `alice.dodo.yaml`（内含服务器地址、SNI、TCP 备用地址与内联 CA 证书，**不会**写入明文密码；详见 [`scripts/issue-client-profile.sh`](scripts/issue-client-profile.sh) 与 [`docs/prod-tls.md`](docs/prod-tls.md)）。服务已在运行时会重新加载 `users.yaml`，增减账号或上下线不需要重启：
 
 ```sh
-# 1. 添加账号 "alice" 并导出便携式客户端配置文件 alice.dodo.yaml
+# 1. 添加账号 "alice" 到 users.yaml，并导出便携式客户端配置文件 alice.dodo.yaml
 #    请将 203.0.113.10:443 替换为你服务器的公网 IP:端口（或 域名:端口）
 sudo DODO_PASSWORD='change-me-strong-password' /usr/local/bin/dodo-server \
   --profile /etc/dodo-plus/server.yaml \
@@ -198,7 +198,7 @@ sudo /usr/local/bin/dodo-server \
   --verify-client-config "$HOME/alice.dodo.yaml" \
   --strict-files
 
-# 3. 启动（或重启）dodo-server 服务并确认运行状态为 active (running)
+# 3. 首次启动 dodo-server。之后改 users.yaml 不必重启。
 sudo systemctl restart dodo-server
 sudo systemctl status dodo-server --no-pager
 ```

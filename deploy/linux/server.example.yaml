@@ -15,10 +15,8 @@ tls:
   ca: /etc/dodo-plus/certs/ca.crt
 auth:
   require_session: true
-  # tokens:
-  #   - <generate-with-openssl-rand-hex-32>
-  # Add users via `DODO_PASSWORD=... dodo-server --profile /etc/dodo-plus/server.yaml --add-user --username alice`
-  users: []
+  # Accounts live here. Add, remove, and enable/disable them without restarting.
+  users_file: /etc/dodo-plus/users.yaml
 ech:
   enabled: true
 alpn: h3

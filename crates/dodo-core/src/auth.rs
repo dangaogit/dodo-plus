@@ -66,9 +66,8 @@ pub fn verify_password(password: &str, password_hash: &str) -> Result<(), AuthEr
 }
 
 fn dummy_argon2_hash() -> &'static str {
-    DUMMY_HASH.get_or_init(|| {
-        hash_password("dodo-dummy-constant-time-pad").expect("dummy argon2id hash")
-    })
+    DUMMY_HASH
+        .get_or_init(|| hash_password("dodo-dummy-constant-time-pad").expect("dummy argon2id hash"))
 }
 
 /// Verify `password` against an optional PHC hash in constant time with respect
@@ -310,9 +309,15 @@ mod tests {
             "alpha-token-0123456789".to_string(),
             "beta-token-9876543210".to_string(),
         ];
-        assert!(verify_token_constant_time(&tokens, "alpha-token-0123456789"));
+        assert!(verify_token_constant_time(
+            &tokens,
+            "alpha-token-0123456789"
+        ));
         assert!(verify_token_constant_time(&tokens, "beta-token-9876543210"));
-        assert!(!verify_token_constant_time(&tokens, "alpha-token-012345678"));
+        assert!(!verify_token_constant_time(
+            &tokens,
+            "alpha-token-012345678"
+        ));
         assert!(!verify_token_constant_time(&tokens, ""));
         assert!(!verify_token_constant_time(
             &tokens,

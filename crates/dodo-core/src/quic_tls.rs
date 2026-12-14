@@ -345,6 +345,8 @@ mod tests {
         };
         assert!(client_material_from_spec(&tls).is_err());
         assert!(server_material_from_spec(&tls).is_err());
-        assert!(build_client_config(&tls, &crate::camouflage::NoOpCamouflage, false, None).is_err());
+        assert!(
+            build_client_config(&tls, &crate::camouflage::NoOpCamouflage, false, None).is_err()
+        );
     }
 }

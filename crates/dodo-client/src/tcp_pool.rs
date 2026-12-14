@@ -177,14 +177,12 @@ mod tests {
         let mut peer = dodo_core::capacity::ServerCapacity::default()
             .resolve(&resources)
             .capabilities;
-        let resolve = |
-            capacity: &ClientCapacity,
-            resources: &Resources,
-            peer: Option<&ServerCapabilities>,
-            protocol,
-            capsules,
-            ms,
-        | {
+        let resolve = |capacity: &ClientCapacity,
+                       resources: &Resources,
+                       peer: Option<&ServerCapabilities>,
+                       protocol,
+                       capsules,
+                       ms| {
             resolve_limits(
                 capacity,
                 resources,
@@ -195,10 +193,22 @@ mod tests {
             )
             .tcp_channels
         };
-        assert_eq!(resolve(&capacity, &resources, Some(&peer), "h2", true, 199), 4);
-        assert_eq!(resolve(&capacity, &resources, Some(&peer), "h2", true, 200), 8);
-        assert_eq!(resolve(&capacity, &resources, Some(&peer), "h2", false, 300), 4);
-        assert_eq!(resolve(&capacity, &resources, Some(&peer), "h3", true, 300), 4);
+        assert_eq!(
+            resolve(&capacity, &resources, Some(&peer), "h2", true, 199),
+            4
+        );
+        assert_eq!(
+            resolve(&capacity, &resources, Some(&peer), "h2", true, 200),
+            8
+        );
+        assert_eq!(
+            resolve(&capacity, &resources, Some(&peer), "h2", false, 300),
+            4
+        );
+        assert_eq!(
+            resolve(&capacity, &resources, Some(&peer), "h3", true, 300),
+            4
+        );
         assert_eq!(resolve(&capacity, &resources, None, "h2", true, 300), 0);
         assert_eq!(capacity.tcp_channels, None);
 
@@ -207,10 +217,16 @@ mod tests {
                 tcp_channels: Some(channels),
                 ..ClientCapacity::default()
             };
-            assert_eq!(resolve(&explicit, &resources, Some(&peer), "h2", true, 300), channels);
+            assert_eq!(
+                resolve(&explicit, &resources, Some(&peer), "h2", true, 300),
+                channels
+            );
         }
         peer.max_tcp_channels = 6;
-        assert_eq!(resolve(&capacity, &resources, Some(&peer), "h2", true, 300), 6);
+        assert_eq!(
+            resolve(&capacity, &resources, Some(&peer), "h2", true, 300),
+            6
+        );
         peer.max_tcp_channels = 16;
         let widened = ClientCapacity {
             tcp_channels: Some(8),
@@ -222,7 +238,10 @@ mod tests {
         for (local, limit) in [(&memory_limited, 7), (&resources, 3)] {
             let expected = widened.resolve(local, Some(&peer)).tcp_channels;
             assert!(expected <= limit);
-            assert_eq!(resolve(&capacity, local, Some(&peer), "h2", true, 300), expected);
+            assert_eq!(
+                resolve(&capacity, local, Some(&peer), "h2", true, 300),
+                expected
+            );
         }
     }
 

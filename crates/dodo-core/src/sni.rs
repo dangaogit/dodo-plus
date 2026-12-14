@@ -172,7 +172,10 @@ mod tests {
 
         // Invalid SNI chars (whitespace/control) rejected.
         let mut bad_chars = hello_example_com();
-        let pos = bad_chars.windows(11).position(|w| w == b"example.com").unwrap();
+        let pos = bad_chars
+            .windows(11)
+            .position(|w| w == b"example.com")
+            .unwrap();
         bad_chars[pos] = b' ';
         assert_eq!(client_hello_sni(&bad_chars), None);
 

@@ -84,14 +84,20 @@ impl AuthGate {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_profile(auth: &dodo_core::ServerAuthSpec) -> Self {
+        Self::from_accounts(&auth.users, &auth.tokens)
+    }
+
+    /// Enabled users only. A disabled account is absent, so AUTH fails and a reload can kick it.
+    pub fn from_accounts(users: &[dodo_core::AuthUser], tokens: &[String]) -> Self {
         Self {
-            users: auth
-                .users
+            users: users
                 .iter()
+                .filter(|u| u.enabled)
                 .map(|u| (u.name.clone(), u.password_hash.clone()))
                 .collect(),
-            tokens: auth.tokens.clone(),
+            tokens: tokens.to_vec(),
             allow_any_token: false,
             argon2_budget: Arc::new(tokio::sync::Semaphore::new(ARGON2_MAX_CONCURRENT)),
         }
@@ -127,6 +133,45 @@ impl AuthGate {
     }
 }
 
+/// Live account table. AUTH reads a snapshot; reload replaces the gate.
+#[derive(Clone)]
+pub struct SharedAuth {
+    inner: Arc<std::sync::RwLock<AuthGate>>,
+}
+
+impl SharedAuth {
+    pub fn new(gate: AuthGate) -> Self {
+        Self {
+            inner: Arc::new(std::sync::RwLock::new(gate)),
+        }
+    }
+
+    pub fn snapshot(&self) -> AuthGate {
+        self.inner.read().expect("auth gate").clone()
+    }
+
+    pub fn replace(&self, gate: AuthGate) {
+        *self.inner.write().expect("auth gate") = gate;
+    }
+}
+
+/// Session keys that must be closed because the account was removed, disabled, or its secret changed.
+pub fn revoked_session_keys(old: &AuthGate, new: &AuthGate) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (name, hash) in &old.users {
+        match new.users.iter().find(|(n, _)| n == name) {
+            Some((_, new_hash)) if new_hash == hash => {}
+            _ => keys.push(name.clone()),
+        }
+    }
+    for token in &old.tokens {
+        if !new.tokens.iter().any(|t| t == token) {
+            keys.push(token.clone());
+        }
+    }
+    keys
+}
+
 /// Handle one accepted QUIC connection.
 ///
 /// Stream layout:
@@ -138,7 +183,7 @@ pub async fn handle_conn(
     incoming: quinn::Incoming,
     mode: DatapathMode,
     registry: Option<SessionRegistry>,
-    gate: Option<AuthGate>,
+    gate: Option<SharedAuth>,
     runtime: Arc<ServerRuntime>,
 ) -> Result<()> {
     handle_conn_with_preauth(
@@ -157,7 +202,7 @@ pub async fn handle_conn_with_preauth(
     incoming: quinn::Incoming,
     mode: DatapathMode,
     registry: Option<SessionRegistry>,
-    gate: Option<AuthGate>,
+    gate: Option<SharedAuth>,
     runtime: Arc<ServerRuntime>,
     preauth_deadline: tokio::time::Instant,
     preauth: Option<PreauthPermit>,
@@ -213,8 +258,16 @@ pub async fn handle_conn_with_preauth(
         Ok(Err(e)) => return Err(e),
         Err(_) => anyhow::bail!("pre-auth QUIC handshake timed out"),
     };
-    handle_session_with_preauth(conn, mode, registry, gate, runtime, preauth_deadline, preauth)
-        .await
+    handle_session_with_preauth(
+        conn,
+        mode,
+        registry,
+        gate,
+        runtime,
+        preauth_deadline,
+        preauth,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -222,7 +275,7 @@ pub async fn handle_session(
     conn: Connection,
     mode: DatapathMode,
     registry: Option<SessionRegistry>,
-    gate: Option<AuthGate>,
+    gate: Option<SharedAuth>,
     runtime: Arc<ServerRuntime>,
 ) -> Result<()> {
     handle_session_with_preauth(
@@ -241,7 +294,7 @@ pub async fn handle_session_with_preauth(
     conn: Connection,
     mode: DatapathMode,
     registry: Option<SessionRegistry>,
-    gate: Option<AuthGate>,
+    gate: Option<SharedAuth>,
     runtime: Arc<ServerRuntime>,
     preauth_deadline: tokio::time::Instant,
     mut preauth: Option<PreauthPermit>,
@@ -329,13 +382,14 @@ pub async fn handle_session_with_preauth(
         let registration = if let Some(ref reg) = registry.as_ref().filter(|_| member.is_none()) {
             let gate = gate
                 .as_ref()
-                .context("session auth misconfigured: missing auth gate")?;
+                .context("session auth misconfigured: missing auth gate")?
+                .snapshot();
             let (mut send, mut recv) = conn
                 .accept_stream(StreamKind::Auth)
                 .await
                 .context("accept_bi session")?;
             let registration =
-                register_session(&mut send, &mut recv, reg, gate, &remote, &conn, &runtime).await?;
+                register_session(&mut send, &mut recv, reg, &gate, &remote, &conn, &runtime).await?;
             Some(registration)
         } else {
             None
@@ -956,7 +1010,9 @@ mod tests {
                 .await
             }
         );
-        let gate = registry.as_ref().map(|_| AuthGate::allow_any());
+        let gate = registry
+            .as_ref()
+            .map(|_| SharedAuth::new(AuthGate::allow_any()));
         tokio::spawn(async move {
             handle_session(server.unwrap(), mode, registry, gate, runtime).await
         });
@@ -1488,14 +1544,16 @@ mod tests {
         let runtime = h2_test_runtime(4);
         let password_with_spaces = " lead and trail ";
         let hash = dodo_core::hash_password(password_with_spaces).unwrap();
-        let gate = AuthGate::from_profile(&dodo_core::ServerAuthSpec {
+        let gate = SharedAuth::new(AuthGate::from_profile(&dodo_core::ServerAuthSpec {
             require_session: true,
+            users_file: None,
             users: vec![dodo_core::AuthUser {
                 name: "alice".into(),
                 password_hash: hash,
+                enabled: true,
             }],
             tokens: vec!["raw-secret-bearer-token".into()],
-        });
+        }));
         let registry = SessionRegistry::new(4);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1519,7 +1577,8 @@ mod tests {
                 let gate = gate_srv.clone();
                 let rt = rt_srv.clone();
                 tokio::spawn(async move {
-                    let _ = handle_session(conn, DatapathMode::Echo, Some(reg), Some(gate), rt).await;
+                    let _ =
+                        handle_session(conn, DatapathMode::Echo, Some(reg), Some(gate), rt).await;
                 });
             }
         });
@@ -1611,7 +1670,7 @@ mod tests {
                 incoming,
                 DatapathMode::Echo,
                 Some(SessionRegistry::new(1)),
-                Some(AuthGate::allow_any()),
+                Some(SharedAuth::new(AuthGate::allow_any())),
                 rt_srv,
                 deadline,
                 Some(permit),
@@ -1652,6 +1711,10 @@ mod tests {
         );
         server.await.unwrap();
         assert_eq!(preauth_sem.available_permits(), 1);
-        assert!(preauth_ips.try_acquire("127.0.0.1".parse().unwrap()).is_some());
+        assert!(
+            preauth_ips
+                .try_acquire("127.0.0.1".parse().unwrap())
+                .is_some()
+        );
     }
 }

@@ -168,17 +168,17 @@ tls:
   ca: /etc/dodo-plus/certs/ca.crt
 auth:
   require_session: true
-  users: []                    # Populated automatically in Step 4
+  users_file: /etc/dodo-plus/users.yaml
 ```
 
 Open **`443/udp`** (and **`8443/tcp`** if `tls_tcp` is enabled) in both your cloud provider's security group and host firewall (`ufw` / `firewalld`). Full systemd, Docker Compose, and Linux kernel BBR details are in [`docs/deploy-server.md`](docs/deploy-server.md) and [`docs/production-server.md`](docs/production-server.md).
 
 ### Step 4: Create an Account & Issue a Client Profile
 
-Still on the Linux server, run `dodo-server` once to hash a user password (Argon2id) into `/etc/dodo-plus/server.yaml` and emit a self-contained `alice.dodo.yaml` client profile (containing the server endpoint, SNI, TCP fallback endpoint, and inline CA certificate — **without** storing the plaintext password; see [`scripts/issue-client-profile.sh`](scripts/issue-client-profile.sh) and [`docs/prod-tls.md`](docs/prod-tls.md)):
+Still on the Linux server, run `dodo-server` once to hash a user password (Argon2id) into `/etc/dodo-plus/users.yaml` and emit a self-contained `alice.dodo.yaml` client profile (containing the server endpoint, SNI, TCP fallback endpoint, and inline CA certificate — **without** storing the plaintext password; see [`scripts/issue-client-profile.sh`](scripts/issue-client-profile.sh) and [`docs/prod-tls.md`](docs/prod-tls.md)). A running server reloads `users.yaml`; adding or disabling an account does not restart it.
 
 ```sh
-# 1. Register user "alice" into server.yaml and generate portable alice.dodo.yaml
+# 1. Register user "alice" into users.yaml and generate portable alice.dodo.yaml
 #    Replace 203.0.113.10:443 with your server's public IP:port (or domain:port)
 sudo DODO_PASSWORD='change-me-strong-password' /usr/local/bin/dodo-server \
   --profile /etc/dodo-plus/server.yaml \
@@ -198,7 +198,7 @@ sudo /usr/local/bin/dodo-server \
   --verify-client-config "$HOME/alice.dodo.yaml" \
   --strict-files
 
-# 3. Start (or restart) dodo-server and verify systemd status
+# 3. Start dodo-server the first time. Later users.yaml edits do not need a restart.
 sudo systemctl restart dodo-server
 sudo systemctl status dodo-server --no-pager
 ```

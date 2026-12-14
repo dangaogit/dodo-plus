@@ -9,6 +9,8 @@ After QUIC PING, when the server requires a session:
 
 `kick` removes the session **and closes the peer QUIC connection**.
 
+Accounts live in the file named by `auth.users_file`, not in `server.yaml`. The process re-reads that file about once a second and on `reload-users`. `user-off` and `user-del` close an existing session for that username. `enabled: false` rejects the next `AUTH`. Admin socket lines: `users`, `user-add <name> <password>`, `user-del <name>`, `user-on <name>`, `user-off <name>`, `reload-users`.
+
 ## Client
 
 | Knob | Effect |

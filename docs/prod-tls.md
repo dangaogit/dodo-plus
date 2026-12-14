@@ -11,8 +11,9 @@
 ## Closed loop (server → client)
 
 ```bash
-# 1) On server: register user into server.yaml + emit portable client YAML
-#    Keep the Root CA signing key at /etc/dodo-plus/ca.key (0600 root:root), never inside /etc/dodo-plus/certs/.
+# 1) On server: register user into the file named by auth.users_file + emit portable client YAML.
+#    server.yaml only stores that path. Keep the Root CA signing key at /etc/dodo-plus/ca.key
+#    (0600 root:root), never inside /etc/dodo-plus/certs/.
 DODO_PASSWORD='change-me-strong-password' ./scripts/issue-client-profile.sh \
   --profile /etc/dodo-plus/server.yaml \
   --remote vpn.example.com:443 \
@@ -22,8 +23,12 @@ DODO_PASSWORD='change-me-strong-password' ./scripts/issue-client-profile.sh \
   -o alice.dodo.yaml
 chmod 0600 alice.dodo.yaml
 
-# 2) Restart / reload server if it was already running (picks up new user)
-sudo systemctl restart dodo-server
+# 2) A running server reloads users.yaml. No restart.
+#    Disable, enable, or delete without restart:
+#      dodo-server --profile /etc/dodo-plus/server.yaml --disable-user --username alice
+#      dodo-server --profile /etc/dodo-plus/server.yaml --enable-user --username alice
+#      dodo-server --profile /etc/dodo-plus/server.yaml --remove-user --username alice
+#    Or on the admin socket: users | user-add | user-del | user-on | user-off | reload-users
 
 # 3) On client: import alice.dodo.yaml in App → login alice → Connect
 #    or: DODO_PASSWORD='change-me-strong-password' dodo-client --profile alice.dodo.yaml --username alice

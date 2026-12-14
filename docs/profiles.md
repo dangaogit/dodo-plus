@@ -45,10 +45,17 @@ Server:
 ```yaml
 auth:
   require_session: true
-  users:
-    - name: alice
-      password_hash: "$argon2id$..."
-  tokens: ["machine-token-1"]
+  users_file: /etc/dodo-plus/users.yaml
+```
+
+`users.yaml` holds the accounts. The running server reloads it; add, delete, and on/off do not restart the process.
+
+```yaml
+users:
+  - name: alice
+    password_hash: "$argon2id$..."
+    enabled: true
+tokens: ["machine-token-1"]
 ```
 
 ## CLI

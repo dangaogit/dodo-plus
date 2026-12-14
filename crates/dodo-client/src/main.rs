@@ -189,6 +189,7 @@ async fn main() -> Result<()> {
     if let Some(path) = args.verify_config {
         let opts = VerifyOptions {
             strict_files: args.strict_files,
+            base_dir: path.parent().map(std::path::Path::to_path_buf),
         };
         let client = ClientProfile::from_path(&path)
             .with_context(|| format!("load client profile {}", path.display()))?;
@@ -274,6 +275,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("load profile {}", path.display()))?;
             let report = profile.verify(&VerifyOptions {
                 strict_files: args.strict_files,
+                base_dir: path.parent().map(std::path::Path::to_path_buf),
             })?;
             info!(summary = %report.summary, path = %path.display(), "client profile verified");
             Ok((raw, profile))

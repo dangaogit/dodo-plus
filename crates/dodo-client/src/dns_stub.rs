@@ -434,7 +434,10 @@ mod tests {
                 [q[0], q[1]]
             })
             .collect();
-        assert!(ids.len() > 1, "DNS query IDs must be randomized, got {ids:?}");
+        assert!(
+            ids.len() > 1,
+            "DNS query IDs must be randomized, got {ids:?}"
+        );
         assert!(!ids.contains(&[0, 0]));
     }
 

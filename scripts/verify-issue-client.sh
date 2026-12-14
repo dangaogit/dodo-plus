@@ -13,13 +13,30 @@ cargo build -q -p dodo-server -p dodo-client
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 cp fixtures/tls/server.prod.yaml "${TMP}/server.yaml"
-# rewrite ca path absolute for temp copy
+# rewrite ca path absolute for temp copy, and move inline accounts into users.yaml
 python3 - <<PY
+import re
 from pathlib import Path
 root = Path("${ROOT}")
 p = Path("${TMP}/server.yaml")
 t = p.read_text().replace("ca: fixtures/tls/ca.crt", f"ca: {root/'fixtures/tls/ca.crt'}")
+m = re.search(
+    r"auth:\n  require_session: true\n  users:\n    - name: alice\n      password_hash: \"([^\"]+)\"\n  tokens:\n    - machine-token-1\n",
+    t,
+)
+if not m:
+    raise SystemExit("fixture auth block not found")
+users = (
+    "users:\n"
+    f"  - name: alice\n    password_hash: \"{m.group(1)}\"\n    enabled: true\n"
+    "tokens:\n"
+    "  - machine-token-1\n"
+)
+t = t[:m.start()] + "auth:\n  require_session: true\n  users_file: users.yaml\n" + t[m.end():]
 p.write_text(t)
+Path("${TMP}/users.yaml").write_text(users)
+before = p.read_bytes()
+Path("${TMP}/server.before-add").write_bytes(before)
 PY
 
 ./scripts/issue-client-profile.sh \
@@ -36,7 +53,8 @@ PY
 grep -q 'kind: client' "${TMP}/bob.dodo.yaml"
 grep -q 'BEGIN CERTIFICATE' "${TMP}/bob.dodo.yaml"
 grep -q 'username: bob' "${TMP}/bob.dodo.yaml"
-grep -q 'name: bob' "${TMP}/server.yaml"
+grep -q 'name: bob' "${TMP}/users.yaml"
+cmp -s "${TMP}/server.before-add" "${TMP}/server.yaml"
 
 ./target/debug/dodo-client --verify-config "${TMP}/bob.dodo.yaml" | grep -q '^ok '
 

@@ -182,7 +182,10 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let tmp = path.with_extension("tmp");
     if let Ok(meta) = fs::symlink_metadata(&tmp) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            anyhow::bail!("refusing symlink or non-regular temp file {}", tmp.display());
+            anyhow::bail!(
+                "refusing symlink or non-regular temp file {}",
+                tmp.display()
+            );
         }
     }
     {

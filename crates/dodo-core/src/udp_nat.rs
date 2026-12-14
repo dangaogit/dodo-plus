@@ -2315,7 +2315,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let nat = UdpNat::new(tx).with_egress_policy(EgressPolicy::server_public_only());
         for (dst, port, payload) in [
-            ("127.0.0.1", remote.local_addr().unwrap().port(), b"hi".to_vec()),
+            (
+                "127.0.0.1",
+                remote.local_addr().unwrap().port(),
+                b"hi".to_vec(),
+            ),
             ("169.254.169.254", 80, b"imds".to_vec()),
             ("10.0.0.1", 53, dns_query(1)),
             ("0.0.0.1", 53, dns_query(2)),
@@ -2413,7 +2417,10 @@ mod tests {
                 dst: parsed.dst,
                 dport: 53,
             };
-            dns_nat.send_shared_dns(key, &parsed.as_view()).await.unwrap();
+            dns_nat
+                .send_shared_dns(key, &parsed.as_view())
+                .await
+                .unwrap();
         }
         assert_eq!(dns_nat.dns_share_count().await, MAX_DNS_SHARES);
     }

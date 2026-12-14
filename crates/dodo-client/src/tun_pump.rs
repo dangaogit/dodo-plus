@@ -162,7 +162,11 @@ impl PumpSession {
             let (senders, receivers): (Vec<_>, Vec<_>) = (0..queue_count)
                 .map(|_| {
                     let (tx, rx) = packet_queue::channel_with_dropped(
-                        if shared.is_some() { reserved + overflow } else { depth },
+                        if shared.is_some() {
+                            reserved + overflow
+                        } else {
+                            depth
+                        },
                         opts.health.proxy_budget.clone(),
                         "data-udp",
                         opts.health.proxy_packet_drops.clone(),
@@ -509,8 +513,8 @@ async fn data_packet_loop(
                         let Some(packet) = pending.as_ref() else {
                             break;
                         };
-                        let datagram = dodo_core::view_udp_v4(&packet.bytes)
-                            .is_ok_and(|p| p.dst_port != 53);
+                        let datagram =
+                            dodo_core::view_udp_v4(&packet.bytes).is_ok_and(|p| p.dst_port != 53);
                         if !batch.try_push(&packet.bytes, datagram)? {
                             break;
                         }
@@ -1000,7 +1004,10 @@ mod proxy_tests {
             )
             .unwrap();
             for (recv, expected) in [
-                (&mut a_recv, vec![(30000, 5202), (30000, 5202), (30000, 5203)]),
+                (
+                    &mut a_recv,
+                    vec![(30000, 5202), (30000, 5202), (30000, 5203)],
+                ),
                 (&mut b_recv, vec![(30001, 5202)]),
                 (&mut control_recv, vec![(30000, 53)]),
             ] {
@@ -1069,9 +1076,15 @@ mod proxy_tests {
             }
 
             // This request is deliberately left without response headers.
-            let held = slow_server.accept_pending(StreamKind::UdpLane).await.unwrap();
+            let held = slow_server
+                .accept_pending(StreamKind::UdpLane)
+                .await
+                .unwrap();
             assert_eq!(held.kind(), StreamKind::UdpLane);
-            let (_reply, mut recv) = ready_server.accept_stream(StreamKind::UdpLane).await.unwrap();
+            let (_reply, mut recv) = ready_server
+                .accept_stream(StreamKind::UdpLane)
+                .await
+                .unwrap();
             let mut buffer = bytes::BytesMut::new();
             for packet in &packets {
                 let (_, body) = tunnel::read_one_frame_framed(&mut recv, &mut buffer, true)
@@ -1092,7 +1105,8 @@ mod proxy_tests {
         let ((control, _control_server), (failed, _failed_server), (live, server)) =
             tokio::join!(h2_pair(), h2_pair(), h2_pair());
         failed.close(0u32.into(), b"before packet stream");
-        let Connection::Pool(pool) = Connection::pooled(control, vec![failed, live]).unwrap() else {
+        let Connection::Pool(pool) = Connection::pooled(control, vec![failed, live]).unwrap()
+        else {
             unreachable!();
         };
         let packet = build_udp_v4(&UdpV4Packet {
@@ -1160,9 +1174,10 @@ mod proxy_tests {
 
         let receive = async {
             let (_send, mut recv) = server.accept_stream(StreamKind::IpCapsule).await.unwrap();
-            let (_, body) = tunnel::read_one_frame_framed(&mut recv, &mut bytes::BytesMut::new(), true)
-                .await
-                .unwrap();
+            let (_, body) =
+                tunnel::read_one_frame_framed(&mut recv, &mut bytes::BytesMut::new(), true)
+                    .await
+                    .unwrap();
             assert_eq!(body.as_ref(), packet.as_slice());
         };
         tokio::select! {

@@ -266,12 +266,8 @@ impl TcpRelay {
         memory_budget: Option<Arc<Semaphore>>,
         sweeper: &crate::sweep::SessionSweeper,
     ) -> Arc<Self> {
-        let mut relay = Self::with_maintenance(
-            reply_tx,
-            DEFAULT_MAX_FLOWS,
-            idle_timeout_from_env(),
-            false,
-        );
+        let mut relay =
+            Self::with_maintenance(reply_tx, DEFAULT_MAX_FLOWS, idle_timeout_from_env(), false);
         relay.connection_budget = Some(budget);
         relay.socket_budget = Some(socket_budget);
         relay.memory_budget = memory_budget;

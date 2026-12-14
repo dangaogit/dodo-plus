@@ -1,0 +1,4 @@
+# Account file referenced by server.yaml `auth.users_file`.
+# The running server reloads this file. Do not put these accounts in server.yaml.
+users: []
+tokens: []

@@ -94,7 +94,10 @@ fn exact_duplicate_fragment_is_ignored_without_poisoning() {
     assert!(r.push(&first, now).is_none());
     assert!(r.push(&first, now).is_none());
     let joined = r.push(&tail, now).expect("duplicate must not poison slot");
-    assert_eq!(dodo_core::parse_udp_v4(&joined).unwrap().payload, vec![7; 40]);
+    assert_eq!(
+        dodo_core::parse_udp_v4(&joined).unwrap().payload,
+        vec![7; 40]
+    );
     assert_eq!(r.stats().dropped, 0);
     assert_eq!(r.stats().reassembled, 1);
     assert_eq!(r.buffered_bytes(), 0);

@@ -71,9 +71,9 @@ pub use ipv4_tcp::{
 pub use ipv4_udp::{PacketError, UdpV4Packet, build_udp_v4, parse_udp_v4};
 pub use profile::{
     AuthUser, ClientAuthSpec, ClientProfile, Datapath, EchSpec, IssueClientOpts, Profile,
-    ProfileError, ServerAuthSpec, ServerProfile, TlsMode, TlsSpec, VerifyOptions, VerifyReport,
-    client_profile_to_yaml, default_alpn, issue_client_profile, load_profile_path,
-    load_profile_yaml, parse_host_port, verify_pair, verify_profile,
+    ProfileError, ResolvedAuth, ServerAuthSpec, ServerProfile, TlsMode, TlsSpec, UsersFile,
+    VerifyOptions, VerifyReport, client_profile_to_yaml, default_alpn, issue_client_profile,
+    load_profile_path, load_profile_yaml, parse_host_port, verify_pair, verify_profile,
 };
 #[cfg(feature = "quic")]
 pub use quic_limits::apply_quic_speed_limits;

@@ -1704,7 +1704,11 @@ async fn inject_dns_until_match(
         }
         let (ty, reply) = tokio::time::timeout(
             remain,
-            tunnel::read_one_frame_framed(&mut streams.recv, &mut streams.recv_buf, streams.capsules),
+            tunnel::read_one_frame_framed(
+                &mut streams.recv,
+                &mut streams.recv_buf,
+                streams.capsules,
+            ),
         )
         .await
         .map_err(|_| anyhow::anyhow!("tunnel DNS timeout for {name}"))??;
@@ -2779,7 +2783,9 @@ mod trace_target_tests {
             password: Some("super-secret-password".into()),
             tls: dodo_core::TlsSpec {
                 mode: dodo_core::TlsMode::Inline,
-                ca_pem: Some("-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n".into()),
+                ca_pem: Some(
+                    "-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n".into(),
+                ),
                 ..Default::default()
             },
             camouflage: "noop".into(),
@@ -2811,8 +2817,14 @@ mod trace_target_tests {
             None,
             None,
         );
-        assert!(st.password.is_none(), "dev-TLS profile switch must clear password");
-        assert!(st.session_token.is_none(), "dev-TLS profile switch must clear session_token");
+        assert!(
+            st.password.is_none(),
+            "dev-TLS profile switch must clear password"
+        );
+        assert!(
+            st.session_token.is_none(),
+            "dev-TLS profile switch must clear session_token"
+        );
 
         // Also clear when switching to a different production CA / remote.
         let mut st2 = make_test_state();
@@ -2831,8 +2843,14 @@ mod trace_target_tests {
             None,
             None,
         );
-        assert!(st2.password.is_none(), "remote/CA switch must clear prior password");
-        assert!(st2.session_token.is_none(), "remote/CA switch must clear prior token");
+        assert!(
+            st2.password.is_none(),
+            "remote/CA switch must clear prior password"
+        );
+        assert!(
+            st2.session_token.is_none(),
+            "remote/CA switch must clear prior token"
+        );
     }
 
     #[test]

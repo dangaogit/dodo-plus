@@ -750,10 +750,8 @@ mod tests {
             fd_open: 32,
         };
         let limits = dodo_core::capacity::ServerCapacity::default().resolve(&local);
-        let runtime = crate::capacity::ServerRuntime::with_egress(
-            limits,
-            EgressPolicy::server_public_only(),
-        );
+        let runtime =
+            crate::capacity::ServerRuntime::with_egress(limits, EgressPolicy::server_public_only());
 
         let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp_port = tcp_listener.local_addr().unwrap().port();
@@ -789,7 +787,9 @@ mod tests {
                 let StreamKind::Connect(dst) = pending.kind() else {
                     unreachable!()
                 };
-                connect_stream(pending, dst, rt_clone.clone()).await.unwrap();
+                connect_stream(pending, dst, rt_clone.clone())
+                    .await
+                    .unwrap();
             }
         });
         for ip in [
@@ -798,7 +798,11 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 1),
             Ipv4Addr::new(0, 0, 0, 1),
         ] {
-            let port = if ip == Ipv4Addr::LOCALHOST { tcp_port } else { 80 };
+            let port = if ip == Ipv4Addr::LOCALHOST {
+                tcp_port
+            } else {
+                80
+            };
             let err = client
                 .open_stream(StreamKind::Connect(SocketAddrV4::new(ip, port)))
                 .await
@@ -841,10 +845,9 @@ mod tests {
             }
         );
         let (c2, s2) = (c2.unwrap(), s2.unwrap());
-        let (opened, accepted) = timeout(
-            Duration::from_secs(3),
-            async { tokio::join!(c2.open_bi(), s2.accept_bi()) },
-        )
+        let (opened, accepted) = timeout(Duration::from_secs(3), async {
+            tokio::join!(c2.open_bi(), s2.accept_bi())
+        })
         .await
         .expect("c2/s2 open_bi timed out");
         let (mut tsend, _trecv) = opened.unwrap();
@@ -867,7 +870,11 @@ mod tests {
                 src: Ipv4Addr::new(10, 8, 0, 2),
                 dst: ip,
                 src_port: 40001,
-                dst_port: if ip == Ipv4Addr::LOCALHOST { tcp_port } else { 80 },
+                dst_port: if ip == Ipv4Addr::LOCALHOST {
+                    tcp_port
+                } else {
+                    80
+                },
                 seq: 1,
                 ack: 0,
                 flags: TCP_SYN,
@@ -883,7 +890,11 @@ mod tests {
                 src: Ipv4Addr::new(10, 8, 0, 2),
                 dst: ip,
                 src_port: 40002,
-                dst_port: if ip == Ipv4Addr::LOCALHOST { udp_port } else { 80 },
+                dst_port: if ip == Ipv4Addr::LOCALHOST {
+                    udp_port
+                } else {
+                    80
+                },
                 payload: b"ssrf".to_vec(),
             })
             .unwrap();
@@ -933,7 +944,10 @@ mod tests {
         let (c3, s3) = (c3.unwrap(), s3.unwrap());
         let ((mut lsend, _lrecv), (usend, urecv)) = timeout(Duration::from_secs(3), async {
             tokio::try_join!(c3.open_stream(StreamKind::UdpLane), async {
-                s3.accept_pending(StreamKind::Ip).await?.respond(200, None).await
+                s3.accept_pending(StreamKind::Ip)
+                    .await?
+                    .respond(200, None)
+                    .await
             })
         })
         .await
@@ -953,11 +967,18 @@ mod tests {
                 src: Ipv4Addr::new(10, 8, 0, 2),
                 dst: ip,
                 src_port: 40003,
-                dst_port: if ip == Ipv4Addr::LOCALHOST { udp_port } else { 80 },
+                dst_port: if ip == Ipv4Addr::LOCALHOST {
+                    udp_port
+                } else {
+                    80
+                },
                 payload: b"ssrf-group".to_vec(),
             })
             .unwrap();
-            lsend.write_ip_packet(udp_pkt.into(), true, true).await.unwrap();
+            lsend
+                .write_ip_packet(udp_pkt.into(), true, true)
+                .await
+                .unwrap();
         }
         lsend.finish().unwrap();
         timeout(Duration::from_secs(5), lane_task)

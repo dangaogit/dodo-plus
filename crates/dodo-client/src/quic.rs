@@ -439,6 +439,8 @@ mod capacity_tests {
             ca_pem: Some("dummy".into()),
             ..Default::default()
         };
-        assert!(super::ensure_safe_client_tls("203.0.113.1:4433".parse().unwrap(), &inline).is_ok());
+        assert!(
+            super::ensure_safe_client_tls("203.0.113.1:4433".parse().unwrap(), &inline).is_ok()
+        );
     }
 }
