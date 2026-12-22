@@ -12,7 +12,7 @@ VPN / split-routing platform built end-to-end in Rust.
 | Routing product | **IP / domain / GeoIP** split — partial direct, partial egress |
 | Split plane | **Capture** on utun + **Delivery** in `dodo-client` (ADR 0003). Not DNS→`/32` pave |
 | Desktop UI | Native **Rust + `oxiview`** (`.oxi` declarative views + Linear Precision `theme.toml`), communicating directly with `dodo-client` over the Unix control socket |
-| Android / HarmonyOS | Later: native shells + UniFFI/FFI |
+| Android / HarmonyOS | **Android 16+ (API 36)** & **HarmonyOS 7.0+ (via DroiTong / 卓易通)**: Kotlin + Jetpack Compose shell (OpenVPN Connect UX, Stitch UI) + in-process `crates/dodo-mobile` UniFFI (`VpnService` RawL3 + `protect(fd)` + in-TUN virtual DNS) — see [`docs/android-client.md`](docs/android-client.md), [`docs/adr/0010-android-client-architecture.md`](docs/adr/0010-android-client-architecture.md) |
 | **Server deploy** | Production: **AlmaLinux 9 x86_64** and/or **Debian-series**; local CI/dev via **Docker** — see [`docs/deploy-server.md`](docs/deploy-server.md), `./scripts/verify-p3-docker.sh` |
 | Residual cleanup | `--replace` + flock/pidfile; `./scripts/cleanup-dodo-plus.sh`; [`docs/adr/0002-residual-cleanup.md`](docs/adr/0002-residual-cleanup.md) |
 
@@ -20,7 +20,7 @@ VPN / split-routing platform built end-to-end in Rust.
 
 - Inventing a bespoke wire crypto protocol (use QUIC/TLS)
 - Full Network Extension App Store path as MVP (helper/daemon OK first)
-- HarmonyOS client
+- Native HarmonyOS (`ArkTS` / `VpnExtensionAbility`) client (Android APK runs on HarmonyOS 7.0+ via DroiTong container first)
 
 ## Ubiquitous language
 

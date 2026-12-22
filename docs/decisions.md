@@ -7,6 +7,7 @@
 | D1 | Own VPN platform | Yes — QUIC/HTTP/3 + TLS-TCP server + clients |
 | D2 | Stack | Pure Rust workspace (core, transport, bridge, client, server, helper, dns-stub, bench, desktop UI) |
 | D3 | Desktop UI | Native [`oxiview`](https://github.com/oxiview/oxiview) (`.oxi` declarative modules + Linear Precision `theme.toml` in `crates/dodo-ui`), talking directly to `dodo-client`'s Unix control socket |
+| D4 | Android client | Native Kotlin + Jetpack Compose (OpenVPN Connect paradigm, Stitch UI) + in-process `crates/dodo-mobile` UniFFI (`minSdk 36` Android 16+ & HarmonyOS 7.0+ via DroiTong) — [`docs/android-client.md`](android-client.md) |
 
 ## ADRs (in-repo)
 
@@ -21,6 +22,7 @@
 | ADR 0007 | Holding kill-switch across reconnects | Implemented; retains Capture & fails DNS closed while reconnecting | [`docs/adr/0007-kill-switch.md`](adr/0007-kill-switch.md) |
 | ADR 0008 | HTTP semantic transport | HTTP/3 over QUIC default; HTTP/2 over TLS-TCP optional | [`docs/adr/0008-http-semantic-transport.md`](adr/0008-http-semantic-transport.md) · [`docs/transport-protocol.md`](transport-protocol.md) |
 | ADR 0009 | Client-terminated tunnel TCP | Implemented behind negotiated `tcp_connect` (`TcpRelay` + HTTP `CONNECT` splice) | [`docs/adr/0009-client-terminated-tcp.md`](adr/0009-client-terminated-tcp.md) |
+| ADR 0010 | Android client architecture & non-root adaptations | Accepted (`VpnService` RawL3 + `protect(fd)` + in-TUN DNS + `IP_RECVERR` + UniFFI) | [`docs/adr/0010-android-client-architecture.md`](adr/0010-android-client-architecture.md) · [`docs/android-client.md`](android-client.md) |
 
 ## Workspace layout
 
@@ -34,8 +36,9 @@ dodo-plus/
 ├── LICENSE-MIT               # MIT license
 ├── docs/
 │   ├── decisions.md          # this file
+│   ├── android-client.md     # Android 16+ & HarmonyOS 7.0+ (DroiTong) client design
 │   ├── helper-protocol.md    # privileged helper IPC schema
-│   └── adr/                  # Architecture Decision Records (0001–0009)
+│   └── adr/                  # Architecture Decision Records (0001–0010)
 ├── crates/
 │   ├── dodo-core/            # rules + profile + TLS/QUIC + userspace relays
 │   ├── dodo-bridge/          # control-socket, helper IPC, and lifecycle wire types
