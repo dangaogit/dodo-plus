@@ -11,8 +11,8 @@ VPN / split-routing platform built end-to-end in Rust.
 | Language | **Rust** for core (tunnel, routing engine, server) and desktop UI |
 | Routing product | **IP / domain / GeoIP** split — partial direct, partial egress |
 | Split plane | **Capture** on utun + **Delivery** in `dodo-client` (ADR 0003). Not DNS→`/32` pave |
-| Desktop UI | Native **Rust + `oxiview`** (`.oxi` declarative views + Linear Precision `theme.toml`), communicating directly with `dodo-client` over the Unix control socket |
-| Android / HarmonyOS | **Android 16+ (API 36)** & **HarmonyOS 7.0+ (via DroiTong / 卓易通)**: Kotlin + Jetpack Compose shell (OpenVPN Connect UX, Stitch UI) + in-process `crates/dodo-mobile` UniFFI (`VpnService` RawL3 + `protect(fd)` + in-TUN virtual DNS) — see [`docs/android-client.md`](docs/android-client.md), [`docs/adr/0010-android-client-architecture.md`](docs/adr/0010-android-client-architecture.md) |
+| Desktop UI | Native **Rust + `oxiview`** (`.oxi` declarative views + Linear Precision `theme.toml`, governed by [`DESIGN.md`](DESIGN.md)), communicating directly with `dodo-client` over the Unix control socket |
+| Android / HarmonyOS / iOS UI | **Mobile App Design System ([`DESIGN_APP.md`](DESIGN_APP.md), Stitch `projects/13699528872484726557`)**: OpenVPN Connect mobile paradigm; **Android 16+ (API 36)** & **HarmonyOS 7.0+ (via DroiTong / 卓易通)** implemented via Kotlin + Jetpack Compose + in-process `crates/dodo-mobile` UniFFI — see [`docs/android-client.md`](docs/android-client.md), [`docs/adr/0010-android-client-architecture.md`](docs/adr/0010-android-client-architecture.md) |
 | **Server deploy** | Production: **AlmaLinux 9 x86_64** and/or **Debian-series**; local CI/dev via **Docker** — see [`docs/deploy-server.md`](docs/deploy-server.md), `./scripts/verify-p3-docker.sh` |
 | Residual cleanup | `--replace` + flock/pidfile; `./scripts/cleanup-dodo-plus.sh`; [`docs/adr/0002-residual-cleanup.md`](docs/adr/0002-residual-cleanup.md) |
 

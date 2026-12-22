@@ -31,6 +31,13 @@ use crate::quic;
 use crate::tun_pump;
 use crate::tunnel::{self, TunnelStreams};
 
+#[path = "embedded.rs"]
+mod embedded;
+pub(crate) use embedded::TunRelease;
+pub use embedded::{EmbeddedClient, PlatformTun, PlatformTunProvider, TunRequest};
+#[path = "virtual_dns.rs"]
+mod virtual_dns;
+pub use virtual_dns::VirtualDns;
 #[path = "session_lifecycle.rs"]
 mod session_lifecycle;
 use session_lifecycle::{
@@ -77,6 +84,8 @@ pub struct ControlConfig {
 }
 
 pub struct AppState {
+    platform: Option<embedded::Platform>,
+    socket_protector: Option<Arc<dyn dodo_core::SocketProtector>>,
     pub mode: Mode,
     pub connected: bool,
     pub server: Option<SocketAddr>,
@@ -179,6 +188,7 @@ impl AppState {
     fn diagnostic_target(&self) -> Option<crate::network_evidence::Target> {
         let camouflage = dodo_core::camouflage_parse(&self.camouflage);
         Some(crate::network_evidence::Target {
+            protector: self.socket_protector.clone(),
             peer: self.server?,
             tcp_peer: self.tcp_server,
             tls: self.tls.clone(),
@@ -218,6 +228,8 @@ impl AppState {
             .map(|p| p.remote.clone())
             .or_else(|| cfg.server.map(|s| s.to_string()));
         Self {
+            platform: None,
+            socket_protector: None,
             mode: cfg.initial_config.mode,
             connected: false,
             server: cfg.server,
@@ -291,6 +303,9 @@ impl AppState {
     }
 
     fn transport_mode(&self) -> dodo_core::profile::TransportMode {
+        if self.platform.is_some() {
+            return self.transport_override.unwrap_or(self.transport.mode);
+        }
         self.transport_override
             .or_else(|| {
                 crate::persist::load_prefs()
@@ -387,6 +402,12 @@ fn dup_owned_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
 
 /// Drop TUN fd / QUIC session and ask helper to restore netcfg + destroy_tun bookkeeping.
 async fn do_set_mode(state: &SharedState, mode: Mode) -> Result<ControlResponse> {
+    if state.lock().await.platform.is_some() {
+        let mut cfg = state.lock().await.config_doc.clone();
+        cfg.mode = mode;
+        embedded::apply_rules(state, cfg).await?;
+        return Ok(ControlResponse::Ok);
+    }
     {
         let mut st = state.lock().await;
         st.mode = mode;
@@ -530,7 +551,10 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         });
     }
 
-    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+    // The initial bind already verified the socket. Accept queued clients
+    // before the first recovery check can replace an unlinked listener.
+    let period = Duration::from_secs(2);
+    let mut watchdog = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     let mut recovery_failed = false;
 
     loop {
@@ -1336,6 +1360,9 @@ async fn do_load_config(state: &SharedState, path: Option<&str>, yaml: Option<&s
         )
     } else if let Some(y) = yaml.filter(|s| !s.is_empty()) {
         let cfg = dodo_core::parse_config_yaml(y).context("parse config yaml")?;
+        if state.lock().await.platform.is_some() {
+            return embedded::apply_rules(state, cfg).await;
+        }
         // Persist editor applies so rules survive client restart.
         let serialized = serde_yaml::to_string(&cfg).context("serialize rules")?;
         let path = crate::persist::write_rules_yaml(&serialized).context("persist rules.yaml")?;
@@ -1569,6 +1596,14 @@ async fn do_resolve_dns(
     if name.is_empty() {
         anyhow::bail!("empty DNS name");
     }
+    if state.lock().await.platform.is_some() {
+        if let ControlResponse::DnsQueryResult { ips, upstream, .. } =
+            do_dns_query(state, &name).await?
+        {
+            return Ok((name, ips[0].parse()?, upstream));
+        }
+        anyhow::bail!("no answer")
+    }
     if system {
         // Prefer tunnel inject (same path as ICMP probe) when connected — OS UDP via
         // utun is flaky until SNAT/DNS hijack are solid. Fall back to stub / UDP / getaddrinfo.
@@ -1783,17 +1818,21 @@ async fn do_dns_query_inner(state: &SharedState, name: &str) -> Result<ControlRe
         }
     }
 
+    // Independent services and different network generations must never
+    // share an answer from an old path.
+    let epoch = *state.lock().await.dns_epoch.borrow();
+    let key = format!("{:p}/{epoch}/{name}", Arc::as_ptr(state));
     let (waiter, _leader) = {
         let mut inflight = dns_inflight().lock().expect("DNS inflight");
-        if let Some(tx) = inflight.get(&name) {
+        if let Some(tx) = inflight.get(&key) {
             (Some(tx.subscribe()), None)
         } else {
             let (tx, _) = tokio::sync::broadcast::channel(1);
-            inflight.insert(name.clone(), tx.clone());
+            inflight.insert(key.clone(), tx.clone());
             (
                 None,
                 Some(DnsLeader {
-                    name: name.clone(),
+                    name: key.clone(),
                     sender: tx,
                 }),
             )
@@ -1822,7 +1861,7 @@ async fn do_dns_query_inner(state: &SharedState, name: &str) -> Result<ControlRe
     let result = dns_query_uncached(state, &name).await;
     {
         let mut inflight = dns_inflight().lock().expect("DNS inflight");
-        if let Some(tx) = inflight.remove(&name) {
+        if let Some(tx) = inflight.remove(&key) {
             match &result {
                 Ok(hit) => {
                     let _ = tx.send(Ok(hit.clone()));
@@ -1909,29 +1948,58 @@ async fn lookup_a_direct(
         .filter(|sa| *sa != upstream_sa)
         .take(1)
         .collect();
-    let (ip, used) =
-        dns_stub::lookup_a_hedged(upstream_sa, &fb_sa, name, DIRECT_DNS_WAIT, DIRECT_DNS_HEDGE)
-            .await?;
+    let protector = state.lock().await.socket_protector.clone();
+    let (ip, used) = dns_stub::lookup_a_hedged_protected(
+        upstream_sa,
+        &fb_sa,
+        name,
+        DIRECT_DNS_WAIT,
+        DIRECT_DNS_HEDGE,
+        protector.as_deref(),
+    )
+    .await?;
     Ok((ip, format!("direct:{used}")))
 }
 
 async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns> {
     ensure_system_dns(state).await;
-    let (route, connected, pump_up) = {
+    let (route, connected, pump_up, embedded) = {
         let st = state.lock().await;
+        anyhow::ensure!(!st.holding(), "DNS paused while reconnecting");
         let route = dodo_core::resolve_dns_route_with(
             &st.config_doc,
             &st.rules,
             name,
             st.system_dns.as_deref(),
         );
-        (route, st.connected, st.pump.is_some())
+        (
+            route,
+            st.connected,
+            st.pump.is_some(),
+            st.platform.is_some(),
+        )
     };
 
     if route.reject {
         anyhow::bail!("outbound REJECT for {name}");
     }
 
+    {
+        let mut st = state.lock().await;
+        if let Some(ip) = st.platform.as_ref().and_then(|p| p.zone.lookup_a(name)) {
+            let hit = CachedDns {
+                ip,
+                outbound: route.outbound,
+                upstream: "zone".into(),
+                via_tunnel: false,
+                via: "zone".into(),
+                at: Instant::now(),
+            };
+            st.delivery.remember(name, &[ip]);
+            st.dns_cache.insert(name.to_string(), hit.clone());
+            return Ok(hit);
+        }
+    }
     let upstream = route.server.clone();
     let upstream_sa: std::net::SocketAddr = upstream
         .parse()
@@ -1957,7 +2025,9 @@ async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns
     }
 
     let (ip, via) = if route.via_tunnel {
-        if connected && pump_up {
+        if embedded && connected {
+            Box::pin(virtual_dns::lookup_a(state, name, upstream_sa)).await?
+        } else if connected && pump_up {
             // Capture/TUN first (hedged public DNS). Probe-stream fallback is
             // try_lock only so a busy ping/trace cannot queue page DNS.
             let hedge = dns_stub::public_dns_hedge(upstream_sa);
@@ -2161,7 +2231,7 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
                     std::net::IpAddr::V4(ip),
                     remembered.as_deref(),
                     server_peer,
-                    st.delivery.geo.as_deref(),
+                    st.delivery.geo().as_deref(),
                 )
             };
             Ok(ControlResponse::PathTrace {
@@ -2213,7 +2283,7 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
                     std::net::IpAddr::V4(ip),
                     Some(&name),
                     server_peer,
-                    st.delivery.geo.as_deref(),
+                    st.delivery.geo().as_deref(),
                 ))
             } else {
                 None
@@ -2264,7 +2334,7 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
 fn record_dns_hit(st: &mut AppState, name: &str, hit: &CachedDns) {
     let country = st
         .delivery
-        .geo
+        .geo()
         .as_ref()
         .and_then(|g| g.country(std::net::IpAddr::V4(hit.ip)));
     st.dns_log.record(

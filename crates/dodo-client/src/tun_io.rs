@@ -1,10 +1,12 @@
-//! macOS utun packet I/O: 4-byte AF family header + L3 IP payload.
+//! Packet I/O for BSD utun and raw L3 TUN devices.
 //!
 //! Convention (wireguard-go / Apple utun): each read/write is prefixed with a
 //! big-endian `u32` address family — `AF_INET` (2) or `AF_INET6` (30).
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+use tokio::sync::watch;
 
 use thiserror::Error;
 use tokio::io::unix::AsyncFd;
@@ -17,6 +19,32 @@ pub const AF_INET: u32 = 2;
 
 /// BSD / Darwin `AF_INET6` (30, not Linux's 10).
 pub const AF_INET6: u32 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TunFraming {
+    /// macOS / iOS utun: 4-byte big-endian BSD AF_INET / AF_INET6 header.
+    #[default]
+    BsdAfHeader,
+    /// Android VpnService / Linux IFF_TUN | IFF_NO_PI: 0-byte header, raw L3 IP packet.
+    RawL3,
+}
+
+impl TunFraming {
+    fn offset(self) -> usize {
+        match self {
+            Self::BsdAfHeader => AF_HEADER_LEN,
+            Self::RawL3 => 0,
+        }
+    }
+
+    fn validate(self, frame: &[u8]) -> io::Result<()> {
+        match self {
+            Self::BsdAfHeader => strip_af_header(frame).map(|_| ()),
+            Self::RawL3 => af_family_for_l3(frame).map(|_| ()),
+        }
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TunIoError {
@@ -93,6 +121,7 @@ pub const TUN_BATCH_PACKETS: usize = 64;
 /// and packets from a retained TUN whose MTU differs from the current session.
 pub struct TunBatch {
     buffers: Vec<TunReadBuf>,
+    offset: usize,
     lengths: [usize; TUN_BATCH_PACKETS],
     readiness_waits: u64,
 }
@@ -100,6 +129,7 @@ impl Default for TunBatch {
     fn default() -> Self {
         Self {
             buffers: (0..TUN_BATCH_PACKETS).map(|_| TunReadBuf::new()).collect(),
+            offset: 0,
             lengths: [0; TUN_BATCH_PACKETS],
             readiness_waits: 0,
         }
@@ -107,7 +137,7 @@ impl Default for TunBatch {
 }
 impl TunBatch {
     pub fn packet_mut(&mut self, index: usize) -> &mut [u8] {
-        &mut self.buffers[index].raw[AF_HEADER_LEN..self.lengths[index]]
+        &mut self.buffers[index].raw[self.offset..self.lengths[index]]
     }
     /// Cumulative readiness awaits, including stale readiness and cancelled calls.
     pub fn readiness_waits(&self) -> u64 {
@@ -115,19 +145,76 @@ impl TunBatch {
     }
 }
 
-/// Async wrapper around a utun `OwnedFd` using [`AsyncFd`] + `read`/`write` syscalls.
+/// Async wrapper around a TUN `OwnedFd` using [`AsyncFd`] + `read`/`write` syscalls.
 pub struct TunDevice {
+    framing: TunFraming,
+    source: Source,
+}
+enum Source {
+    Fixed(TunFd),
+    Platform(watch::Sender<Option<Arc<TunFd>>>),
+}
+pub(crate) struct TunFd {
     afd: AsyncFd<OwnedFd>,
+    // Field drop order guarantees the platform callback follows close(2), even
+    // when a cancelled packet worker briefly outlives the reader.
+    _release: Option<crate::control_server::TunRelease>,
 }
 
+impl TunFd {
+    pub(crate) fn platform(
+        fd: OwnedFd,
+        release: crate::control_server::TunRelease,
+    ) -> io::Result<Self> {
+        set_nonblocking(&fd)?;
+        Ok(Self {
+            afd: AsyncFd::new(fd)?,
+            _release: Some(release),
+        })
+    }
+}
 impl TunDevice {
+    pub(crate) fn platform() -> Self {
+        Self {
+            framing: TunFraming::RawL3,
+            source: Source::Platform(watch::channel(None).0),
+        }
+    }
+    // H3 allows exactly one DATAGRAM context per connection. Keep the stream
+    // workers alive across route changes and park the reader while VPN is off.
+    pub(crate) fn switch(&self, fd: Option<TunFd>) {
+        let Source::Platform(tx) = &self.source else {
+            unreachable!()
+        };
+        tx.send_replace(fd.map(Arc::new));
+    }
+    pub async fn read_batch(&self, batch: &mut TunBatch) -> io::Result<usize> {
+        match &self.source {
+            Source::Fixed(fd) => self.drain(&fd.afd, batch).await,
+            Source::Platform(tx) => {
+                let mut rx = tx.subscribe();
+                loop {
+                    let current = rx.borrow_and_update().clone();
+                    if let Some(fd) = current {
+                        tokio::select! {
+                            biased;
+                            _ = rx.changed() => continue,
+                            result = self.drain(&fd.afd, batch) => return result,
+                        }
+                    } else {
+                        let _ = rx.changed().await;
+                    }
+                }
+            }
+        }
+    }
     /// Drain one readiness notification, stopping at EAGAIN or 64 packets.
     /// No await occurs after consuming a packet, so select cancellation cannot
     /// discard a partially collected batch.
-    pub async fn read_batch(&self, batch: &mut TunBatch) -> io::Result<usize> {
+    async fn drain(&self, afd: &AsyncFd<OwnedFd>, batch: &mut TunBatch) -> io::Result<usize> {
         loop {
             batch.readiness_waits += 1;
-            let mut guard = self.afd.readable().await?;
+            let mut guard = afd.readable().await?;
             let mut count = 0;
             while count < TUN_BATCH_PACKETS {
                 let raw = &mut batch.buffers[count].raw;
@@ -142,20 +229,14 @@ impl TunDevice {
                     }
                 }) {
                     Ok(Ok(0)) => {
-                        if unsafe { libc::fcntl(self.afd.get_ref().as_raw_fd(), libc::F_GETFD) } < 0
-                        {
+                        if unsafe { libc::fcntl(afd.get_ref().as_raw_fd(), libc::F_GETFD) } < 0 {
                             return Err(io::Error::last_os_error());
                         }
                         guard.clear_ready();
                         break;
                     }
-                    Ok(Ok(n)) if n < AF_HEADER_LEN => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            TunIoError::TruncatedHeader,
-                        ));
-                    }
                     Ok(Ok(n)) => {
+                        self.framing.validate(&raw[..n])?;
                         batch.lengths[count] = n;
                         count += 1;
                     }
@@ -164,23 +245,40 @@ impl TunDevice {
                 }
             }
             if count > 0 {
+                batch.offset = self.framing.offset();
                 return Ok(count);
             }
             tokio::task::yield_now().await;
         }
     }
     pub fn new(fd: OwnedFd) -> io::Result<Self> {
+        Self::new_with_framing(fd, TunFraming::default())
+    }
+
+    pub fn new_with_framing(fd: OwnedFd, framing: TunFraming) -> io::Result<Self> {
         set_nonblocking(&fd)?;
         Ok(Self {
-            afd: AsyncFd::new(fd)?,
+            framing,
+            source: Source::Fixed(TunFd {
+                afd: AsyncFd::new(fd)?,
+                _release: None,
+            }),
         })
+    }
+
+    pub fn framing(&self) -> TunFraming {
+        self.framing
     }
 
     /// Read one frame directly into reusable storage and return its mutable L3 slice.
     pub async fn read_l3_into<'a>(&self, buf: &'a mut TunReadBuf) -> io::Result<&'a mut [u8]> {
+        let Source::Fixed(fd) = &self.source else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let afd = &fd.afd;
         let raw = &mut buf.raw;
         loop {
-            let mut guard = self.afd.readable().await?;
+            let mut guard = afd.readable().await?;
             match guard.try_io(|inner| {
                 let n =
                     unsafe { libc::read(inner.as_raw_fd(), raw.as_mut_ptr().cast(), raw.len()) };
@@ -194,7 +292,7 @@ impl TunDevice {
                     // utun is a kernel control socket, not a stream. A 0-byte read is
                     // not a reliable EOF — treating it as fatal closed the only client
                     // FD, destroyed the iface, and broke global routes / throughput.
-                    let raw = self.afd.get_ref().as_raw_fd();
+                    let raw = afd.get_ref().as_raw_fd();
                     if unsafe { libc::fcntl(raw, libc::F_GETFD) } < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -203,13 +301,8 @@ impl TunDevice {
                     continue;
                 }
                 Ok(Ok(n)) => {
-                    if n < AF_HEADER_LEN {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            TunIoError::TruncatedHeader,
-                        ));
-                    }
-                    return Ok(&mut raw[AF_HEADER_LEN..n]);
+                    self.framing.validate(&raw[..n])?;
+                    return Ok(&mut raw[self.framing.offset()..n]);
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(_would_block) => continue,
@@ -217,38 +310,58 @@ impl TunDevice {
         }
     }
 
-    /// Write the AF header and L3 payload as one datagram, without copying either.
+    /// Write one datagram without copying the L3 payload.
     pub async fn write_l3(&self, l3: &[u8]) -> io::Result<()> {
+        match &self.source {
+            Source::Fixed(fd) => self.write_fd(&fd.afd, l3).await,
+            Source::Platform(tx) => {
+                let mut rx = tx.subscribe();
+                let Some(fd) = rx.borrow_and_update().clone() else {
+                    return Ok(());
+                };
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => Ok(()),
+                    result = self.write_fd(&fd.afd, l3) => result,
+                }
+            }
+        }
+    }
+    async fn write_fd(&self, afd: &AsyncFd<OwnedFd>, l3: &[u8]) -> io::Result<()> {
         let header = af_family_for_l3(l3)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
             .to_be_bytes();
         loop {
-            let mut guard = self.afd.writable().await?;
+            let mut guard = afd.writable().await?;
             match guard.try_io(|inner| {
                 // Keep raw pointers inside the synchronous syscall closure so the
                 // future remains Send. Both slices stay alive through writev.
-                let iov = [
-                    libc::iovec {
-                        iov_base: header.as_ptr().cast_mut().cast(),
-                        iov_len: header.len(),
-                    },
-                    libc::iovec {
-                        iov_base: l3.as_ptr().cast_mut().cast(),
-                        iov_len: l3.len(),
-                    },
-                ];
-                let n = unsafe { libc::writev(inner.as_raw_fd(), iov.as_ptr(), 2) };
+                let n = if self.framing == TunFraming::RawL3 {
+                    unsafe { libc::write(inner.as_raw_fd(), l3.as_ptr().cast(), l3.len()) }
+                } else {
+                    let iov = [
+                        libc::iovec {
+                            iov_base: header.as_ptr().cast_mut().cast(),
+                            iov_len: header.len(),
+                        },
+                        libc::iovec {
+                            iov_base: l3.as_ptr().cast_mut().cast(),
+                            iov_len: l3.len(),
+                        },
+                    ];
+                    unsafe { libc::writev(inner.as_raw_fd(), iov.as_ptr(), 2) }
+                };
                 if n < 0 {
                     Err(io::Error::last_os_error())
                 } else {
                     Ok(n as usize)
                 }
             }) {
-                Ok(Ok(n)) if n == header.len() + l3.len() => return Ok(()),
+                Ok(Ok(n)) if n == self.framing.offset() + l3.len() => return Ok(()),
                 Ok(Ok(_)) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
-                        "short utun datagram write",
+                        "short TUN datagram write",
                     ));
                 }
                 Ok(Err(e)) => return Err(e),
@@ -261,6 +374,46 @@ impl TunDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn raw_l3_reads_and_writes_in_place() {
+        let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let tun = TunDevice::new_with_framing(fd.into(), TunFraming::RawL3).unwrap();
+        assert_eq!(tun.framing(), TunFraming::RawL3);
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = TunReadBuf::new();
+        let start = buf.raw.as_ptr();
+        for frame in [[0x45, 1, 2], [0x60, 3, 4]] {
+            peer.send(&frame).unwrap();
+            let packet = tun.read_l3_into(&mut buf).await.unwrap();
+            assert_eq!(packet, frame);
+            assert_eq!(packet.as_ptr(), start);
+            packet[1] = 9;
+            tun.write_l3(packet).await.unwrap();
+            assert_eq!(buf.raw[1], 9);
+            let mut raw = [0; 16];
+            let n = peer.recv(&mut raw).unwrap();
+            assert_eq!(&raw[..n], &[frame[0], 9, frame[2]]);
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_l3_rejects_bad_versions() {
+        let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let tun = TunDevice::new_with_framing(fd.into(), TunFraming::RawL3).unwrap();
+        peer.send(&[0x50]).unwrap();
+        peer.send(&[0x50]).unwrap();
+        for err in [
+            tun.read_l3_into(&mut TunReadBuf::new()).await.unwrap_err(),
+            tun.read_batch(&mut TunBatch::default()).await.unwrap_err(),
+            tun.write_l3(&[0x50]).await.unwrap_err(),
+        ] {
+            assert_eq!(
+                err.get_ref().unwrap().downcast_ref::<TunIoError>(),
+                Some(&TunIoError::UnsupportedVersion(5))
+            );
+        }
+    }
 
     #[tokio::test]
     async fn read_l3_into_strips_af_header_without_copy() {

@@ -1,0 +1,7 @@
+.gradle/
+.kotlin/
+local.properties
+**/build/
+!data/
+app/src/main/java/app/dodoplus/ffi/dodo_mobile.kt
+app/src/main/jniLibs/

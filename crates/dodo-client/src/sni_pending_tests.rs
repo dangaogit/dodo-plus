@@ -73,6 +73,7 @@ async fn pending_sni_selects_only_one_exit_and_forwards_the_complete_hello() {
             assert!(handle.should_peek_sni(&syn));
             let route = Route {
                 real: crate::delivery::SniRoute {
+                    protector: None,
                     delivery: handle,
                     tunnel: Default::default(),
                     ifindex: Some(1),

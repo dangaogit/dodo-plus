@@ -81,6 +81,7 @@ impl Drop for Endpoint {
 }
 
 pub struct DirectUdp {
+    protector: Option<Arc<dyn dodo_core::SocketProtector>>,
     ifindex: u32,
     endpoints: HashMap<SocketAddrV4, Endpoint>,
     receivers: JoinSet<()>,
@@ -96,6 +97,7 @@ impl DirectUdp {
     pub fn new(ifindex: u32, replies: mpsc::Sender<Vec<u8>>) -> Self {
         Self {
             ifindex,
+            protector: None,
             endpoints: HashMap::new(),
             receivers: JoinSet::new(),
             replies,
@@ -107,6 +109,15 @@ impl DirectUdp {
         }
     }
 
+    pub fn protected(
+        protector: Arc<dyn dodo_core::SocketProtector>,
+        replies: mpsc::Sender<Vec<u8>>,
+    ) -> Self {
+        Self {
+            protector: Some(protector),
+            ..Self::new(0, replies)
+        }
+    }
     pub fn with_shared_socket_budget(mut self, budget: Arc<Semaphore>) -> Self {
         self.socket_budget = Some(budget);
         self
@@ -152,7 +163,15 @@ impl DirectUdp {
                 .transpose()?;
             // Never fall back to an unbound socket: split-default would recapture it.
             let socket = Arc::new(BoundSocket {
-                socket: crate::direct_bind::bound_udp_socket(self.ifindex)?,
+                socket: if let Some(p) = &self.protector {
+                    use std::os::fd::AsRawFd;
+                    let raw = std::net::UdpSocket::bind("0.0.0.0:0")?;
+                    p.protect(raw.as_raw_fd())?;
+                    raw.set_nonblocking(true)?;
+                    tokio::net::UdpSocket::from_std(raw)?
+                } else {
+                    crate::direct_bind::bound_udp_socket(self.ifindex)?
+                },
                 _local: local,
                 _shared: shared,
             });

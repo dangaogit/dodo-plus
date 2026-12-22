@@ -13,6 +13,14 @@ pub async fn lookup_a(stub: SocketAddr, name: &str) -> Result<Ipv4Addr> {
 
 /// UDP A query to `resolver` (e.g. `1.1.1.1:53`). Under global mode this rides the TUN.
 pub async fn lookup_a_at(resolver: SocketAddr, name: &str, wait: Duration) -> Result<Ipv4Addr> {
+    lookup_protected(resolver, name, wait, None).await
+}
+async fn lookup_protected(
+    resolver: SocketAddr,
+    name: &str,
+    wait: Duration,
+    protector: Option<&dyn dodo_core::SocketProtector>,
+) -> Result<Ipv4Addr> {
     let name = normalize_qname(name)?;
     let id = fresh_dns_id();
     let q = build_a_query_with_id(&name, id)?;
@@ -26,6 +34,10 @@ pub async fn lookup_a_at(resolver: SocketAddr, name: &str, wait: Duration) -> Re
     let sock = UdpSocket::bind(bind)
         .await
         .with_context(|| format!("bind dns client ({bind})"))?;
+    if let Some(p) = protector {
+        use std::os::fd::AsRawFd;
+        p.protect(sock.as_raw_fd())?;
+    }
     sock.send_to(&q, resolver)
         .await
         .with_context(|| format!("send DNS query to {resolver}"))?;
@@ -85,19 +97,29 @@ pub async fn lookup_a_hedged(
     wait: Duration,
     hedge: Duration,
 ) -> Result<(Ipv4Addr, SocketAddr)> {
+    lookup_a_hedged_protected(primary, fallbacks, name, wait, hedge, None).await
+}
+pub async fn lookup_a_hedged_protected(
+    primary: SocketAddr,
+    fallbacks: &[SocketAddr],
+    name: &str,
+    wait: Duration,
+    hedge: Duration,
+    protector: Option<&dyn dodo_core::SocketProtector>,
+) -> Result<(Ipv4Addr, SocketAddr)> {
     if fallbacks.is_empty() || hedge.is_zero() {
-        return lookup_a_at(primary, name, wait)
+        return lookup_protected(primary, name, wait, protector)
             .await
             .map(|ip| (ip, primary));
     }
-    let primary_fut = lookup_a_at(primary, name, wait);
+    let primary_fut = lookup_protected(primary, name, wait, protector);
     tokio::pin!(primary_fut);
     tokio::select! {
         r = &mut primary_fut => return r.map(|ip| (ip, primary)),
         _ = tokio::time::sleep(hedge) => {}
     }
     let fb = fallbacks[0];
-    let fb_fut = lookup_a_at(fb, name, wait);
+    let fb_fut = lookup_protected(fb, name, wait, protector);
     tokio::pin!(fb_fut);
     tokio::select! {
         r = &mut primary_fut => match r {

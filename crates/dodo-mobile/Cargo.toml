@@ -1,0 +1,27 @@
+[package]
+name = "dodo-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dodo-client = { path = "../dodo-client" }
+dodo-core.workspace = true
+anyhow.workspace = true
+ipnet.workspace = true
+dodo-bridge.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uniffi.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+uniffi = { workspace = true, features = ["cli", "cargo-metadata"] }
+
+[dev-dependencies]
+dodo-server = { path = "../dodo-server" }
+tempfile = "3"

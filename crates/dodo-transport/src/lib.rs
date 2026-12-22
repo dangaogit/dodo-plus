@@ -10,6 +10,7 @@ pub use h3::{H3DatagramStats, accept_h3, connect_h3};
 use std::{
     fmt,
     net::{SocketAddr, SocketAddrV4},
+    os::fd::AsRawFd,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1063,8 +1064,28 @@ pub async fn dial_h2(
     tls: Arc<rustls::ClientConfig>,
     limits: Limits,
 ) -> Result<Connection> {
+    dial_h2_with_protector(peer, server_name, tls, limits, None).await
+}
+
+/// Protect the physical socket before any TCP, TLS or HTTP/2 traffic.
+pub async fn dial_h2_with_protector(
+    peer: SocketAddr,
+    server_name: &str,
+    tls: Arc<rustls::ClientConfig>,
+    limits: Limits,
+    protector: Option<&dyn dodo_core::SocketProtector>,
+) -> Result<Connection> {
     limits.validate()?;
-    let stream = tokio::net::TcpStream::connect(peer).await?;
+    let socket = match peer {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    if let Some(protector) = protector {
+        protector.protect(socket.as_raw_fd())?;
+        #[cfg(target_os = "android")]
+        tracing::debug!("H2 socket protected before connect");
+    }
+    let stream = socket.connect(peer).await?;
     stream.set_nodelay(true)?;
     let name = rustls::pki_types::ServerName::try_from(server_name.to_owned())?;
     let tls = tokio_rustls::TlsConnector::from(tls)
@@ -1755,7 +1776,7 @@ mod tests {
         client.close(0u32.into(), b"done");
         worker.await.unwrap();
     }
-    async fn pair(limits: Limits) -> (Connection, Connection) {
+    fn pair_tls() -> (rustls::ClientConfig, rustls::ServerConfig) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cert = dodo_core::quic_tls::generate_dev_cert("localhost").unwrap();
         let mut roots = rustls::RootCertStore::empty();
@@ -1771,6 +1792,11 @@ mod tests {
                 .with_root_certificates(roots)
                 .with_no_client_auth();
         client.alpn_protocols = vec![b"h2".to_vec()];
+        (client, server)
+    }
+
+    async fn pair(limits: Limits) -> (Connection, Connection) {
+        let (client, server) = pair_tls();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (c, s) = tokio::join!(
@@ -1778,6 +1804,88 @@ mod tests {
             async { accept_h2(listener.accept().await.unwrap().0, Arc::new(server), limits).await }
         );
         (c.unwrap(), s.unwrap())
+    }
+
+    #[derive(Default)]
+    struct TestProtector {
+        calls: AtomicUsize,
+        deny: bool,
+    }
+
+    impl dodo_core::SocketProtector for TestProtector {
+        fn protect(&self, fd: std::os::fd::RawFd) -> std::io::Result<()> {
+            // The dialer owns the socket throughout this synchronous callback.
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            let socket = socket2::SockRef::from(&fd);
+            assert_eq!(
+                socket.peer_addr().unwrap_err().kind(),
+                std::io::ErrorKind::NotConnected
+            );
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.deny {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_protects_before_connect_and_completes_handshake() {
+        let (client, server) = pair_tls();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let protector = TestProtector::default();
+        let limits = Limits::default();
+        let dial = dial_h2_with_protector(
+            addr,
+            "localhost",
+            Arc::new(client),
+            limits,
+            Some(&protector),
+        );
+        let accept = async {
+            let (stream, _) = listener.accept().await?;
+            assert_eq!(protector.calls.load(Ordering::Relaxed), 1);
+            accept_h2(stream, Arc::new(server), limits).await
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(dial, accept)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(protector.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn h2_protection_failure_aborts_before_tcp_connect() {
+        let (client, _) = pair_tls();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let protector = TestProtector {
+            deny: true,
+            ..Default::default()
+        };
+        let dial = dial_h2_with_protector(
+            listener.local_addr().unwrap(),
+            "localhost",
+            Arc::new(client),
+            Limits::default(),
+            Some(&protector),
+        );
+        let error = tokio::time::timeout(Duration::from_secs(1), dial)
+            .await
+            .unwrap()
+            .expect_err("dial rejected");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(protector.calls.load(Ordering::Relaxed), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2026,7 +2134,10 @@ mod tests {
             let (resp_fut, _) = ready.send_request(req, true).unwrap();
             assert!(resp_fut.await.is_err());
             let driver_res = (&mut err_rx).await.unwrap();
-            assert!(driver_res.is_ok(), "expected clean NO_ERROR: {driver_res:?}");
+            assert!(
+                driver_res.is_ok(),
+                "expected clean NO_ERROR: {driver_res:?}"
+            );
             drop(server);
         })
         .await
@@ -2050,16 +2161,11 @@ mod tests {
         let _ = (client, server, big);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (raw_c, raw_s) = tokio::join!(
-            tokio::net::TcpStream::connect(addr),
-            listener.accept()
-        );
+        let (raw_c, raw_s) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         let raw_c = raw_c.unwrap();
         let (raw_s, _) = raw_s.unwrap();
-        let (c_res, h2_s) = tokio::join!(
-            h2::client::handshake(raw_c),
-            h2::server::handshake(raw_s),
-        );
+        let (c_res, h2_s) =
+            tokio::join!(h2::client::handshake(raw_c), h2::server::handshake(raw_s),);
         let (_send_req, h2_c) = c_res.unwrap();
         let mut h2_s = h2_s.unwrap();
         h2_s.abrupt_shutdown_with_debug_data(h2::Reason::NO_ERROR, Bytes::from(vec![b'X'; 4096]));
@@ -2072,7 +2178,11 @@ mod tests {
         let _ = done_tx.send(());
         assert_eq!(err.debug_data().unwrap().len(), 256);
         let reason = driver_result(Err(err)).unwrap();
-        assert!(reason.message.contains("..(+192 bytes)"), "{}", reason.message);
+        assert!(
+            reason.message.contains("..(+192 bytes)"),
+            "{}",
+            reason.message
+        );
         assert!(reason.message.len() < 256, "{}", reason.message);
         server_drive.await.unwrap();
     }
@@ -2083,17 +2193,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let (raw_c, raw_s) = tokio::join!(
-                tokio::net::TcpStream::connect(addr),
-                listener.accept()
-            );
+            let (raw_c, raw_s) =
+                tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
             let mut raw_c = raw_c.unwrap();
             let (raw_s, _) = raw_s.unwrap();
             let (flood_tx, flood_rx) = tokio::sync::oneshot::channel::<()>();
             let client_task = tokio::spawn(async move {
                 // Client preface + empty SETTINGS frame.
                 raw_c
-                    .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+                    .write_all(
+                        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+                    )
                     .await
                     .unwrap();
                 let headers_frame = |stream_id: u32, flags: u8| -> Vec<u8> {

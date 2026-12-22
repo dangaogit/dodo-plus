@@ -1679,9 +1679,9 @@ mod tests {
         let mut peers = Vec::new();
         let mut mapping = None;
         for n in 0..256u32 {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let ip = Ipv4Addr::from(0x7f010001 + n);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let ip = {
                 let _ = n;
                 Ipv4Addr::LOCALHOST
@@ -1700,7 +1700,7 @@ mod tests {
         }
         assert_eq!(nat.flow_count().await, 1);
         assert_eq!(budget.available_permits(), 0);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let extra = UdpSocket::bind("127.2.0.1:0").await.unwrap();
             nat.handle_ip(&request(&extra, 40001, b"extra"))
@@ -1757,9 +1757,9 @@ mod tests {
     #[tokio::test]
     async fn same_source_port_to_two_peers_shares_one_socket() {
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let second = UdpSocket::bind("127.0.0.2:0").await.unwrap();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let budget = Arc::new(Semaphore::new(2));
         let (tx, mut rx) = mpsc::channel(4);
@@ -2010,7 +2010,7 @@ mod tests {
             .await
         );
         assert!(rx.try_recv().is_err());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let outsider = UdpSocket::bind("127.0.0.2:0").await.unwrap();
             outsider.send_to(b"unsolicited", mapped).await.unwrap();

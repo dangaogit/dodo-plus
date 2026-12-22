@@ -25,6 +25,15 @@ async fn teardown_session_locked(state: &SharedState) {
             warn!("tun pump join timed out during teardown");
         }
     }
+    let released = state
+        .lock()
+        .await
+        .platform
+        .as_mut()
+        .and_then(|p| p.released.take());
+    if let Some(done) = released {
+        let _ = done.await;
+    }
     if no_helper {
         return;
     }
@@ -64,7 +73,7 @@ async fn retire_transport_locked(state: &SharedState) {
     teardown_session_locked(state).await;
 }
 
-fn watch_capture(state: SharedState, capture: tun_pump::PumpSession) {
+pub(super) fn watch_capture(state: SharedState, capture: tun_pump::PumpSession) {
     let slot = capture.slot.clone();
     let mut stopped = capture.stopped.clone();
     // The monitor must not retain the TUN while waiting for the lifecycle lock.
@@ -101,6 +110,9 @@ fn watch_capture(state: SharedState, capture: tun_pump::PumpSession) {
 }
 
 pub(super) async fn sync_global_routes(state: &SharedState) -> Result<()> {
+    if state.lock().await.platform.is_some() {
+        return Ok(());
+    }
     let (want, have, helper, no_helper, tun, server, gateway, direct_cidrs, tunnel_cidrs, ipv6) = {
         let st = state.lock().await;
         let want = delivery::want_capture(
@@ -323,8 +335,15 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
     };
 
     // Each QUIC stage has its own 8s budget so a slow handshake does not steal ping/auth time.
+    let protector = state.lock().await.socket_protector.clone();
     let dial_started = Instant::now();
-    let mut capacity = crate::persist::load_prefs().capacity;
+    let mut capacity = state
+        .lock()
+        .await
+        .platform
+        .as_ref()
+        .map(|p| p.capacity.clone())
+        .unwrap_or_else(|| crate::persist::load_prefs().capacity);
     if capacity.stream_window_kib.is_none() && std::env::var_os("DODO_QUIC_STREAM_WINDOW").is_some()
     {
         capacity.stream_window_kib =
@@ -377,7 +396,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                 .as_deref()
                 .or_else(|| camouflage.sni_hint())
                 .unwrap_or("localhost");
-            let conn = dodo_transport::dial_h2(
+            let conn = dodo_transport::dial_h2_with_protector(
                 server,
                 name,
                 dodo_transport::client_tls(&tls)?,
@@ -389,6 +408,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                         initial_limits.connection_window_bytes,
                     ),
                 },
+                protector.as_deref(),
             )
             .await?;
             return Ok((None, conn));
@@ -402,6 +422,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
             sni.as_deref(),
             Some(&initial_limits),
             quic_protocol,
+            protector.as_deref(),
         )
         .await?;
         Ok((Some(endpoint), conn))
@@ -536,6 +557,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                         ),
                     },
                     capacity_limits.tcp_channels,
+                    protector.clone(),
                 ),
             )
             .await?
@@ -572,7 +594,10 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
     info!(%server, elapsed_ms = dial_started.elapsed().as_millis() as u64, "connect verified via PING/PONG + tunnel stream");
 
     let mock_pair = state.lock().await.tun_mock_pair.clone();
-    let (tun_name, tun_fd) = if retained_capture {
+    let platform = state.lock().await.platform.is_some();
+    let (tun_name, tun_fd) = if platform {
+        (state.lock().await.tun_name.clone(), None)
+    } else if retained_capture {
         let st = state.lock().await;
         (
             st.tun_name.clone(),
@@ -654,7 +679,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
     };
     let spawn_pump =
         !no_tun_pump && !tunnel::should_skip_tun_pump(tun_name.as_deref()) && tun_fd.is_some();
-    if !spawn_pump {
+    if !spawn_pump && !platform {
         info!(
             tun_name = ?tun_name,
             no_tun_pump,
@@ -663,7 +688,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
     }
 
     // When pumping real utun, open a second bi-stream so debug_* probes still work.
-    let probe_streams = if spawn_pump {
+    let probe_streams = if spawn_pump || platform {
         info!(stage = "open_probe_stream", "[DODO-DIAG] connect stage");
         Some(
             quic::await_stage("open_probe_tunnel", server, tunnel::open_tunnel(&conn))
@@ -739,7 +764,6 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         st.route_dest = route_dest;
         st.connected = true;
         st.want_connected = true;
-        st.session_was_up = true;
         st.last_dns_diagnostic = None;
         if let Some(peer) = st
             .server
@@ -756,9 +780,15 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         }
         st.health.flow_cache_evictions = st.delivery.flow_cache_evictions.clone();
         st.health.classify_no_domain = st.delivery.classify_no_domain.clone();
-        if spawn_pump {
+        if platform {
+            st.tunnel = probe_streams;
+            embedded::install(state, &mut st, tunnel_streams, tcp_connect, udp_datagram)?;
+        } else if spawn_pump {
             let fd = tun_fd.expect("spawn_pump requires tun_fd");
             let opts = tun_pump::PumpOpts {
+                tun_framing: Default::default(),
+                socket_protector: None,
+                virtual_dns: None,
                 traffic: st.traffic.clone(),
                 health: st.health.clone(),
                 delivery: st.delivery.clone(),
@@ -790,6 +820,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
             st.tunnel = Some(tunnel_streams);
             st.tun_fd = tun_fd;
         }
+        st.session_was_up = true;
         (st.session_gen, st.health.clone(), st.traffic.clone())
     };
 
@@ -1048,6 +1079,9 @@ impl AppState {
             h
         });
         self.pump_session = None;
+        if let Some(p) = &mut self.platform {
+            p.forget_tun();
+        }
         self.tun_fd = None;
         self.tun_name = None;
         self.dns_ifaces = None;
@@ -1062,7 +1096,10 @@ impl AppState {
         self.kill_switch
             && self.want_connected
             && self.session_was_up
-            && self.tun_fd.is_some()
+            && (self.tun_fd.is_some()
+                || (self.platform.is_some()
+                    && self.tun_name.is_some()
+                    && self.pump_session.is_some()))
             && self.pump.as_ref().is_none_or(|task| !task.is_finished())
     }
 
@@ -1071,6 +1108,9 @@ impl AppState {
     }
 
     pub(super) fn clear_transport(&mut self) {
+        if let Some(p) = &mut self.platform {
+            p.parked = None;
+        }
         self.dns_epoch
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         if let Some(conn) = self.connection.as_ref() {

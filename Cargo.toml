@@ -8,6 +8,7 @@ members = [
     "crates/dodo-bridge",
     "crates/dodo-server",
     "crates/dodo-client",
+    "crates/dodo-mobile",
     "crates/dodo-helper",
     "crates/dodo-dns-stub",
     "crates/dodo-ui",
@@ -31,6 +32,7 @@ repository = "https://github.com/dangaogit/dodo-plus"
 authors = ["The dodo-plus Authors"]
 
 [workspace.dependencies]
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
 dodo-transport = { path = "crates/dodo-transport" }
 h2 = "0.4"
 h3 = "=0.0.8"

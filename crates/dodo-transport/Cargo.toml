@@ -22,7 +22,7 @@ socket2 = { version = "0.6", features = ["all"] }
 tokio.workspace = true
 tokio-rustls.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 tracing.workspace = true
 
 [dev-dependencies]

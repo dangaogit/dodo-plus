@@ -36,7 +36,9 @@ pub fn is_emfile(err: &io::Error) -> bool {
 }
 
 pub fn process_fd_snapshot() -> FdSnapshot {
-    let (soft_limit, hard_limit) = rlimit_nofile();
+    let (soft_limit, hard_limit) = rlimit_nofile()
+        .map(|lim| (lim.rlim_cur as u64, lim.rlim_max as u64))
+        .unwrap_or_default();
     FdSnapshot {
         open: open_fd_count(),
         soft_limit,
@@ -75,20 +77,20 @@ pub fn prometheus_fd_metrics() -> String {
     out
 }
 
-fn rlimit_nofile() -> (u64, u64) {
+pub(crate) fn rlimit_nofile() -> io::Result<libc::rlimit> {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
     if rc != 0 {
-        return (0, 0);
+        return Err(io::Error::last_os_error());
     }
-    (lim.rlim_cur as u64, lim.rlim_max as u64)
+    Ok(lim)
 }
 
 fn open_fd_count() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         count_dir_fds("/proc/self/fd")
     }
@@ -96,7 +98,7 @@ fn open_fd_count() -> Option<u64> {
     {
         count_dir_fds("/dev/fd")
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     {
         None
     }

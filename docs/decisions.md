@@ -6,8 +6,8 @@
 |----|-------|---------|
 | D1 | Own VPN platform | Yes — QUIC/HTTP/3 + TLS-TCP server + clients |
 | D2 | Stack | Pure Rust workspace (core, transport, bridge, client, server, helper, dns-stub, bench, desktop UI) |
-| D3 | Desktop UI | Native [`oxiview`](https://github.com/oxiview/oxiview) (`.oxi` declarative modules + Linear Precision `theme.toml` in `crates/dodo-ui`), talking directly to `dodo-client`'s Unix control socket |
-| D4 | Android client | Native Kotlin + Jetpack Compose (OpenVPN Connect paradigm, Stitch UI) + in-process `crates/dodo-mobile` UniFFI (`minSdk 36` Android 16+ & HarmonyOS 7.0+ via DroiTong) — [`docs/android-client.md`](android-client.md) |
+| D3 | Desktop UI | Native [`oxiview`](https://github.com/oxiview/oxiview) (`.oxi` declarative modules + Linear Precision `theme.toml` in `crates/dodo-ui`, governed by [`DESIGN.md`](../DESIGN.md)), talking directly to `dodo-client`'s Unix control socket |
+| D4 | Mobile App UI & Android client | Mobile UI governed by [`DESIGN_APP.md`](../DESIGN_APP.md) (OpenVPN Connect paradigm, Stitch `projects/13699528872484726557`, shared across Android/iOS/mobile); Android 16+ (`minSdk 36`) & HarmonyOS 7.0+ (DroiTong) via Jetpack Compose + `crates/dodo-mobile` UniFFI — [`docs/android-client.md`](android-client.md) |
 
 ## ADRs (in-repo)
 
@@ -30,8 +30,10 @@
 dodo-plus/
 ├── README.md                 # English guide & source build instructions
 ├── README_ZH.md              # Simplified Chinese guide & source build instructions
+├── AGENTS.md                 # Agent routing rules (DESIGN.md vs DESIGN_APP.md) & invariants
 ├── CONTEXT.md                # Domain context & ubiquitous language
-├── DESIGN.md                 # Linear Precision UI specification (oxiview)
+├── DESIGN.md                 # Desktop-only Linear Precision UI specification (oxiview)
+├── DESIGN_APP.md             # Mobile-only App UI specification (Android / iOS / Stitch)
 ├── LICENSE-APACHE            # Apache-2.0 license
 ├── LICENSE-MIT               # MIT license
 ├── docs/
@@ -44,7 +46,8 @@ dodo-plus/
 │   ├── dodo-bridge/          # control-socket, helper IPC, and lifecycle wire types
 │   ├── dodo-transport/       # HTTP/3 (QUIC) and HTTP/2 (TLS-TCP) transport framing
 │   ├── dodo-server/          # tunnel server binary
-│   ├── dodo-client/          # client runtime daemon + Unix control socket
+│   ├── dodo-client/          # client runtime daemon + Unix control socket + embedded mobile pump
+│   ├── dodo-mobile/          # UniFFI cdylib/rlib bridging mobile shells to embedded client
 │   ├── dodo-helper/          # privileged TUN / route / DNS helper
 │   ├── dodo-dns-stub/        # local Fake-IP & outbound-aware DNS stub
 │   ├── dodo-ui/              # native oxiview (.oxi) desktop UI (`dodo-plus`)

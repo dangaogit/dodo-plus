@@ -43,6 +43,7 @@ pub async fn connect(
     tls: Arc<rustls::ClientConfig>,
     limits: Limits,
     count: u32,
+    protector: Option<Arc<dyn dodo_core::SocketProtector>>,
 ) -> Result<Connection> {
     let mut building = Building(vec![control.clone()]);
     let (mut send, mut recv) = control.open_stream(StreamKind::Pool).await?;
@@ -62,8 +63,10 @@ pub async fn connect(
         let dial = |ticket: &str| {
             let tls = tls.clone();
             let ticket = ticket.to_owned();
+            let protector = protector.as_deref();
             async move {
-                let c = dodo_transport::dial_h2(peer, name, tls, limits).await?;
+                let c = dodo_transport::dial_h2_with_protector(peer, name, tls, limits, protector)
+                    .await?;
                 let guard = Building(vec![c.clone()]);
                 let (mut send, mut recv) = c.open_stream(StreamKind::Ping).await?;
                 send.write_all(format!("ATTACH {ticket}\n").as_bytes())
@@ -105,6 +108,7 @@ pub async fn connect(
             let name = name.to_owned();
             let tls = tls.clone();
             let handshake_slots = handshake_slots.clone();
+            let protector = protector.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! { _ = control.closed() => break, _ = current.closed() => {} }
@@ -126,8 +130,14 @@ pub async fn connect(
                                 .trim()
                                 .strip_prefix("POOL ")
                                 .context("replacement ticket rejected")?;
-                            let c =
-                                dodo_transport::dial_h2(peer, &name, tls.clone(), limits).await?;
+                            let c = dodo_transport::dial_h2_with_protector(
+                                peer,
+                                &name,
+                                tls.clone(),
+                                limits,
+                                protector.as_deref(),
+                            )
+                            .await?;
                             let mut guard = Building(vec![c.clone()]);
                             let (mut send, mut recv) = c.open_stream(StreamKind::Ping).await?;
                             send.write_all(format!("ATTACH {ticket}\n").as_bytes())
@@ -310,6 +320,7 @@ mod tests {
             client_tls,
             Limits::default(),
             2,
+            None,
         )
         .await
         .unwrap();

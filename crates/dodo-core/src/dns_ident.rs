@@ -93,6 +93,15 @@ mod tests {
     }
 
     #[test]
+    fn keeps_wire_identity_for_internationalized_fake_ip_names() {
+        let mut ident = DnsIdent::new();
+        let ip = Ipv4Addr::new(198, 18, 0, 2);
+        let wire = idna::domain_to_ascii("例子.test").unwrap();
+        ident.remember(&format!("{}.", wire.to_ascii_uppercase()), &[ip]);
+        assert_eq!(ident.name_for(ip), Some(wire.as_str()));
+    }
+
+    #[test]
     fn unknown_ip_has_no_name() {
         let mut m = DnsIdent::new();
         assert_eq!(m.name_for(Ipv4Addr::new(9, 9, 9, 9)), None);

@@ -1,5 +1,6 @@
 //! Discover the DHCP-assigned resolver (not the hijacked 127.0.0.1 stub).
 
+#[cfg(not(target_os = "android"))]
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -26,8 +27,13 @@ impl SystemResolvers {
     }
 }
 
+enum Source {
+    Probe(Instant),
+    Platform,
+}
+
 struct Cache {
-    at: Instant,
+    source: Source,
     value: Option<SystemResolvers>,
 }
 
@@ -36,30 +42,61 @@ fn cache() -> &'static Mutex<Option<Cache>> {
     &CACHE
 }
 
+fn domestic_resolvers() -> SystemResolvers {
+    SystemResolvers {
+        primary: "223.5.5.5:53".into(),
+        fallbacks: vec!["119.29.29.29:53".into()],
+    }
+}
+
+/// Replace the physical network's IPv4 resolvers until the next update or clear.
+/// An explicitly empty list suppresses host probes even when fallback is disabled.
+pub fn set_platform_resolvers(ips: Vec<String>, fallback_domestic_on_empty: bool) {
+    let value = SystemResolvers::from_list(collect_resolvers(ips))
+        .or_else(|| fallback_domestic_on_empty.then(domestic_resolvers));
+    *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(Cache {
+        source: Source::Platform,
+        value,
+    });
+}
+
+pub fn clear_platform_resolvers() {
+    let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref()
+        .is_some_and(|c| matches!(c.source, Source::Platform))
+    {
+        *g = None;
+    }
+}
+
 /// Cached DHCP/system resolver `host:port`. Override: `DODO_SYSTEM_DNS`.
 pub fn discover() -> Option<String> {
     discover_resolvers().map(|r| r.primary)
 }
 
+fn resolver_override() -> Option<Vec<String>> {
+    let raw = std::env::var("DODO_SYSTEM_DNS").ok()?;
+    let text = raw.trim();
+    (!text.is_empty()).then(|| parse_dhcp_nameserver_list(text))
+}
+
 /// Primary plus extra DHCP nameservers (e.g. router + `223.5.5.5`).
 pub fn discover_resolvers() -> Option<SystemResolvers> {
-    if let Ok(raw) = std::env::var("DODO_SYSTEM_DNS") {
-        let t = raw.trim();
-        if !t.is_empty() {
-            return SystemResolvers::from_list(parse_dhcp_nameserver_list(t));
-        }
+    if let Some(servers) = resolver_override() {
+        return SystemResolvers::from_list(servers);
     }
     // Hold the lock across probe so a connect-time burst runs `ipconfig` once.
     let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = g.as_ref() {
-        if c.at.elapsed() < CACHE_TTL {
-            return c.value.clone();
+        match c.source {
+            Source::Probe(at) if at.elapsed() >= CACHE_TTL => {}
+            _ => return c.value.clone(),
         }
     }
     let value = probe_resolvers();
     let changed = g.as_ref().map(|c| c.value != value).unwrap_or(true);
     *g = Some(Cache {
-        at: Instant::now(),
+        source: Source::Probe(Instant::now()),
         value: value.clone(),
     });
     drop(g);
@@ -79,8 +116,11 @@ pub fn discover_resolvers() -> Option<SystemResolvers> {
     value
 }
 
-/// Extra nameservers from the last successful [`discover_resolvers`] (no probe).
+/// Respect explicit DNS overrides for hedged queries too, without probing.
 pub fn cached_fallbacks() -> Vec<String> {
+    if let Some(servers) = resolver_override() {
+        return servers.into_iter().skip(1).collect();
+    }
     cache()
         .lock()
         .ok()
@@ -92,11 +132,20 @@ pub fn cached_fallbacks() -> Vec<String> {
 }
 
 pub fn invalidate() {
-    if let Ok(mut g) = cache().lock() {
+    let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref()
+        .is_some_and(|c| matches!(c.source, Source::Probe(_)))
+    {
         *g = None;
     }
 }
 
+#[cfg(target_os = "android")]
+fn probe_resolvers() -> Option<SystemResolvers> {
+    Some(domestic_resolvers())
+}
+
+#[cfg(not(target_os = "android"))]
 fn probe_resolvers() -> Option<SystemResolvers> {
     let iface = default_iface()?;
     let mut ips = Vec::new();
@@ -109,6 +158,7 @@ fn probe_resolvers() -> Option<SystemResolvers> {
     SystemResolvers::from_list(ips)
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn merge_nameservers(dst: &mut Vec<String>, extra: Vec<String>) {
     for s in extra {
         if !dst.contains(&s) {
@@ -117,6 +167,7 @@ fn merge_nameservers(dst: &mut Vec<String>, extra: Vec<String>) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn default_iface() -> Option<String> {
     if let Ok(name) = std::env::var("DODO_BIND_IFACE") {
         if !name.trim().is_empty() {
@@ -128,6 +179,7 @@ fn default_iface() -> Option<String> {
     crate::direct_bind::parse_default_iface(&out).map(str::to_string)
 }
 
+#[cfg(not(target_os = "android"))]
 fn run_capture(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).output().ok()?;
     if !out.status.success() {
@@ -154,10 +206,11 @@ pub fn parse_dhcp_nameserver_list(text: &str) -> Vec<String> {
 fn collect_resolvers(tokens: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     for token in tokens {
-        if !is_usable_resolver(&token) {
+        let token = token.trim();
+        if !is_usable_resolver(token) {
             continue;
         }
-        let n = normalize_dns_server(&token);
+        let n = normalize_dns_server(token);
         if !out.contains(&n) {
             out.push(n);
         }
@@ -216,6 +269,45 @@ fn is_usable_resolver(ip: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_updates_replace_cached_dns_until_cleared() {
+        let before = discover_resolvers();
+        set_platform_resolvers(
+            vec![
+                "192.168.1.1".into(),
+                "10.0.0.2".into(),
+                "192.168.1.1".into(),
+                "224.0.0.1".into(),
+                "255.255.255.255".into(),
+            ],
+            true,
+        );
+        invalidate();
+        if let Some(servers) = resolver_override() {
+            // Hosts with an explicit override must never mix in platform fallbacks.
+            let expected = SystemResolvers::from_list(servers);
+            assert_eq!(discover_resolvers(), expected);
+            assert_eq!(
+                cached_fallbacks(),
+                expected.map(|r| r.fallbacks).unwrap_or_default()
+            );
+            clear_platform_resolvers();
+            return;
+        }
+        assert_eq!(discover().as_deref(), Some("192.168.1.1:53"));
+        assert_eq!(cached_fallbacks(), ["10.0.0.2:53"]);
+
+        set_platform_resolvers(vec!["127.0.0.1".into(), "0.0.0.0".into()], true);
+        assert_eq!(discover().as_deref(), Some("223.5.5.5:53"));
+        assert_eq!(cached_fallbacks(), ["119.29.29.29:53"]);
+
+        set_platform_resolvers(vec![], false);
+        assert_eq!(discover_resolvers(), None);
+        assert!(cached_fallbacks().is_empty());
+        clear_platform_resolvers();
+        assert_eq!(discover_resolvers(), before);
+    }
 
     #[test]
     fn parses_ipconfig_getoption_single() {

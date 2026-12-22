@@ -1,4 +1,8 @@
-# Design System: Dodo Plus (Linear Precision)
+# Design System: Dodo Plus Desktop (Linear Precision)
+
+> [!IMPORTANT]
+> **Platform Scope (Desktop Only):** This specification (`DESIGN.md`) governs the **Desktop** client (`crates/dodo-ui`, native `oxiview` window on macOS / Windows / Linux).
+> For **Mobile Apps** (**Android**, **iOS**, HarmonyOS, or other mobile shells), follow [`DESIGN_APP.md`](DESIGN_APP.md) instead.
 
 **Design Paradigm:** `oxiview` **Linear Precision** (100% native `LinearPalette` with Linear Indigo `#5E6AD2` primary accent)  
 **Platform:** Desktop native client (macOS / Windows / Linux), default window `1120×720` (minimum `840×540`), Light and Dark dual appearance following system settings.

@@ -1,7 +1,8 @@
 # Android 客户端总体设计（API 36+ & HarmonyOS 7.0+ 卓易通兼容）
 
 **关联决策：** [`docs/adr/0010-android-client-architecture.md`](adr/0010-android-client-architecture.md)  
-**对标基线：** macOS 原生 `dodo-client` + `dodo-dns-stub` 核心能力全量复刻；移动端交互对标 **OpenVPN Connect (Android / iOS)**，具体界面视觉由 **Stitch** 独立设计驱动。
+**移动端统一 UI 规范：** [`DESIGN_APP.md`](../DESIGN_APP.md)（Stitch 项目 `projects/13699528872484726557`，Design System `assets/9ce5e46ef61d4d38b0c796cfec3897ae`，适用于 Android + iOS 及其他移动端，与仅限桌面的 [`DESIGN.md`](../DESIGN.md) 严格分离）  
+**对标基线：** macOS 原生 `dodo-client` + `dodo-dns-stub` 核心能力全量复刻；移动端交互对标 **OpenVPN Connect (Android / iOS)**。
 
 ---
 

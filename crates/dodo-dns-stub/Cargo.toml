@@ -7,6 +7,10 @@ repository.workspace = true
 authors.workspace = true
 description = "Local UDP DNS stub with Fake-IP and outbound-aware resolution for Dodo Plus"
 
+[lib]
+name = "dodo_dns_stub"
+path = "src/lib.rs"
+
 [[bin]]
 name = "dodo-dns-stub"
 path = "src/main.rs"

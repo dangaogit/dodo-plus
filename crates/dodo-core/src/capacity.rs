@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 pub const MIB: u64 = 1024 * 1024;
+pub const MOBILE_AUTO_MEMORY_CAP_BYTES: u64 = 1024 * MIB;
+
+pub fn clamp_mobile_memory_bytes(detected: u64) -> u64 {
+    detected.min(MOBILE_AUTO_MEMORY_CAP_BYTES)
+}
+
 pub const MAX_TCP_CHANNELS: u32 = 64;
 pub const MAX_BIDI: u32 = 1024;
 pub const CONTROL_STREAMS: u32 = 16;
@@ -74,8 +80,11 @@ pub struct Resources {
 impl Resources {
     pub fn detect() -> Self {
         let fd = crate::fd_pressure::process_fd_snapshot();
+        let memory_bytes = memory_capacity().unwrap_or(512 * MIB);
+        #[cfg(target_os = "android")]
+        let memory_bytes = clamp_mobile_memory_bytes(memory_bytes);
         Self {
-            memory_bytes: memory_capacity().unwrap_or(512 * MIB),
+            memory_bytes,
             fd_soft: fd.soft_limit,
             fd_open: fd.open.unwrap_or(64),
         }
@@ -100,7 +109,7 @@ fn memory_capacity() -> Option<u64> {
         };
         (rc == 0 && value > 0).then_some(value)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         let total = text.lines().find_map(|line| {
@@ -117,7 +126,7 @@ fn memory_capacity() -> Option<u64> {
         .min();
         Some(cgroup.map_or(total, |n| n.min(total)))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     {
         None
     }
@@ -496,6 +505,43 @@ fn validate_range(name: &str, value: Option<u32>, min: u32, max: u32) -> anyhow:
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_sizing_caps_ram_and_respects_explicit_limits() {
+        assert_eq!(clamp_mobile_memory_bytes(512 * MIB), 512 * MIB);
+        let mobile = Resources {
+            memory_bytes: clamp_mobile_memory_bytes(16 * 1024 * MIB),
+            fd_soft: 65536,
+            fd_open: 32,
+        };
+        assert_eq!(mobile.memory_bytes, 1024 * MIB);
+        let auto = ClientCapacity::default();
+        assert_eq!(
+            auto.resolve(&mobile, None),
+            auto.resolve(
+                &Resources {
+                    memory_bytes: 1024 * MIB,
+                    ..mobile
+                },
+                None
+            )
+        );
+        let mut manual = ClientCapacity {
+            proxy_flows: Some(12),
+            proxy_budget_mib: Some(128),
+            stream_window_kib: Some(256),
+            ..Default::default()
+        };
+        manual.validate().unwrap();
+        let limits = manual.resolve(&mobile, None);
+        assert_eq!(limits.proxy_flows, 12);
+        assert_eq!(limits.stream_window_bytes, 256 * 1024);
+        assert_eq!(u64::from(limits.proxy_budget_bytes), 32 * MIB);
+        manual.proxy_budget_mib = Some(129);
+        assert!(manual.validate().is_err());
+    }
+
     #[test]
     fn connect_capacity_is_not_limited_by_legacy_packet_queues() {
         let limits = ServerCapacity::default().resolve(&Resources {
@@ -513,7 +559,6 @@ mod tests {
                 <= limits.resources.outbound_memory_bytes
         );
     }
-    use super::*;
 
     #[test]
     fn connect_local_stacks_stay_in_stream_partition_without_spending_direct_budget() {

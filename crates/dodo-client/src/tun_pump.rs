@@ -52,10 +52,20 @@ fn direct_socket_budget(limit: u32) -> Arc<Semaphore> {
 }
 
 fn direct_relays(
+    protector: Option<Arc<dyn dodo_core::SocketProtector>>,
     ifindex: Option<u32>,
     replies: mpsc::Sender<Vec<u8>>,
     budget: Arc<Semaphore>,
 ) -> (Option<TcpRelay>, Option<DirectUdp>) {
+    if let Some(p) = protector {
+        return (
+            Some(
+                TcpRelay::with_egress(replies.clone(), TcpEgress::Protected(p.clone()))
+                    .with_shared_socket_budget(budget.clone()),
+            ),
+            Some(DirectUdp::protected(p, replies).with_shared_socket_budget(budget)),
+        );
+    }
     let tcp = ifindex.map(|i| {
         TcpRelay::with_egress(replies.clone(), TcpEgress::Bound { ifindex: i })
             .with_shared_socket_budget(budget.clone())
@@ -82,6 +92,9 @@ impl TrafficCounters {
 
 #[derive(Clone)]
 pub struct PumpOpts {
+    pub tun_framing: crate::tun_io::TunFraming,
+    pub socket_protector: Option<Arc<dyn dodo_core::SocketProtector>>,
+    pub virtual_dns: Option<crate::control_server::VirtualDns>,
     pub traffic: TrafficCounters,
     pub health: HealthCounters,
     pub delivery: DeliveryHandle,
@@ -97,7 +110,7 @@ pub struct PumpOpts {
 pub struct PumpSession {
     pub slot: crate::session_slot::SessionSlot,
     pub stopped: tokio::sync::watch::Receiver<bool>,
-    tun: Arc<TunDevice>,
+    pub(crate) tun: Arc<TunDevice>,
     replies: mpsc::Sender<Vec<u8>>,
     tunnel_tcp: Arc<TcpRelay>,
     pending_tcp: Arc<TcpRelay>,
@@ -311,13 +324,24 @@ pub fn spawn_capture(
     streams: TunnelStreams,
     opts: PumpOpts,
 ) -> anyhow::Result<(JoinHandle<()>, PumpSession)> {
-    let tun = Arc::new(TunDevice::new(tun_fd)?);
+    let tun = Arc::new(TunDevice::new_with_framing(tun_fd, opts.tun_framing)?);
+    Ok(start_capture(tun, Some(streams), opts))
+}
+pub(crate) fn start_capture(
+    tun: Arc<TunDevice>,
+    streams: Option<TunnelStreams>,
+    opts: PumpOpts,
+) -> (JoinHandle<()>, PumpSession) {
     let (direct_tx, direct_rx) =
         mpsc::channel(opts.health.limits.direct_reply_queue_packets.max(1) as usize);
-    let ifindex = opts
-        .ifindex
-        .or_else(|| direct_bind::physical_ifindex().ok());
+    let ifindex = if opts.socket_protector.is_some() {
+        None
+    } else {
+        opts.ifindex
+            .or_else(|| direct_bind::physical_ifindex().ok())
+    };
     let (tcp, udp) = direct_relays(
+        opts.socket_protector.clone(),
         ifindex,
         direct_tx.clone(),
         direct_socket_budget(opts.health.limits.direct_sockets),
@@ -340,6 +364,7 @@ pub fn spawn_capture(
         TcpRelay::with_egress_and_limit(
             direct_tx.clone(),
             TcpEgress::Deferred(Arc::new(delivery::SniRoute {
+                protector: opts.socket_protector.clone(),
                 delivery: opts.delivery.clone(),
                 tunnel: slot.clone(),
                 ifindex,
@@ -358,7 +383,9 @@ pub fn spawn_capture(
         tun: tun.clone(),
         replies: direct_tx.clone(),
     };
-    session.install(streams, &opts);
+    if let Some(streams) = streams {
+        session.install(streams, &opts);
+    }
     let slot = session.slot.clone();
     // Create outside the async block, so abort before first poll also clears workers.
     let guard = crate::session_slot::StopOnDrop(slot.clone(), stopped_tx);
@@ -366,7 +393,7 @@ pub fn spawn_capture(
     let task = tokio::spawn(async move {
         let _guard = guard;
         let result = tokio::select! {
-            r = tun_dispatch_slot(tun.clone(), slot, opts.delivery, tcp, udp, direct_tx, opts.health, Some(tunnel_tcp), Some((pending_tcp, sni_peek))) => r,
+            r = tun_dispatch_slot(tun.clone(), slot, opts.delivery, tcp, udp, direct_tx, opts.health, Some(tunnel_tcp), Some((pending_tcp, sni_peek)),opts.virtual_dns) => r,
             r = write_direct_replies(tun, direct_rx) => r,
         };
         if let Err(e) = result {
@@ -378,7 +405,7 @@ pub fn spawn_capture(
             conn.close(0u32.into(), b"TUN pump stopped");
         }
     });
-    Ok((task, session))
+    (task, session)
 }
 
 #[cfg(test)]
@@ -631,7 +658,10 @@ async fn tun_dispatch_loop(
     slot.install(crate::session_slot::ActiveSession::new(
         main_tx, flows, data_tx, None, None,
     ));
-    tun_dispatch_slot(tun, slot, delivery, tcp, udp, direct_tx, health, None, None).await
+    tun_dispatch_slot(
+        tun, slot, delivery, tcp, udp, direct_tx, health, None, None, None,
+    )
+    .await
 }
 
 async fn tun_dispatch_slot(
@@ -644,6 +674,7 @@ async fn tun_dispatch_slot(
     health: HealthCounters,
     tunnel_tcp: Option<Arc<TcpRelay>>,
     pending: Option<(Arc<TcpRelay>, Arc<std::sync::atomic::AtomicBool>)>,
+    virtual_dns: Option<crate::control_server::VirtualDns>,
 ) -> anyhow::Result<()> {
     let mut gc = tokio::time::interval(SWEEP_INTERVAL);
     gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -660,10 +691,12 @@ async fn tun_dispatch_slot(
     let mut udp_drops = 0u64;
     let mut ipv6_replies = dodo_core::ipv6::RejectLimiter::new(std::time::Instant::now());
     let mut batch = TunBatch::default();
+    let mut dns = virtual_dns.map(|handler| handler.interceptor(direct_tx.clone()));
     let tun_src: Ipv4Addr = std::env::var("DODO_TUN_LOCAL")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| Ipv4Addr::new(10, 8, 0, 2));
+    let tun_src = dns.as_ref().map_or(tun_src, |d| d.local_ip());
     loop {
         health.reader.mark(1);
         let count = tokio::select! {
@@ -698,6 +731,9 @@ async fn tun_dispatch_slot(
             } else {
                 packet
             };
+            if dns.as_mut().is_some_and(|d| d.intercept(packet)) {
+                continue;
+            }
             let n = packet.len();
             let session = slot.snapshot();
             if let Some((relay, _)) = &pending {
@@ -953,6 +989,9 @@ mod proxy_tests {
                 raw_tun.into(),
                 streams,
                 PumpOpts {
+                    tun_framing: Default::default(),
+                    socket_protector: None,
+                    virtual_dns: None,
                     traffic: Default::default(),
                     health: HealthCounters::default(),
                     delivery,
@@ -1219,6 +1258,7 @@ mod proxy_tests {
             delivery.set_mode(dodo_core::Mode::Global);
             let health = HealthCounters::default();
             let (pump, _session) = spawn_capture(raw_tun.into(), streams, PumpOpts {
+                tun_framing: Default::default(), socket_protector: None, virtual_dns: None,
                 traffic: Default::default(), health: health.clone(), delivery, ifindex: None,
                 quic: Some(client), tcp_connect: true, sni_peek: false,
             }).unwrap();
@@ -1342,6 +1382,9 @@ mod proxy_tests {
                     capsules: false,
                 },
                 PumpOpts {
+                    tun_framing: Default::default(),
+                    socket_protector: None,
+                    virtual_dns: None,
                     traffic: Default::default(),
                     health: Default::default(),
                     delivery,
@@ -1460,6 +1503,9 @@ mod proxy_tests {
             None,
         );
         let opts = PumpOpts {
+            tun_framing: Default::default(),
+            socket_protector: None,
+            virtual_dns: None,
             traffic: Default::default(),
             health: HealthCounters::with_limits(limits),
             delivery,
@@ -1642,7 +1688,7 @@ mod proxy_tests {
         let (direct_tx, mut direct_rx) = mpsc::channel(32);
         let ifindex = crate::direct_udp::tests::loopback_index();
         let slots = Arc::new(Semaphore::new(3));
-        let (tcp, udp) = direct_relays(Some(ifindex), direct_tx.clone(), slots.clone());
+        let (tcp, udp) = direct_relays(None, Some(ifindex), direct_tx.clone(), slots.clone());
         let cfg = dodo_core::Config::example();
         let engine = dodo_core::RuleEngine::from_config(&cfg).unwrap();
         let delivery = DeliveryHandle::from_parts(cfg, engine, None);
@@ -2021,7 +2067,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let slots = Arc::new(Semaphore::new(1));
         let ifindex = crate::direct_udp::tests::loopback_index();
-        let (tcp, udp) = direct_relays(Some(ifindex), tx.clone(), slots.clone());
+        let (tcp, udp) = direct_relays(None, Some(ifindex), tx.clone(), slots.clone());
         let tcp = tcp.unwrap();
         let mut udp = udp.unwrap();
         let syn = TcpV4Packet {
@@ -2074,7 +2120,7 @@ mod tests {
             .unwrap()
             .unwrap();
         // A replacement pump must count the previous pump's UDP socket too.
-        let (replacement_tcp, _) = direct_relays(Some(ifindex), tx, slots.clone());
+        let (replacement_tcp, _) = direct_relays(None, Some(ifindex), tx, slots.clone());
         let replacement_tcp = replacement_tcp.unwrap();
         replacement_tcp
             .handle_ip(&build_tcp_v4(&syn).unwrap())

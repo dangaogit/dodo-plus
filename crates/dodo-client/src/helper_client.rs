@@ -372,6 +372,9 @@ mod mock_pair_tests {
                 capsules: false,
             },
             tun_pump::PumpOpts {
+                tun_framing: Default::default(),
+                socket_protector: None,
+                virtual_dns: None,
                 traffic: Default::default(),
                 health: HealthCounters::default(),
                 delivery,

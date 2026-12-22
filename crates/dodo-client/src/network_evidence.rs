@@ -10,6 +10,7 @@ use tokio::{io::AsyncReadExt, net::TcpSocket, process::Command};
 
 #[derive(Clone)]
 pub struct Target {
+    pub protector: Option<std::sync::Arc<dyn dodo_core::SocketProtector>>,
     pub peer: SocketAddr,
     pub tcp_peer: Option<SocketAddr>,
     pub tls: dodo_core::TlsSpec,
@@ -19,6 +20,72 @@ pub struct Target {
 
 static LAST: OnceLock<Mutex<(Option<Instant>, Option<Instant>)>> = OnceLock::new();
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static PLATFORM_SNAPSHOT: Mutex<Option<Value>> = Mutex::new(None);
+
+pub fn platform_network_snapshot() -> Value {
+    PLATFORM_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or(Value::Null)
+}
+/// Replace the last ConnectivityManager and VPN routing snapshot, or clear it on shutdown.
+pub fn set_platform_network_snapshot(mut snapshot: Option<Value>) {
+    // The recorder redacts strings, but a structured credential may have its
+    // sensitive label in a separate JSON key. Remove it before retaining it.
+    fn scrub(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(scrub),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    let key = key.to_ascii_lowercase().replace(['_', '-'], "");
+                    if [
+                        "password",
+                        "passwd",
+                        "token",
+                        "secret",
+                        "privatekey",
+                        "apikey",
+                        "authorization",
+                        "ssid",
+                        "macaddress",
+                    ]
+                    .iter()
+                    .any(|k| key.ends_with(k))
+                    {
+                        *value = json!("<REDACTED>");
+                    } else {
+                        scrub(value);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(value) = snapshot.as_mut() {
+        scrub(value);
+    }
+    *PLATFORM_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_status() -> Value {
+    let text = match std::fs::read_to_string("/proc/self/status") {
+        Ok(text) => text,
+        Err(e) => return json!({"error":e.to_string()}),
+    };
+    let field = |key| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(key)?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    json!({"VmRSS_kB":field("VmRSS:"), "Threads":field("Threads:")})
+}
 
 pub fn trigger(target: Target, cause: &'static str) {
     let mut times = LAST
@@ -90,7 +157,7 @@ pub async fn command(program: &str, args: &[&str]) -> Value {
         "stdout":String::from_utf8_lossy(&out[..out.len().min(16384)]),"stderr":String::from_utf8_lossy(&err[..err.len().min(4096)])})
 }
 
-async fn tcp_probe(peer: SocketAddr) -> Value {
+async fn tcp_probe(peer: SocketAddr, protector: Option<&dyn dodo_core::SocketProtector>) -> Value {
     use std::os::fd::AsRawFd;
     let start = Instant::now();
     let socket = if peer.is_ipv4() {
@@ -103,7 +170,12 @@ async fn tcp_probe(peer: SocketAddr) -> Value {
         Err(e) => return json!({"peer":peer,"error":e.to_string()}),
     };
     // Same peer is excluded from capture routes. Also bind to the physical iface on macOS.
-    let binding = if cfg!(target_os = "macos") && peer.is_ipv4() && !peer.ip().is_loopback() {
+    let binding = if let Some(p) = protector {
+        if let Err(e) = p.protect(socket.as_raw_fd()) {
+            return json!({"peer":peer,"protect_error":e.to_string()});
+        }
+        json!({"protected":true})
+    } else if cfg!(target_os = "macos") && peer.is_ipv4() && !peer.ip().is_loopback() {
         let route = command("/sbin/route", &["-n", "get", "default"]).await;
         let interface =
             crate::direct_bind::parse_default_iface(route["stdout"].as_str().unwrap_or(""))
@@ -149,11 +221,12 @@ async fn h2_probe(target: &Target) -> Value {
             connection_window: 64 * 1024,
             data_frame_budget: dodo_transport::Limits::MIN_DATA_FRAME_BUDGET,
         };
-        let conn = dodo_transport::dial_h2(
+        let conn = dodo_transport::dial_h2_with_protector(
             peer,
             &target.sni,
             dodo_transport::client_tls(&target.tls)?,
             limits,
+            target.protector.as_deref(),
         )
         .await?;
         let result = crate::quic::ping_capacity(&conn).await;
@@ -180,8 +253,31 @@ pub async fn collect(target: Target, cause: &'static str) {
         "network_collection_begin",
         json!({"id":id,"cause":cause,"peer":target.peer,"tcp_peer":target.tcp_peer}),
     );
+    let snapshot = PLATFORM_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let platform = target.protector.is_some() || snapshot.is_some() || cfg!(target_os = "android");
+    if platform {
+        crate::flight_recorder::record(
+            "platform_network_snapshot",
+            json!({"collection_id":id, "snapshot":snapshot}),
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    crate::flight_recorder::record(
+        "process_status",
+        json!({"collection_id":id, "source":"/proc/self/status", "result":process_status()}),
+    );
+    #[cfg(target_os = "android")]
+    let os = async { Value::Null };
+    #[cfg(not(target_os = "android"))]
     let ip = target.peer.ip().to_string();
+    #[cfg(not(target_os = "android"))]
     let os = async {
+        if platform {
+            return Value::Null;
+        }
         let pid = std::process::id().to_string();
         let process_args = ["-p", &pid, "-o", "pid=,ppid=,etime=,%cpu=,rss="];
         #[cfg(target_os = "macos")]
@@ -215,7 +311,7 @@ pub async fn collect(target: Target, cause: &'static str) {
     };
     let tcp = async {
         match target.tcp_peer {
-            Some(peer) => tcp_probe(peer).await,
+            Some(peer) => tcp_probe(peer, target.protector.as_deref()).await,
             None => json!({"skipped":"no TCP endpoint configured"}),
         }
     };
@@ -259,7 +355,11 @@ pub async fn observe_icmp(target: Target) {
     let Some(helper) = target.helper else {
         crate::flight_recorder::record(
             "icmp_observer",
-            json!({"available":false,"reason":"helper disabled"}),
+            if cfg!(target_os = "android") {
+                json!({"mode":"ip_recverr","peer":target.peer,"source":"QUIC UDP socket","privileged":false})
+            } else {
+                json!({"available":false,"reason":"helper disabled"})
+            },
         );
         return;
     };
@@ -365,6 +465,56 @@ fn drain_icmp_events(source: &mut Value) {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn platform_snapshot_preserves_routes_and_redacts_secrets() {
+        use crate::flight_recorder;
+        flight_recorder::init();
+        flight_recorder::protect(["network-test-credential".into()]);
+        set_platform_network_snapshot(Some(json!({
+            "transport":"wifi", "privateDns":true, "droiTong":true,
+            "vpn":{"excludeRoutes":["192.0.2.0/24"], "sessionToken":"hidden-token"},
+            "networks":[{"ssid":"hidden-name", "description":"value network-test-credential"}],
+        })));
+        let target = Target {
+            protector: None,
+            peer: "127.0.0.1:443".parse().unwrap(),
+            tcp_peer: None,
+            tls: Default::default(),
+            sni: "localhost".into(),
+            helper: None,
+        };
+        collect(target, "platform_snapshot_test").await;
+        set_platform_network_snapshot(None);
+        let export = flight_recorder::export();
+        let events = export["events"].as_array().unwrap();
+        let end = events
+            .iter()
+            .find(|e| {
+                e["kind"] == "network_collection_end"
+                    && e["data"]["cause"] == "platform_snapshot_test"
+            })
+            .unwrap();
+        let event = events
+            .iter()
+            .find(|e| {
+                e["kind"] == "platform_network_snapshot"
+                    && e["data"]["collection_id"] == end["data"]["id"]
+            })
+            .unwrap();
+        let snapshot = &event["data"]["snapshot"];
+        assert_eq!(snapshot["vpn"]["excludeRoutes"][0], "192.0.2.0/24");
+        assert_eq!(snapshot["privateDns"], true);
+        assert_eq!(snapshot["vpn"]["sessionToken"], "<REDACTED>");
+        assert_eq!(snapshot["networks"][0]["ssid"], "<REDACTED>");
+        assert_eq!(snapshot["networks"][0]["description"], "value <REDACTED>");
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["kind"] == "os_network"
+                    && e["data"]["collection_id"] == end["data"]["id"])
+        );
+    }
+
+    #[tokio::test]
     async fn stalled_collector_is_bounded_and_reported() {
         let start = Instant::now();
         let result = command("/bin/sleep", &["20"]).await;
@@ -387,9 +537,9 @@ mod tests {
     async fn direct_tcp_success_and_refusal_are_distinct() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = listener.local_addr().unwrap();
-        assert_eq!(tcp_probe(peer).await["ok"], true);
+        assert_eq!(tcp_probe(peer, None).await["ok"], true);
         drop(listener);
-        let closed = tcp_probe(peer).await;
+        let closed = tcp_probe(peer, None).await;
         assert_eq!(closed["ok"], false);
         assert!(closed["os_error"].is_number());
     }

@@ -182,6 +182,8 @@ pub enum Egress {
     Bound {
         ifindex: u32,
     },
+    /// Bypass VPN capture before connecting a DIRECT socket.
+    Protected(Arc<dyn crate::SocketProtector>),
     Tunnel(Arc<dyn TunnelOpener>),
     Deferred(Arc<dyn DeferredRoute>),
 }
@@ -190,6 +192,7 @@ impl std::fmt::Debug for Egress {
         match self {
             Self::System => f.write_str("System"),
             Self::Bound { ifindex } => f.debug_struct("Bound").field("ifindex", ifindex).finish(),
+            Self::Protected(_) => f.write_str("Protected"),
             Self::Tunnel(_) => f.write_str("Tunnel"),
             Self::Deferred(_) => f.write_str("Deferred"),
         }
@@ -604,6 +607,11 @@ async fn connect_egress(dest: SocketAddr, egress: Egress) -> std::io::Result<Egr
         Egress::Bound { ifindex } => {
             let sock = TcpSocket::new_v4()?;
             bind_ipv4_ifindex(sock.as_raw_fd(), ifindex)?;
+            sock.connect(dest).await.map(EgressStream::from_tcp)
+        }
+        Egress::Protected(protector) => {
+            let sock = TcpSocket::new_v4()?;
+            protector.protect(sock.as_raw_fd())?;
             sock.connect(dest).await.map(EgressStream::from_tcp)
         }
         Egress::Tunnel(opener) => match dest {
@@ -1023,7 +1031,7 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
                 std::mem::size_of_val(&idle) as libc::socklen_t,
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let idle: libc::c_int = 120;
             libc::setsockopt(
@@ -1161,8 +1169,93 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct RecordingProtector {
+        calls: Mutex<Vec<std::os::fd::RawFd>>,
+        deny: bool,
+    }
+
+    impl crate::SocketProtector for RecordingProtector {
+        fn protect(&self, fd: std::os::fd::RawFd) -> std::io::Result<()> {
+            // Duplicate the live socket to inspect it without taking ownership.
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            let socket = std::net::TcpStream::from(borrowed.try_clone_to_owned()?);
+            assert_eq!(
+                socket.peer_addr().unwrap_err().kind(),
+                std::io::ErrorKind::NotConnected
+            );
+            self.calls.lock().unwrap().push(fd);
+            if self.deny {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_socket_echoes_after_one_pre_connect_callback() {
+        let protector = Arc::new(RecordingProtector::default());
+        timeout(
+            Duration::from_secs(5),
+            echo_localhost(Egress::Protected(protector.clone())),
+        )
+        .await
+        .unwrap();
+        let calls = protector.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0] >= 0);
+    }
+
+    #[tokio::test]
+    async fn protection_denied_resets_syn_and_releases_permits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let protector = Arc::new(RecordingProtector {
+            deny: true,
+            ..Default::default()
+        });
+        let flows = Arc::new(Semaphore::new(1));
+        let sockets = Arc::new(Semaphore::new(1));
+        let (tx, mut replies) = mpsc::channel(8);
+        let relay = TcpRelay::with_egress_and_limit(tx, Egress::Protected(protector.clone()), 1)
+            .with_flow_budget(flows.clone())
+            .with_shared_socket_budget(sockets.clone());
+        let syn = build_tcp_v4(&TcpV4Packet {
+            src: Ipv4Addr::new(10, 0, 0, 2),
+            dst: Ipv4Addr::LOCALHOST,
+            src_port: 40123,
+            dst_port: listener.local_addr().unwrap().port(),
+            seq: 42,
+            ack: 0,
+            flags: TCP_SYN,
+            window: DEFAULT_WINDOW,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        relay.try_handle(&syn).unwrap();
+        let reply = timeout(Duration::from_secs(1), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let rst = parse_tcp_v4(&reply).unwrap();
+        assert_eq!((rst.flags, rst.ack), (TCP_RST | TCP_ACK, 43));
+        assert_eq!(protector.calls.lock().unwrap().len(), 1);
+        assert_eq!(relay.active_flows(), 0);
+        assert_eq!(relay.local_budget.available_permits(), 1);
+        assert_eq!(flows.available_permits(), 1);
+        assert_eq!(sockets.available_permits(), 1);
+        assert!(
+            timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn syn_data_echo_localhost() {
+        echo_localhost(Egress::System).await;
+    }
+
+    async fn echo_localhost(egress: Egress) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1173,7 +1266,7 @@ mod tests {
         });
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
-        let relay = TcpRelay::new(tx);
+        let relay = TcpRelay::with_egress(tx, egress);
 
         let client_ip = Ipv4Addr::new(10, 0, 0, 2);
         let server_ip = Ipv4Addr::new(127, 0, 0, 1);

@@ -96,6 +96,7 @@ pub async fn dial_with_config(
     tls: Arc<RustlsClientConfig>,
     server_name: &str,
     limits: Option<&dodo_core::capacity::ClientLimits>,
+    protector: Option<&dyn dodo_core::SocketProtector>,
 ) -> Result<(Endpoint, Connection)> {
     let bind = if server.is_ipv4() {
         "0.0.0.0:0"
@@ -104,6 +105,9 @@ pub async fn dial_with_config(
     };
     let raw = std::net::UdpSocket::bind(bind).context("client UDP bind")?;
     use std::os::fd::AsRawFd;
+    if let Some(p) = protector {
+        p.protect(raw.as_raw_fd())?;
+    }
     let buffer_size = |option| {
         let mut size: libc::c_int = 0;
         let mut len = std::mem::size_of_val(&size) as libc::socklen_t;
@@ -125,8 +129,16 @@ pub async fn dial_with_config(
         "keep_alive_ms":15000,"max_idle_ms":120000,"stage_timeout_ms":STAGE_TIMEOUT.as_millis() as u64,
         "path_stall_ms":crate::reconnect::PATH_STALL_AFTER.as_millis() as u64,"sni":server_name}),
     );
-    let socket =
-        crate::udp_evidence::ObservedUdp::new(quinn::TokioRuntime.wrap_udp_socket(raw)?, server);
+    crate::udp_evidence::enable_ip_recverr(&raw);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let err_sock = raw.try_clone().ok();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let err_sock = None;
+    let socket = crate::udp_evidence::ObservedUdp::new_with_error_socket(
+        quinn::TokioRuntime.wrap_udp_socket(raw)?,
+        server,
+        err_sock,
+    );
     let endpoint = Endpoint::new_with_abstract_socket(
         Default::default(),
         None,
@@ -195,6 +207,7 @@ pub async fn dial_profile(
     server_name_override: Option<&str>,
     limits: Option<&dodo_core::capacity::ClientLimits>,
     protocol: QuicProtocol,
+    protector: Option<&dyn dodo_core::SocketProtector>,
 ) -> Result<(Endpoint, Connection)> {
     ensure_safe_client_tls(server, tls_spec)?;
     let tls = quic_tls::build_client_config(tls_spec, camouflage, false, None)
@@ -219,7 +232,7 @@ pub async fn dial_profile(
             await_stage(
                 "quic_handshake",
                 server,
-                dial_with_config(server, Arc::new(tls), server_name, limits),
+                dial_with_config(server, Arc::new(tls), server_name, limits, protector),
             )
             .await
         }
@@ -255,6 +268,7 @@ pub async fn dial(server: SocketAddr) -> Result<(Endpoint, Connection)> {
         None,
         None,
         QuicProtocol::Auto,
+        None,
     )
     .await
 }

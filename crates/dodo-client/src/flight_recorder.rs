@@ -64,6 +64,7 @@ impl Buffer {
     }
 }
 struct Recorder {
+    dir: std::path::PathBuf,
     epoch: Instant,
     run: String,
     buffer: Mutex<Buffer>,
@@ -73,21 +74,30 @@ struct Recorder {
 }
 
 pub fn init() {
+    init_in(crate::persist::state_dir())
+}
+pub fn init_in(root: std::path::PathBuf) {
     RECORDER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Value>(256);
         let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let disk_error = Arc::new(Mutex::new(None));
         let error = disk_error.clone();
-        let dir = crate::persist::state_dir().join("diagnostics");
+        let dir = root.join("diagnostics");
+        let journal_dir = dir.clone();
         std::thread::spawn(move || {
-            let mut writer = Journal::new(dir);
+            let mut writer = Journal::new(journal_dir);
             for event in rx {
+                // Unit tests exercise the in-memory recorder without touching the user's journal.
+                if cfg!(test) {
+                    continue;
+                }
                 if let Err(e) = writer.append(&event) {
                     *error.lock().unwrap() = Some(e.to_string());
                 }
             }
         });
         Recorder {
+            dir,
             epoch: Instant::now(),
             run: uuid::Uuid::new_v4().to_string(),
             buffer: Mutex::new(Buffer {
@@ -169,7 +179,7 @@ pub fn export() -> Value {
     let b = r.buffer.lock().unwrap();
     json!({"schema": 1, "available": true, "run_id": r.run, "events": b.events, "incident_before": b.incident,
         "evicted_events": b.evicted, "dropped_events": r.dropped.load(std::sync::atomic::Ordering::Relaxed),
-        "disk_error": *r.disk_error.lock().unwrap(), "directory": crate::persist::state_dir().join("diagnostics"),
+        "disk_error": *r.disk_error.lock().unwrap(), "directory": r.dir,
         "limits": {"memory_events": MAX_EVENTS, "memory_bytes": MAX_MEMORY, "journal_files": 3, "journal_bytes_each": FILE_BYTES},
         "limitations": ["UDP send success means accepted by the local socket, not delivered to the server",
             "No client evidence can show ICMP already discarded at the router",
@@ -179,7 +189,10 @@ pub fn export() -> Value {
 
 pub fn persisted() -> Value {
     use std::io::{Read, Seek, SeekFrom};
-    let dir = crate::persist::state_dir().join("diagnostics");
+    let dir = RECORDER
+        .get()
+        .map(|r| r.dir.clone())
+        .unwrap_or_else(|| crate::persist::state_dir().join("diagnostics"));
     let files: Vec<Value> = [
         "incident.previous.json",
         "incident.json",

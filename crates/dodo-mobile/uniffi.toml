@@ -1,0 +1,14 @@
+[bindings.kotlin]
+package_name = "app.dodoplus.ffi"
+cdylib_name = "dodo_mobile"
+
+# Kotlin Exception already exposes message. Keep the Rust field and wire
+# format intact while avoiding a duplicate property in each exception class.
+[bindings.kotlin.rename]
+"MobileError.InvalidProfile.message" = "detail"
+"MobileError.InvalidRules.message" = "detail"
+"MobileError.NotConfigured.message" = "detail"
+"MobileError.AuthRequired.message" = "detail"
+"MobileError.Transport.message" = "detail"
+"MobileError.Tun.message" = "detail"
+"MobileError.Internal.message" = "detail"

@@ -177,6 +177,7 @@ pub const CLIENT_REPLACE_GRACE_MS: u64 = 8_000;
 /// SIGTERM grace for helper `--replace` (its own handler already calls `reset_all`).
 pub const HELPER_REPLACE_GRACE_MS: u64 = 3_000;
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn is_allowed_dodo_exe_path(path: &str) -> bool {
     path.ends_with("/dodo-helper")
         || path.ends_with("/app.dodoplus.helper")
@@ -206,7 +207,7 @@ fn is_dodo_process(pid: u32) -> bool {
         let path = s.trim_end_matches('\0');
         is_allowed_dodo_exe_path(path)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let exe_path = format!("/proc/{pid}/exe");
         if let Ok(target) = fs::read_link(&exe_path) {
@@ -226,7 +227,7 @@ fn is_dodo_process(pid: u32) -> bool {
         }
         false
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     {
         let _ = pid;
         false
@@ -347,17 +348,27 @@ mod tests {
 
     #[test]
     fn dodo_exe_path_allowlist_and_terminate_refuses_non_dodo_process() {
-        assert!(is_allowed_dodo_exe_path("/Library/PrivilegedHelperTools/app.dodoplus.helper"));
-        assert!(is_allowed_dodo_exe_path("/Applications/DodoPlus.app/Contents/Helpers/dodo-client"));
-        assert!(is_allowed_dodo_exe_path("/Applications/DodoPlus.app/Contents/Helpers/dodo-helper"));
-        assert!(is_allowed_dodo_exe_path("/Library/PrivilegedHelperTools/dodo-dns-stub"));
+        assert!(is_allowed_dodo_exe_path(
+            "/Library/PrivilegedHelperTools/app.dodoplus.helper"
+        ));
+        assert!(is_allowed_dodo_exe_path(
+            "/Applications/DodoPlus.app/Contents/Helpers/dodo-client"
+        ));
+        assert!(is_allowed_dodo_exe_path(
+            "/Applications/DodoPlus.app/Contents/Helpers/dodo-helper"
+        ));
+        assert!(is_allowed_dodo_exe_path(
+            "/Library/PrivilegedHelperTools/dodo-dns-stub"
+        ));
         assert!(!is_allowed_dodo_exe_path("/bin/sleep"));
         assert!(!is_allowed_dodo_exe_path("/tmp/evil-dodo-helper"));
 
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
+        let sleep = if cfg!(target_os = "android") {
+            "/system/bin/sleep"
+        } else {
+            "/bin/sleep"
+        };
+        let mut child = std::process::Command::new(sleep).arg("5").spawn().unwrap();
         let pid = child.id();
         terminate_pid(pid, 50);
         assert!(

@@ -34,6 +34,7 @@ struct FlowClass {
 }
 
 struct ClassifyState {
+    geo: Option<Arc<GeoDb>>,
     config: Config,
     engine: RuleEngine,
     server_peer: Option<IpAddr>,
@@ -44,7 +45,6 @@ struct ClassifyState {
 pub struct DeliveryHandle {
     state: Arc<RwLock<ClassifyState>>,
     pub ident: Arc<Mutex<DnsIdent>>,
-    pub geo: Option<Arc<GeoDb>>,
     flows: Arc<Mutex<LruMap<FlowId, FlowClass>>>,
     epoch: Instant,
     pub flow_cache_evictions: Arc<AtomicU64>,
@@ -58,9 +58,9 @@ impl DeliveryHandle {
                 config: cfg,
                 engine,
                 server_peer: None,
+                geo,
             })),
             ident: Arc::new(Mutex::new(DnsIdent::new())),
-            geo,
             flows: Arc::new(Mutex::new(LruMap::new(FLOW_CAP))),
             epoch: Instant::now(),
             flow_cache_evictions: Arc::new(AtomicU64::new(0)),
@@ -68,6 +68,13 @@ impl DeliveryHandle {
         }
     }
 
+    pub fn geo(&self) -> Option<Arc<GeoDb>> {
+        self.state.read().unwrap().geo.clone()
+    }
+    pub fn set_geo(&self, geo: Arc<GeoDb>) {
+        self.state.write().unwrap().geo = Some(geo);
+        self.flows.lock().unwrap().clear();
+    }
     pub fn set_mode(&self, mode: Mode) {
         let mut state = self.state.write().expect("delivery state");
         state.engine.set_mode(mode);
@@ -120,7 +127,7 @@ impl DeliveryHandle {
             dest,
             domain,
             state.server_peer,
-            self.geo.as_deref(),
+            state.geo.as_deref(),
         )
     }
 }
@@ -647,6 +654,7 @@ mod tests {
 
 /// Delay only the exit choice; the relay still owns and pins the TCP flow.
 pub(crate) struct SniRoute {
+    pub protector: Option<Arc<dyn dodo_core::SocketProtector>>,
     pub delivery: DeliveryHandle,
     pub tunnel: crate::session_slot::SessionSlot,
     pub ifindex: Option<u32>,
@@ -663,8 +671,13 @@ impl dodo_core::tcp_relay::DeferredRoute for SniRoute {
             .classify(IpAddr::V4(*dst.ip()), domain.as_deref())
         {
             Delivery::Direct => self
-                .ifindex
-                .map(|ifindex| dodo_core::TcpEgress::Bound { ifindex })
+                .protector
+                .clone()
+                .map(dodo_core::TcpEgress::Protected)
+                .or_else(|| {
+                    self.ifindex
+                        .map(|ifindex| dodo_core::TcpEgress::Bound { ifindex })
+                })
                 .ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::NotConnected,

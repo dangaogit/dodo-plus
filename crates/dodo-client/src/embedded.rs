@@ -1,0 +1,481 @@
+//! In-process control for a VPN service. The host owns profile/credential
+//! persistence. Never write imported secrets to desktop sidecars.
+use super::*;
+use crate::tun_io::{TunDevice, TunFraming};
+use dodo_core::{ClientProfile, capacity::ClientCapacity, profile::TransportMode};
+use std::net::Ipv4Addr;
+use tokio::sync::oneshot;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunRequest {
+    pub direct: Vec<String>,
+    pub exceptions: Vec<String>,
+    pub mtu: u32,
+    pub capture_ipv6: bool,
+    pub underlying: Vec<String>,
+}
+pub struct PlatformTun {
+    pub name: String,
+    pub fd: OwnedFd,
+    pub local: Ipv4Addr,
+    pub peer: Ipv4Addr,
+}
+pub trait PlatformTunProvider: Send + Sync {
+    fn establish(&self, spec: &TunRequest) -> Result<PlatformTun>;
+    fn release(&self);
+}
+pub(crate) struct TunRelease(Arc<dyn PlatformTunProvider>, Option<oneshot::Sender<()>>);
+impl Drop for TunRelease {
+    fn drop(&mut self) {
+        self.0.release();
+        if let Some(tx) = self.1.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+pub(super) struct Platform {
+    provider: Arc<dyn PlatformTunProvider>,
+    pub zone: Arc<dodo_dns_stub::Zone>,
+    pub capacity: ClientCapacity,
+    pub released: Option<oneshot::Receiver<()>>,
+    underlying: Vec<String>,
+    active: Option<(TunRequest, VirtualDns)>,
+    tcp_connect: bool,
+    pub parked: Option<TunnelStreams>,
+    mtu: u32,
+}
+impl Platform {
+    pub(super) fn local_ip(&self) -> Ipv4Addr {
+        self.active
+            .as_ref()
+            .map_or(Ipv4Addr::new(10, 8, 0, 2), |(_, dns)| dns.local)
+    }
+    fn request(&self, cfg: &Config, ipv6: bool) -> TunRequest {
+        TunRequest {
+            direct: cfg.capture_direct_cidrs(),
+            exceptions: cfg.capture_exception_cidrs(),
+            mtu: self.mtu,
+            capture_ipv6: ipv6,
+            underlying: self.underlying.clone(),
+        }
+    }
+    pub fn forget_tun(&mut self) {
+        self.active = None;
+    }
+}
+
+pub struct EmbeddedClient {
+    state: SharedState,
+    dir: PathBuf,
+    shutdown: watch::Sender<bool>,
+}
+impl Drop for EmbeddedClient {
+    fn drop(&mut self) {
+        self.shutdown.send_replace(true);
+    }
+}
+
+impl EmbeddedClient {
+    /// Construct inside the host's multithreaded Tokio runtime.
+    pub fn new(
+        protector: Arc<dyn dodo_core::SocketProtector>,
+        provider: Arc<dyn PlatformTunProvider>,
+        zone: dodo_dns_stub::Zone,
+        dir: PathBuf,
+    ) -> Self {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut st = AppState::new(&ControlConfig {
+            sock_path: Default::default(),
+            server: None,
+            transport: Default::default(),
+            transport_override: None,
+            tcp_server: None,
+            transport_key: String::new(),
+            helper_sock: Default::default(),
+            no_helper: true,
+            tun_mock_pair: None,
+            apply_netcfg: false,
+            no_tun_pump: false,
+            initial_config: Config::example(),
+            dns_stub: None,
+            session_token: None,
+            username: None,
+            password: None,
+            tls: Default::default(),
+            camouflage: String::new(),
+            ech_enabled: false,
+            ech_config_list_b64: None,
+            sni: None,
+            profile_yaml: None,
+            replace: false,
+            initial_config_path: None,
+        });
+        st.socket_protector = Some(protector);
+        st.platform = Some(Platform {
+            provider,
+            zone: Arc::new(zone),
+            capacity: crate::persist::EMBEDDED_DIR
+                .sync_scope(dir.clone(), crate::persist::load_prefs)
+                .capacity,
+            released: None,
+            underlying: vec![],
+            active: None,
+            tcp_connect: false,
+            parked: None,
+            mtu: dodo_core::tun_mtu(),
+        });
+        let state = Arc::new(Mutex::new(st));
+        let (shutdown, mut rx) = watch::channel(false);
+        let shared = state.clone();
+        tokio::spawn(crate::persist::EMBEDDED_DIR.scope(dir.clone(), async move {
+            auto_reconnect_loop(shared, &mut rx).await
+        }));
+        Self {
+            state,
+            shutdown,
+            dir,
+        }
+    }
+    pub async fn apply_profile(
+        &self,
+        profile: ClientProfile,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Result<()> {
+        let cfg = profile.load_rules()?;
+        let cfg = if cfg.rules.is_empty() {
+            let disk = crate::persist::EMBEDDED_DIR
+                .sync_scope(self.dir.clone(), crate::persist::load_disk_rules)?;
+            crate::persist::prefer_rules(Some(cfg), disk)
+        } else {
+            cfg
+        };
+        let rules = RuleEngine::from_config(&cfg)?;
+        let server = profile.remote_addr()?;
+        let tcp = profile
+            .transport
+            .tls_tcp_remote
+            .as_ref()
+            .map(|_| profile.tls_tcp_addr(server))
+            .transpose()?;
+        let yaml = serde_yaml::to_string(&profile)?;
+        let lifecycle = self.state.lock().await.lifecycle.clone();
+        let _lock = lifecycle.lock().await;
+        let mut st = self.state.lock().await;
+        anyhow::ensure!(
+            !st.want_connected && !st.connected,
+            "disconnect before importing a profile"
+        );
+        st.username = None;
+        st.password = None;
+        st.session_token = None;
+        apply_imported_profile_to_state(&mut st, &profile, server, tcp, None);
+        st.no_helper = true;
+        st.no_tun_pump = false;
+        st.apply_netcfg = false;
+        st.transport_override = crate::persist::EMBEDDED_DIR
+            .sync_scope(self.dir.clone(), crate::persist::load_prefs)
+            .transport_by_profile
+            .get(&st.transport_key)
+            .copied();
+        st.profile_yaml = Some(yaml);
+        st.username = username.or(st.username.take());
+        st.password = password.or(st.password.take());
+        crate::flight_recorder::protect(
+            st.password
+                .iter()
+                .chain(st.session_token.iter())
+                .chain(st.tls.key_pem.iter())
+                .cloned(),
+        );
+        st.dns_log.clear();
+        st.delivery = DeliveryHandle::from_parts(cfg.clone(), rules.clone(), st.delivery.geo());
+        st.mode = cfg.mode;
+        st.config_doc = cfg;
+        st.rules = rules;
+        st.last_error = None;
+        Ok(())
+    }
+    pub async fn request(&self, req: ControlRequest) -> ControlResponse {
+        match req {
+            ControlRequest::SetCredentials { username, password } => {
+                crate::flight_recorder::protect([password.clone()]);
+                let mut st = self.state.lock().await;
+                st.username = Some(username);
+                st.password = Some(password);
+                return ControlResponse::Ok;
+            }
+            ControlRequest::ImportProfile { .. }
+            | ControlRequest::SetPrefs { .. }
+            | ControlRequest::LoadConfig { .. }
+            | ControlRequest::ReloadConfig => {
+                return ControlResponse::Error {
+                    code: "embedded".into(),
+                    message: "use embedded configuration methods".into(),
+                };
+            }
+            _ => {}
+        }
+        let lifecycle = matches!(req, ControlRequest::Connect | ControlRequest::Disconnect);
+        let resp = crate::persist::EMBEDDED_DIR
+            .scope(self.dir.clone(), Box::pin(dispatch(req, &self.state)))
+            .await
+            .0;
+        if lifecycle {
+            self.state.lock().await.last_error = match &resp {
+                ControlResponse::Error { message, .. } => {
+                    Some(crate::flight_recorder::redact(message))
+                }
+                _ => None,
+            };
+        }
+        resp
+    }
+    pub async fn virtual_dns_ip(&self) -> Option<Ipv4Addr> {
+        let st = self.state.lock().await;
+        Some(st.platform.as_ref()?.active.as_ref()?.1.peer)
+    }
+    pub async fn capacity(&self) -> ClientCapacity {
+        self.state
+            .lock()
+            .await
+            .platform
+            .as_ref()
+            .unwrap()
+            .capacity
+            .clone()
+    }
+    pub async fn preferences(
+        &self,
+        mode: Option<TransportMode>,
+        capacity: ClientCapacity,
+    ) -> Result<()> {
+        capacity.validate()?;
+        let mut st = self.state.lock().await;
+        if mode == Some(TransportMode::TlsTcp) {
+            anyhow::ensure!(st.tcp_server.is_some(), "profile has no TCP endpoint");
+        }
+        if st
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.mode() == TransportMode::TlsTcp)
+            && let Some(n) = capacity.tcp_channels
+        {
+            anyhow::ensure!(
+                n <= st.health.limits.peer_tcp_channels,
+                "TCP channels exceed peer limit"
+            );
+        }
+        crate::persist::EMBEDDED_DIR.sync_scope(self.dir.clone(), || {
+            let mut prefs = crate::persist::load_prefs();
+            prefs.capacity = capacity.clone();
+            if let Some(mode) = mode {
+                prefs
+                    .transport_by_profile
+                    .insert(st.transport_key.clone(), mode);
+            }
+            crate::persist::write_prefs(&prefs)
+        })?;
+        st.transport_override = mode.or(st.transport_override);
+        st.platform.as_mut().unwrap().capacity = capacity;
+        Ok(())
+    }
+    pub async fn reload_geoip(&self, geo: GeoDb) {
+        self.state.lock().await.delivery.set_geo(Arc::new(geo));
+    }
+    pub async fn network_changed(&self, prefixes: Vec<String>, handover: bool) -> Result<()> {
+        let lifecycle = {
+            let mut st = self.state.lock().await;
+            st.system_dns = crate::system_dns::discover();
+            let platform = st.platform.as_mut().unwrap();
+            let handover = handover || platform.underlying != prefixes;
+            platform.underlying = prefixes;
+            st.dns_epoch.send_modify(|e| *e = e.wrapping_add(1));
+            st.dns_cache.clear();
+            st.dns_neg.clear();
+            if !handover || !st.want_connected || !st.session_was_up {
+                return Ok(());
+            }
+            st.connect_revision = st.connect_revision.wrapping_add(1);
+            st.connect_cancel.notify_waiters();
+            st.lifecycle.clone()
+        };
+        let _lock = lifecycle.lock().await;
+        let mut st = self.state.lock().await;
+        if !st.want_connected {
+            return Ok(());
+        }
+        st.clear_transport();
+        // Reuse the descriptor but retire every old DIRECT mapping, including
+        // deferred SNI flows. A changed subnet is replanned on redial.
+        if st.mode == Mode::Off {
+            stop_reader(&mut st);
+        } else if let Some(session) = &st.pump_session {
+            let tun = session.tun.clone();
+            let dns = st
+                .platform
+                .as_ref()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .1
+                .clone();
+            let name = st.tun_name.take();
+            stop_reader(&mut st);
+            st.tun_name = name;
+            start_reader(&self.state, &mut st, tun, dns, None);
+        }
+        st.reconnect_nudge.notify_one();
+        Ok(())
+    }
+    pub async fn shutdown(&self) {
+        self.shutdown.send_replace(true);
+        self.request(ControlRequest::Disconnect).await;
+    }
+}
+
+fn opts(st: &AppState, dns: VirtualDns) -> tun_pump::PumpOpts {
+    tun_pump::PumpOpts {
+        tun_framing: TunFraming::RawL3,
+        socket_protector: st.socket_protector.clone(),
+        virtual_dns: Some(dns),
+        traffic: st.traffic.clone(),
+        health: st.health.clone(),
+        delivery: st.delivery.clone(),
+        ifindex: None,
+        quic: st.connection.clone(),
+        tcp_connect: st.platform.as_ref().unwrap().tcp_connect,
+        sni_peek: st
+            .profile_yaml
+            .as_deref()
+            .and_then(|s| ClientProfile::from_yaml_str(s).ok())
+            .is_none_or(|p| p.delivery.sni_peek),
+    }
+}
+fn stop_reader(st: &mut AppState) {
+    if let Some(s) = st.pump_session.take() {
+        s.slot.clear();
+    }
+    if let Some(task) = st.pump.take() {
+        task.abort();
+    }
+    st.tun_name = None;
+}
+fn start_reader(
+    state: &SharedState,
+    st: &mut AppState,
+    tun: Arc<TunDevice>,
+    dns: VirtualDns,
+    streams: Option<TunnelStreams>,
+) {
+    let (task, session) = tun_pump::start_capture(tun, streams, opts(st, dns));
+    session_lifecycle::watch_capture(state.clone(), session.clone());
+    st.pump_session = Some(session);
+    st.pump = Some(task);
+}
+fn replace_tun(
+    state: &SharedState,
+    st: &mut AppState,
+    spec: TunRequest,
+    streams: Option<TunnelStreams>,
+) -> Result<()> {
+    let platform = st.platform.as_ref().unwrap();
+    let tun = platform
+        .provider
+        .establish(&spec)
+        .context("platform TUN establish")?;
+    let (tx, rx) = oneshot::channel();
+    let release = TunRelease(platform.provider.clone(), Some(tx));
+    let fd = crate::tun_io::TunFd::platform(tun.fd, release).context("platform TUN fd")?;
+    let dns = VirtualDns {
+        state: Arc::downgrade(state),
+        zone: platform.zone.clone(),
+        peer: tun.peer,
+        local: tun.local,
+    };
+    let streams = streams.or_else(|| st.platform.as_mut().unwrap().parked.take());
+    if streams.is_none()
+        && let Some(session) = &st.pump_session
+    {
+        session.tun.switch(Some(fd));
+    } else {
+        stop_reader(st);
+        let device = Arc::new(TunDevice::platform());
+        device.switch(Some(fd));
+        start_reader(state, st, device, dns.clone(), streams);
+    }
+    let platform = st.platform.as_mut().unwrap();
+    platform.released = Some(rx);
+    platform.active = Some((spec, dns));
+    st.tun_name = Some(tun.name);
+    Ok(())
+}
+pub(super) fn install(
+    state: &SharedState,
+    st: &mut AppState,
+    streams: TunnelStreams,
+    tcp: bool,
+    datagrams: bool,
+) -> Result<()> {
+    let platform = st.platform.as_mut().unwrap();
+    platform.tcp_connect = tcp;
+
+    platform.mtu = dodo_core::tun_mtu::datagram_mtu(
+        dodo_core::tun_mtu(),
+        st.connection
+            .as_ref()
+            .filter(|_| datagrams)
+            .and_then(|c| c.max_datagram_size()),
+    );
+    if st.mode == Mode::Off {
+        platform.parked = Some(streams);
+        return Ok(());
+    }
+    let spec = platform.request(&st.config_doc, st.ipv6.capture);
+    if let Some((old, dns)) = &platform.active
+        && *old == spec
+        && let Some(session) = &st.pump_session
+    {
+        let dns = dns.clone();
+        session.install(streams, &opts(st, dns));
+        return Ok(());
+    }
+    replace_tun(state, st, spec, Some(streams))
+}
+pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> {
+    let rules = RuleEngine::from_config(&cfg)?;
+    let lifecycle = state.lock().await.lifecycle.clone();
+    let _lock = lifecycle.lock().await;
+    let mut st = state.lock().await;
+    let platform = st.platform.as_ref().unwrap();
+    let spec = platform.request(&cfg, st.ipv6.capture);
+    let mut released = None;
+    if cfg.mode == Mode::Off {
+        if let Some(session) = &st.pump_session {
+            session.tun.switch(None);
+        }
+        st.tun_name = None;
+        let platform = st.platform.as_mut().unwrap();
+        platform.forget_tun();
+        released = platform.released.take();
+    } else if st.want_connected
+        && st.session_was_up
+        && platform.active.as_ref().is_none_or(|(old, _)| *old != spec)
+    {
+        replace_tun(state, &mut st, spec, None)?;
+    }
+    let persisted = crate::persist::write_rules_yaml(&serde_yaml::to_string(&cfg)?);
+    st.mode = cfg.mode;
+    st.delivery.replace(cfg.clone(), rules.clone());
+    st.config_doc = cfg;
+    st.rules = rules;
+    st.dns_epoch.send_modify(|e| *e = e.wrapping_add(1));
+    st.dns_cache.clear();
+    st.dns_neg.clear();
+    drop(st);
+    if let Some(done) = released {
+        let _ = done.await;
+    }
+    persisted.map(|_| ())
+}

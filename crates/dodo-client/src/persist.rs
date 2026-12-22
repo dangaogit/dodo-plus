@@ -15,7 +15,13 @@ pub struct StoredCredentials {
     pub password: String,
 }
 
+// Scope every embedded dispatch and the reconnect loop without changing
+// process environment or pointing desktop persistence at the VPN sandbox.
+tokio::task_local! {pub(crate) static EMBEDDED_DIR:PathBuf;}
 pub fn state_dir() -> PathBuf {
+    if let Ok(dir) = EMBEDDED_DIR.try_with(Clone::clone) {
+        return dir;
+    }
     if let Ok(p) = std::env::var("DODO_STATE_DIR") {
         if !p.is_empty() {
             return PathBuf::from(p);

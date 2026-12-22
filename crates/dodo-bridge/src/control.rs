@@ -453,7 +453,7 @@ pub fn peer_uid_raw(fd: std::os::unix::io::RawFd) -> std::io::Result<u32> {
         }
         Ok(uid as u32)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mut cred = libc::ucred {
             pid: 0,
@@ -480,7 +480,8 @@ pub fn peer_uid_raw(fd: std::os::unix::io::RawFd) -> std::io::Result<u32> {
         target_os = "ios",
         target_os = "freebsd",
         target_os = "openbsd",
-        target_os = "linux"
+        target_os = "linux",
+        target_os = "android"
     )))]
     {
         let _ = fd;

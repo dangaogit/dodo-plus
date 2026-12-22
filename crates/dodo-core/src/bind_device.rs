@@ -27,7 +27,7 @@ pub fn bind_ipv4_ifindex(fd: RawFd, ifindex: u32) -> std::io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mut name = [0u8; libc::IF_NAMESIZE];
         let ptr =
@@ -49,7 +49,7 @@ pub fn bind_ipv4_ifindex(fd: RawFd, ifindex: u32) -> std::io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     {
         let _ = fd;
         Err(std::io::Error::other("device bind unsupported on this OS"))

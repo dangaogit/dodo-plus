@@ -136,6 +136,7 @@ async fn run_ping(server: SocketAddr, profile: Option<&ClientProfile>) -> Result
             p.sni.as_deref(),
             None,
             p.transport.quic_protocol,
+            None,
         )
         .await?;
         let token = quic::ping_roundtrip(&conn).await?;
