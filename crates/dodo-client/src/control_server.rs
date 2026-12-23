@@ -981,32 +981,23 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 ),
             }
         }
-        ControlRequest::DebugIcmpProbe { dst } => {
-            if !debug_probes_enabled() {
-                return (
-                    ControlResponse::Error {
-                        code: "debug_probe_disabled".into(),
-                        message: "debug probes are disabled in release builds".into(),
-                    },
-                    false,
-                );
-            }
-            match do_debug_icmp_probe(state, &dst).await {
-                Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
-                Err(e) => (
-                    ControlResponse::Error {
-                        code: if e.is::<tokio::time::error::Elapsed>() {
-                            "icmp_timeout"
-                        } else {
-                            "debug_icmp_probe_failed"
-                        }
-                        .into(),
-                        message: format!("{e:#}"),
-                    },
-                    false,
-                ),
-            }
-        }
+        // Desktop and mobile use this fixed-payload echo for tunnel latency
+        // in all builds. Keep the legacy wire name for existing clients.
+        ControlRequest::DebugIcmpProbe { dst } => match do_debug_icmp_probe(state, &dst).await {
+            Ok(reply_hex) => (ControlResponse::Injected { reply_hex }, false),
+            Err(e) => (
+                ControlResponse::Error {
+                    code: if e.is::<tokio::time::error::Elapsed>() {
+                        "icmp_timeout"
+                    } else {
+                        "debug_icmp_probe_failed"
+                    }
+                    .into(),
+                    message: format!("{e:#}"),
+                },
+                false,
+            ),
+        },
         ControlRequest::GetNetcfg => match do_get_netcfg(state).await {
             Ok(resp) => (resp, false),
             Err(e) => (
@@ -3226,6 +3217,20 @@ mod trace_target_tests {
         );
         assert_eq!(st.password.as_deref(), Some("new-pw"));
         assert!(st.session_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn tunnel_latency_probe_reaches_session_check_in_release() {
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(make_test_state()));
+        let request = super::ControlRequest::DebugIcmpProbe {
+            dst: "1.1.1.1".into(),
+        };
+        let (response, _) = super::dispatch(request, &state).await;
+        assert!(
+            matches!(&response, super::ControlResponse::Error { code, message }
+                if code == "debug_icmp_probe_failed" && message == "not connected"),
+            "{response:?}"
+        );
     }
 
     #[tokio::test]

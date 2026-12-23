@@ -8,6 +8,8 @@
 
 ## APK 与签名
 
+Gradle 的 `assembleDebug` 和 `assembleRelease` 共用 `app/src/main/jniLibs` 中已有的 Rust 库。修改 Rust 代码后，请在仓库根目录运行 `./scripts/build-android.sh --debug --apk` 或 `./scripts/build-android.sh --release --apk`，同步重建原生库、绑定和 APK。两种构建均支持隧道延迟探测。
+
 - Debug 输出到 `app/build/outputs/apk/debug/app-debug.apk`。Release 输出到 `app/build/outputs/apk/release/app-release.apk`，启用 R8 优化、混淆和资源压缩。`app/proguard-rules.pro` 保留 JNA 与 UniFFI 的反射和回调接口。发布时请按版本归档 `app/build/outputs/mapping/release/mapping.txt`。
 - 正式签名需要同时提供四个非空环境变量。将 `DODO_KEYSTORE_PATH` 设为现有密钥库的路径（推荐绝对路径），`DODO_KEYSTORE_PASSWORD` 设为库密码，`DODO_KEY_ALIAS` 设为签名别名，`DODO_KEY_PASSWORD` 设为私钥密码。请通过本地环境或 CI 的密钥管理功能提供这些值，避免提交密钥和密码。
 - 任一变量为空或文件不存在时，Release 自动用本机 Debug 密钥签名，可直接安装到 Android 16+ 手机或鸿蒙卓易通试用。正式发布前请用 SDK Build Tools 的 `apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk` 核对证书指纹。**Debug 密钥仅供试用**。同包名应用更换签名后无法直接覆盖安装，卸载会清除本地配置和凭据。

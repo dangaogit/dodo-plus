@@ -483,6 +483,7 @@ rules:
         .unwrap();
     let status = engine.connect().unwrap();
     assert_eq!(status.tcp_data_channels, 2);
+    engine.probe_tunnel_latency(None).unwrap();
     assert_eq!(engine.reestablish_tun().unwrap().tcp_data_channels, 2);
     let before = host.calls.load(Ordering::SeqCst);
     engine
