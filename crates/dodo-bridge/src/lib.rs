@@ -9,3 +9,6 @@ pub mod rules;
 
 pub use control::{ControlRequest, ControlResponse};
 pub use helper::{HELPER_VERSION, HelperRequest, HelperResponse};
+
+#[cfg(windows)]
+mod windows;

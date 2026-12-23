@@ -1,7 +1,7 @@
-//! IPv4 addresses and routes for Android's VpnService.Builder.
+//! Shared TUN address allocation and Android / Windows route planning.
 
-use ipnet::Ipv4Net;
-use std::net::Ipv4Addr;
+use ipnet::{Ipv4Net, Ipv6Net};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TunSubnet {
@@ -77,6 +77,29 @@ fn subtract_into(net: Ipv4Net, holes: &[Ipv4Net], out: &mut Vec<Ipv4Net>) {
     }
 }
 
+fn protected_prefixes(
+    exception_cidrs: &[Ipv4Net],
+    tun_subnet: Ipv4Net,
+    fake_ip_subnet: Option<Ipv4Net>,
+) -> Vec<Ipv4Net> {
+    let mut protected = vec![tun_subnet.trunc()];
+    protected.extend(fake_ip_subnet.map(|net| net.trunc()));
+    protected.extend(exception_cidrs.iter().map(Ipv4Net::trunc));
+    protected.sort_unstable();
+    protected.dedup();
+
+    protected
+}
+
+fn direct_routes(direct_cidrs: &[Ipv4Net], protected: &[Ipv4Net]) -> Vec<Ipv4Net> {
+    let holes = disjoint_prefixes(protected);
+    let mut exclude_routes = Vec::new();
+    for net in disjoint_prefixes(direct_cidrs) {
+        subtract_into(net, &holes, &mut exclude_routes);
+    }
+    exclude_routes
+}
+
 /// Keep all protected prefixes out of excludeRoute, even if a DIRECT rule
 /// equals or lies entirely inside one of them.
 pub fn plan_android_routes(
@@ -85,22 +108,64 @@ pub fn plan_android_routes(
     tun_subnet: Ipv4Net,
     fake_ip_subnet: Option<Ipv4Net>,
 ) -> AndroidRoutePlan {
-    let mut protected = vec![tun_subnet.trunc()];
-    protected.extend(fake_ip_subnet.map(|net| net.trunc()));
-    protected.extend(exception_cidrs.iter().map(Ipv4Net::trunc));
-    protected.sort_unstable();
-    protected.dedup();
-
-    let holes = disjoint_prefixes(&protected);
-    let mut exclude_routes = Vec::new();
-    for net in disjoint_prefixes(direct_cidrs) {
-        subtract_into(net, &holes, &mut exclude_routes);
-    }
+    let protected = protected_prefixes(exception_cidrs, tun_subnet, fake_ip_subnet);
+    let exclude_routes = direct_routes(direct_cidrs, &protected);
     let mut include_routes = vec![Ipv4Net::default()];
     include_routes.extend(protected.into_iter().filter(|net| net.prefix_len() != 0));
     AndroidRoutePlan {
         include_routes,
         exclude_routes,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsRoutePlan {
+    pub tun_capture_routes: Vec<Ipv4Net>,
+    pub physical_bypass_routes: Vec<Ipv4Net>,
+    pub ipv6_capture_routes: [Ipv6Net; 2],
+}
+
+/// Keep the physical default gateway intact. Even an explicit server host
+/// route must not punch through TUN, Fake-IP or a capture exception.
+pub fn plan_windows_routes(
+    direct_cidrs: &[Ipv4Net],
+    exception_cidrs: &[Ipv4Net],
+    server_ipv4: Option<Ipv4Addr>,
+    tun_subnet: Ipv4Net,
+    fake_ip_subnet: Option<Ipv4Net>,
+) -> WindowsRoutePlan {
+    let mut protected = protected_prefixes(exception_cidrs, tun_subnet, fake_ip_subnet);
+    let mut tun_capture_routes = vec![
+        Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 1),
+        Ipv4Net::new_assert(Ipv4Addr::new(128, 0, 0, 0), 1),
+    ];
+    tun_capture_routes.extend(protected.iter().copied().filter(|net| net.prefix_len() > 1));
+
+    // Reserve the /32 before subtraction to avoid overlapping DIRECT routes.
+    let server = server_ipv4
+        .filter(|ip| !protected.iter().any(|net| net.contains(ip)))
+        .map(|ip| Ipv4Net::new_assert(ip, 32));
+    protected.extend(server);
+    let mut physical_bypass_routes = Vec::new();
+    for net in direct_routes(direct_cidrs, &protected) {
+        // A DIRECT /1 must outrank the corresponding Wintun /1.
+        if net.prefix_len() == 1 {
+            physical_bypass_routes.extend(net.subnets(2).unwrap());
+        } else {
+            physical_bypass_routes.push(net);
+        }
+    }
+    if let Some(host) = server {
+        let index = physical_bypass_routes.partition_point(|net| *net < host);
+        physical_bypass_routes.insert(index, host);
+    }
+    WindowsRoutePlan {
+        tun_capture_routes,
+        physical_bypass_routes,
+        ipv6_capture_routes: [
+            Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 1),
+            Ipv6Net::new_assert(Ipv6Addr::from(1u128 << 127), 1),
+        ],
     }
 }
 
@@ -251,6 +316,142 @@ mod tests {
         assert_eq!(
             subtract_ipv4_nets(net("0.0.0.0/0"), &[net("0.0.0.0/32")]).len(),
             32
+        );
+    }
+
+    #[test]
+    fn windows_split_defaults_and_server_without_direct_rules() {
+        let tun = allocate_tun_subnet(&[net("10.8.0.0/16")]);
+        let server = net("203.0.113.8/32");
+        let plan = plan_windows_routes(&[], &[], Some(server.addr()), tun.subnet, None);
+        assert_eq!(
+            plan.tun_capture_routes,
+            [net("0.0.0.0/1"), net("128.0.0.0/1"), tun.subnet]
+        );
+        assert_eq!(plan.physical_bypass_routes, [server]);
+        assert_eq!(
+            plan.ipv6_capture_routes,
+            [
+                "::/1".parse::<Ipv6Net>().unwrap(),
+                "8000::/1".parse().unwrap()
+            ]
+        );
+        assert!(
+            plan_windows_routes(&[], &[], None, tun.subnet, None)
+                .physical_bypass_routes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn windows_bypass_is_disjoint_and_never_covers_dns_fake_or_exceptions() {
+        let tun = net("10.8.0.0/30");
+        let fake = net("198.18.0.0/15");
+        let exception = net("10.9.0.0/16");
+        let server = net("10.10.0.1/32");
+        let mut direct = [
+            net("10.0.0.0/8"),
+            net("10.8.0.1/32"),
+            net("198.0.0.0/8"),
+            fake,
+            server,
+            net("10.1.2.3/8"),
+        ];
+        let plan = plan_windows_routes(
+            &direct,
+            &[exception, net("10.9.1.2/16"), tun],
+            Some(server.addr()),
+            tun,
+            Some(fake),
+        );
+        let bypass = &plan.physical_bypass_routes;
+        assert!(bypass.contains(&server));
+        assert!(
+            bypass
+                .windows(2)
+                .all(|pair| pair[0].broadcast() < pair[1].network())
+        );
+        for protected in [tun, fake, exception] {
+            assert_eq!(
+                plan.tun_capture_routes
+                    .iter()
+                    .filter(|&&n| n == protected)
+                    .count(),
+                1
+            );
+            assert!(bypass.iter().all(|&n| !overlaps(n, protected)));
+        }
+        for ip in [
+            "10.7.255.255",
+            "10.8.0.4",
+            "10.10.0.0",
+            "10.10.0.2",
+            "198.17.255.255",
+            "198.20.0.0",
+        ] {
+            assert!(
+                bypass
+                    .iter()
+                    .any(|n| n.contains(&ip.parse::<Ipv4Addr>().unwrap())),
+                "{ip}"
+            );
+        }
+        direct.reverse();
+        assert_eq!(
+            plan,
+            plan_windows_routes(&direct, &[exception], Some(server.addr()), tun, Some(fake))
+        );
+    }
+
+    #[test]
+    fn windows_protected_prefixes_win_even_over_server_host_routes() {
+        let tun = net("10.8.0.0/30");
+        let fake = net("198.18.0.0/15");
+        for ip in ["10.8.0.1", "198.19.255.255", "192.0.2.99"] {
+            let server = ip.parse::<Ipv4Addr>().unwrap();
+            let plan = plan_windows_routes(
+                &[Ipv4Net::default()],
+                &[net("192.0.2.0/24")],
+                Some(server),
+                tun,
+                Some(fake),
+            );
+            assert!(
+                plan.physical_bypass_routes
+                    .iter()
+                    .all(|n| !n.contains(&server))
+            );
+        }
+        let plan = plan_windows_routes(
+            &[Ipv4Net::default()],
+            &[Ipv4Net::default(), net("128.0.0.0/1")],
+            None,
+            tun,
+            None,
+        );
+        assert!(plan.physical_bypass_routes.is_empty());
+        assert_eq!(
+            plan.tun_capture_routes,
+            [net("0.0.0.0/1"), net("128.0.0.0/1"), tun]
+        );
+    }
+
+    #[test]
+    fn windows_direct_default_outprioritizes_split_defaults_without_leaks() {
+        let tun = net("10.8.0.0/30");
+        let plan = plan_windows_routes(&[Ipv4Net::default()], &[], None, tun, None);
+        let routes = plan.physical_bypass_routes;
+        assert!(
+            routes
+                .iter()
+                .all(|&n| n.prefix_len() > 1 && !overlaps(n, tun))
+        );
+        assert_eq!(
+            routes
+                .iter()
+                .map(|n| 1u64 << (32 - n.prefix_len()))
+                .sum::<u64>(),
+            (1u64 << 32) - 4
         );
     }
 }

@@ -1,6 +1,6 @@
-//! Managed `dodo-client` subprocess supervision and macOS LaunchDaemon installer.
+//! Managed `dodo-client` subprocess supervision on Unix and Windows.
 //!
-//! When `dodo-plus` is launched from a packaged `DodoPlus.app` bundle (or a local
+//! On Unix, when `dodo-plus` is launched from a packaged `DodoPlus.app` bundle (or a local
 //! `target/{debug,release}` build), this module:
 //! 1. Discovers `Contents/Helpers/dodo-client` (or sibling `dodo-client`) and starts it
 //!    automatically if no `dodo-client` is already listening on the control socket.
@@ -11,17 +11,27 @@
 //! 3. Cleanly stops only a `dodo-client` child spawned by this UI process on shutdown,
 //!    leaving system LaunchDaemons and external `dodo-client` instances untouched.
 
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::net::UdpSocket;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+pub use windows::ClientSupervisor;
+
 /// System LaunchDaemon helper socket path on macOS.
+#[cfg(unix)]
 pub const LAUNCH_DAEMON_HELPER_SOCK: &str = "/var/run/dodo-plus/helper.sock";
 /// Ephemeral / mock helper socket path.
+#[cfg(unix)]
 pub const EPHEMERAL_HELPER_SOCK: &str = "/tmp/dodo-plus-helper.sock";
 
 #[cfg(target_os = "macos")]
@@ -42,6 +52,7 @@ const HELPER_VERSION_DEST: &str = "/Library/PrivilegedHelperTools/app.dodoplus.h
 const DNS_VERSION_DEST: &str = "/Library/PrivilegedHelperTools/app.dodoplus.dns-stub.version";
 
 /// Embedded macOS LaunchDaemon bundle paths discovered inside `DodoPlus.app/Contents/`.
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct BundledDaemons {
     pub helper: PathBuf,
@@ -52,6 +63,7 @@ pub struct BundledDaemons {
     pub stamp: Option<PathBuf>,
 }
 
+#[cfg(unix)]
 impl BundledDaemons {
     /// Inspects `<exe_dir>/..` (i.e. `DodoPlus.app/Contents`) for embedded helper binaries and plists.
     pub fn discover() -> Option<Self> {
@@ -102,6 +114,7 @@ impl BundledDaemons {
 }
 
 /// Manages an optional UI-owned `dodo-client` child process for the worker thread.
+#[cfg(unix)]
 pub struct ClientSupervisor {
     sock_path: PathBuf,
     owned_child: Option<Child>,
@@ -109,6 +122,7 @@ pub struct ClientSupervisor {
     last_spawn_attempt: Option<Instant>,
 }
 
+#[cfg(unix)]
 impl ClientSupervisor {
     pub fn new(sock_path: PathBuf) -> Self {
         Self {
@@ -324,6 +338,7 @@ impl Drop for ClientSupervisor {
 }
 
 /// Resolves `dodo-client` binary: `$DODO_CLIENT_BIN` -> `Contents/Helpers/dodo-client` -> sibling binary.
+#[cfg(unix)]
 pub fn resolve_client_binary() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("DODO_CLIENT_BIN")
         && !env_path.trim().is_empty()
@@ -453,7 +468,7 @@ pub fn install_privileged_daemons_if_needed() -> Result<(), String> {
     Err("LaunchDaemons installed but helper socket or DNS stub (:53) did not become ready".into())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn install_privileged_daemons_if_needed() -> Result<(), String> {
     Ok(())
 }
@@ -567,10 +582,19 @@ pub(crate) fn state_dir() -> PathBuf {
     {
         return PathBuf::from(custom);
     }
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join(".config").join("dodo-plus")
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
+        PathBuf::from(base).join(dodo_bridge::control::WINDOWS_PROGRAM_DATA_SUBDIR)
+    }
+    #[cfg(unix)]
+    {
+        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+        home.join(".config").join("dodo-plus")
+    }
 }
 
+#[cfg(unix)]
 fn open_log_pair(path: &Path) -> Option<(fs::File, fs::File)> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok()?;
@@ -599,13 +623,15 @@ fn open_log_pair(path: &Path) -> Option<(fs::File, fs::File)> {
 }
 
 pub fn control_sock_connectable(path: &Path) -> bool {
-    dodo_bridge::control::connect_same_uid(path).is_ok()
+    dodo_bridge::control::connect_control_endpoint(path, Duration::ZERO).is_ok()
 }
 
+#[cfg(unix)]
 pub fn unix_sock_connectable(path: &Path) -> bool {
     dodo_bridge::control::connect_verified(path).is_ok()
 }
 
+#[cfg(unix)]
 pub fn dns_stub_reachable(host: &str, port: u16) -> bool {
     // Minimal DNS A query for example.com
     const QUERY: [u8; 29] = [
@@ -628,6 +654,7 @@ fn env_flag(name: &str) -> bool {
     std::env::var(name).ok().as_deref() == Some("1")
 }
 
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
@@ -635,6 +662,7 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
 pub fn field_value(text: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
     for line in text.lines() {
@@ -649,17 +677,17 @@ pub fn field_value(text: &str, key: &str) -> Option<String> {
     None
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 fn shell_single_quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 fn applescript_string_literal(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -762,5 +790,324 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use dodo_bridge::control::{DEFAULT_CONTROL_ENDPOINT, WINDOWS_SERVICE_NAME, windows_pipe_path};
+    use std::io::{self, Write};
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        Storage::FileSystem::SECURITY_IDENTIFICATION,
+        System::{
+            Pipes::GetNamedPipeServerProcessId,
+            Services::{
+                CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
+                SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS,
+                SERVICE_STOPPED, StartServiceW,
+            },
+            Threading::{GetExitCodeProcess, GetProcessId, WaitForSingleObject},
+        },
+        UI::{
+            Shell::{
+                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+            },
+            WindowsAndMessaging::SW_HIDE,
+        },
+    };
+
+    const START_TIMEOUT: Duration = Duration::from_secs(15);
+
+    pub struct ClientSupervisor {
+        sock_path: PathBuf,
+        console: Option<OwnedHandle>,
+        last_failure: Option<Instant>,
+    }
+
+    impl ClientSupervisor {
+        pub fn new(sock_path: PathBuf) -> Self {
+            Self {
+                sock_path,
+                console: None,
+                last_failure: None,
+            }
+        }
+
+        pub fn ensure_ready(&mut self, for_connect: bool) -> Result<(), String> {
+            // During backoff only do a nonblocking probe, so an externally
+            // restarted service is still noticed. A busy pipe alone is never
+            // grounds for another UAC prompt.
+            let backoff = !for_connect
+                && self
+                    .last_failure
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+            let budget = if backoff {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(150)
+            };
+            match dodo_bridge::control::connect_control_endpoint(&self.sock_path, budget) {
+                Ok(_) => {
+                    self.last_failure = None;
+                    return Ok(());
+                }
+                Err(_) if backoff => {
+                    return Err(
+                        "dodo-client control pipe unavailable during restart backoff".into(),
+                    );
+                }
+                Err(err) if !for_connect || err.kind() != io::ErrorKind::NotFound => {
+                    self.last_failure = Some(Instant::now());
+                    return Err(format!("dodo-client control pipe unavailable: {err}"));
+                }
+                Err(_) => {}
+            }
+            let result = self
+                .start()
+                .map_err(|err| format!("dodo-client startup failed: {err}"));
+            self.last_failure = result.is_err().then(Instant::now);
+            result
+        }
+
+        fn start(&mut self) -> io::Result<()> {
+            let pipe = windows_pipe_path(&self.sock_path)?;
+            if let Some(child) = &self.console {
+                if !exited(child, Duration::ZERO)? {
+                    return self.wait_ready(Instant::now() + START_TIMEOUT);
+                }
+                self.console = None;
+            }
+            if env_flag("DODO_WINDOWS_CONSOLE_MODE") {
+                // The bridge has already excluded nested paths and embedded NULs.
+                if pipe.contains('"') {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                self.console = Some(elevate(&format!(r#"--console --control-sock "{pipe}""#))?);
+            } else {
+                if !pipe.eq_ignore_ascii_case(DEFAULT_CONTROL_ENDPOINT) {
+                    return Err(io::Error::other(
+                        "custom pipe unavailable; start the external client or enable DODO_WINDOWS_CONSOLE_MODE=1",
+                    ));
+                }
+                if !start_service()? {
+                    if env_flag("DODO_SKIP_PRIVILEGED_INSTALL") {
+                        return Err(io::Error::other(
+                            "service installation or elevation disabled",
+                        ));
+                    }
+                    let exe = std::env::current_exe()?.with_file_name("dodo-client.exe");
+                    let installed = ["ProgramFiles", "ProgramFiles(x86)"]
+                        .iter()
+                        .filter_map(std::env::var_os)
+                        .any(|dir| exe.starts_with(dir));
+                    if !installed {
+                        self.console = Some(elevate("--console")?);
+                        return self.wait_ready(Instant::now() + START_TIMEOUT);
+                    }
+                    let installer = elevate("--install-service")?;
+                    let deadline = Instant::now() + START_TIMEOUT;
+                    if !exited(&installer, START_TIMEOUT)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "service installer timed out",
+                        ));
+                    }
+                    let mut code = 0;
+                    if unsafe { GetExitCodeProcess(installer.as_raw_handle(), &mut code) } == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if code != 0 {
+                        return Err(io::Error::other(format!(
+                            "service installer exited with {code}"
+                        )));
+                    }
+                    return self.wait_ready(deadline);
+                }
+            }
+            self.wait_ready(Instant::now() + START_TIMEOUT)
+        }
+
+        fn wait_ready(&self, deadline: Instant) -> io::Result<()> {
+            loop {
+                if let Some(child) = &self.console
+                    && exited(child, Duration::ZERO)?
+                {
+                    return Err(io::Error::other("console exited before pipe became ready"));
+                }
+                if control_sock_connectable(&self.sock_path) {
+                    return Ok(());
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "control pipe not ready",
+                    ));
+                }
+                std::thread::sleep(left.min(Duration::from_millis(100)));
+            }
+        }
+
+        pub fn shutdown(&mut self) {
+            let Some(child) = self.console.take() else {
+                return;
+            };
+            if !matches!(exited(&child, Duration::ZERO), Ok(false)) {
+                return;
+            }
+            // A replacement service may already own the name. Check the PID on
+            // the very handle used for Shutdown, without reconnecting by name.
+            let Ok(pipe) = windows_pipe_path(&self.sock_path) else {
+                return;
+            };
+            let deadline = Instant::now()
+                + Duration::from_millis(dodo_bridge::lifecycle::CLIENT_REPLACE_GRACE_MS);
+            let mut stream = loop {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .security_qos_flags(SECURITY_IDENTIFICATION)
+                    .open(&pipe)
+                {
+                    Ok(stream) => break stream,
+                    Err(_)
+                        if Instant::now() < deadline
+                            && matches!(exited(&child, Duration::from_millis(50)), Ok(false)) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            };
+            let mut server = 0;
+            if unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle(), &mut server) } != 0
+                && server != 0
+                && server == unsafe { GetProcessId(child.as_raw_handle()) }
+            {
+                let _ = serde_json::to_writer(&mut stream, &dodo_bridge::ControlRequest::Shutdown);
+                let _ = stream.write_all(b"\n");
+                let _ = exited(&child, deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+    }
+
+    struct ServiceHandle(SC_HANDLE);
+
+    impl ServiceHandle {
+        fn new(raw: SC_HANDLE) -> io::Result<Self> {
+            if raw.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Self(raw))
+            }
+        }
+    }
+
+    impl Drop for ServiceHandle {
+        fn drop(&mut self) {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    /// False means only the elevated, idempotent installer can make progress.
+    fn start_service() -> io::Result<bool> {
+        let manager =
+            ServiceHandle::new(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })?;
+        let name: Vec<_> = WINDOWS_SERVICE_NAME.encode_utf16().chain([0]).collect();
+        let open =
+            |access| ServiceHandle::new(unsafe { OpenServiceW(manager.0, name.as_ptr(), access) });
+        let service = match open(SERVICE_QUERY_STATUS) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => {
+                return Ok(false);
+            }
+            other => other?,
+        };
+        let mut status = SERVICE_STATUS::default();
+        if unsafe { QueryServiceStatus(service.0, &mut status) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if status.dwCurrentState != SERVICE_STOPPED {
+            return Ok(true);
+        }
+        let result = open(SERVICE_START).and_then(|handle| {
+            if unsafe { StartServiceW(handle.0, 0, null()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn elevate(args: &str) -> io::Result<OwnedHandle> {
+        let exe = std::env::current_exe()?.with_file_name("dodo-client.exe");
+        if !exe.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "missing sibling dodo-client.exe",
+            ));
+        }
+        let file: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
+        let params: Vec<_> = args.encode_utf16().chain([0]).collect();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: windows_sys::w!("runas"),
+            lpFile: file.as_ptr(),
+            lpParameters: params.as_ptr(),
+            nShow: SW_HIDE,
+            ..Default::default()
+        };
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.hProcess.is_null() {
+            return Err(io::Error::other(
+                "ShellExecuteExW returned no process handle",
+            ));
+        }
+        // SEE_MASK_NOCLOSEPROCESS transfers the process handle to the caller.
+        Ok(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })
+    }
+
+    fn exited(process: &OwnedHandle, wait: Duration) -> io::Result<bool> {
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), wait.as_millis() as u32) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    #[test]
+    fn missing_pipe_polls_back_off_without_launching_a_process() {
+        let mut supervisor = ClientSupervisor::new(PathBuf::from(format!(
+            "dodo-ui-poll-test-{}",
+            std::process::id()
+        )));
+        assert!(supervisor.ensure_ready(false).is_err());
+        let failure = supervisor.last_failure.unwrap();
+        assert!(
+            supervisor
+                .ensure_ready(false)
+                .unwrap_err()
+                .contains("backoff")
+        );
+        assert_eq!(supervisor.last_failure, Some(failure));
+        assert!(supervisor.console.is_none());
     }
 }

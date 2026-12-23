@@ -6,10 +6,10 @@ use dodo_bridge::diagnostics_bundle::{BundleInputs, assemble_bundle};
 pub use dodo_bridge::diagnostics_bundle::{
     format_diagnostics_response, read_log_tail, redact_config_yaml, redact_text,
 };
-use std::path::PathBuf;
+use std::path::Path;
 
 /// Collects a full redacted diagnostic bundle from `dodo-client` and local state files.
-pub fn collect_bundle(sock_path: &PathBuf, recent_logs: &[String]) -> Result<String, String> {
+pub fn collect_bundle(sock_path: &Path, recent_logs: &[String]) -> Result<String, String> {
     let state_dir = crate::daemon::state_dir();
     let status = send_control_request(sock_path, &ControlRequest::GetStatus);
     let diagnostics =

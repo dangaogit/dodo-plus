@@ -164,9 +164,11 @@ impl DirectUdp {
             // Never fall back to an unbound socket: split-default would recapture it.
             let socket = Arc::new(BoundSocket {
                 socket: if let Some(p) = &self.protector {
-                    use std::os::fd::AsRawFd;
-                    let raw = std::net::UdpSocket::bind("0.0.0.0:0")?;
-                    p.protect(raw.as_raw_fd())?;
+                    use dodo_core::AsNativeSocket;
+                    let raw = std::net::UdpSocket::bind(
+                        crate::direct_bind::udp_source("0.0.0.0:0", true).as_ref(),
+                    )?;
+                    p.protect(raw.as_native_socket())?;
                     raw.set_nonblocking(true)?;
                     tokio::net::UdpSocket::from_std(raw)?
                 } else {
@@ -666,7 +668,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn every_endpoint_socket_has_ip_bound_if() {
-        use std::os::fd::AsRawFd;
+        use dodo_core::AsNativeSocket;
         let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (mut relay, _) = relay();
         for port in [40001, 40002] {
@@ -677,7 +679,7 @@ pub(crate) mod tests {
             let mut len = std::mem::size_of_val(&actual) as libc::socklen_t;
             let rc = unsafe {
                 libc::getsockopt(
-                    endpoint._socket.as_raw_fd(),
+                    endpoint._socket.as_native_socket(),
                     libc::IPPROTO_IP,
                     25,
                     (&mut actual as *mut u32).cast(),

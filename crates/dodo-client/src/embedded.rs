@@ -12,17 +12,30 @@ pub struct TunRequest {
     pub exceptions: Vec<String>,
     pub mtu: u32,
     pub capture_ipv6: bool,
+    pub ipv6_lan_bypass: bool,
+    #[cfg(windows)]
+    pub server_ipv4: Option<Ipv4Addr>,
+    #[cfg(windows)]
+    pub flush_dns: bool,
     pub underlying: Vec<String>,
 }
+#[cfg(unix)]
+pub type PlatformTunFd = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type PlatformTunFd = crate::tun_io::WindowsTunHandle;
 pub struct PlatformTun {
     pub name: String,
-    pub fd: OwnedFd,
+    pub fd: PlatformTunFd,
     pub local: Ipv4Addr,
     pub peer: Ipv4Addr,
 }
 pub trait PlatformTunProvider: Send + Sync {
     fn establish(&self, spec: &TunRequest) -> Result<PlatformTun>;
     fn release(&self);
+    #[cfg(windows)]
+    fn current_subnet(&self) -> Option<dodo_core::TunSubnet> {
+        None
+    }
 }
 pub(crate) struct TunRelease(Arc<dyn PlatformTunProvider>, Option<oneshot::Sender<()>>);
 impl Drop for TunRelease {
@@ -54,13 +67,19 @@ impl Platform {
         &self,
         cfg: &Config,
         cloud: &[dodo_core::CloudDomainRule],
-        ipv6: bool,
+        ipv6: dodo_core::profile::Ipv6Policy,
+        _server: Option<SocketAddr>,
     ) -> TunRequest {
         TunRequest {
             direct: cfg.capture_direct_cidrs_with_cloud(cloud),
             exceptions: cfg.capture_exception_cidrs_with_cloud(cloud),
             mtu: self.mtu,
-            capture_ipv6: ipv6,
+            capture_ipv6: ipv6.capture,
+            ipv6_lan_bypass: ipv6.lan_bypass,
+            #[cfg(windows)]
+            server_ipv4: _server.and_then(server_v4),
+            #[cfg(windows)]
+            flush_dns: crate::persist::load_prefs().flush_dns_on_start,
             underlying: self.underlying.clone(),
         }
     }
@@ -174,7 +193,7 @@ impl EmbeddedClient {
         st.username = None;
         st.password = None;
         st.session_token = None;
-        apply_imported_profile_to_state(&mut st, &profile, server, tcp, None);
+        apply_imported_profile_to_state(&mut st, &profile, Some(server), tcp, None);
         st.no_helper = true;
         st.no_tun_pump = false;
         st.apply_netcfg = false;
@@ -201,7 +220,9 @@ impl EmbeddedClient {
     }
     pub async fn request(&self, req: ControlRequest) -> ControlResponse {
         match req {
-            ControlRequest::SetCredentials { username, password } => {
+            ControlRequest::SetCredentials {
+                username, password, ..
+            } => {
                 crate::flight_recorder::protect([password.clone()]);
                 let mut st = self.state.lock().await;
                 st.username = Some(username);
@@ -307,50 +328,7 @@ impl EmbeddedClient {
         Ok(())
     }
     pub async fn network_changed(&self, prefixes: Vec<String>, handover: bool) -> Result<()> {
-        let lifecycle = {
-            let mut st = self.state.lock().await;
-            st.system_dns = crate::system_dns::discover();
-            let platform = st.platform.as_mut().unwrap();
-            let handover = handover || platform.underlying != prefixes;
-            platform.underlying = prefixes;
-            st.dns_epoch.send_modify(|e| *e = e.wrapping_add(1));
-            st.dns_cache.clear();
-            st.dns_neg.clear();
-            if !handover || !st.want_connected || !st.session_was_up {
-                return Ok(());
-            }
-            st.connect_revision = st.connect_revision.wrapping_add(1);
-            st.connect_cancel.notify_waiters();
-            st.lifecycle.clone()
-        };
-        let _lock = lifecycle.lock().await;
-        let mut st = self.state.lock().await;
-        if !st.want_connected {
-            return Ok(());
-        }
-        st.clear_transport();
-        // Reuse the descriptor but retire every old DIRECT mapping, including
-        // deferred SNI flows. A changed subnet is replanned on redial.
-        if st.mode == Mode::Off {
-            stop_reader(&mut st);
-        } else if let Some(session) = &st.pump_session {
-            let tun = session.tun.clone();
-            let dns = st
-                .platform
-                .as_ref()
-                .unwrap()
-                .active
-                .as_ref()
-                .unwrap()
-                .1
-                .clone();
-            let name = st.tun_name.take();
-            stop_reader(&mut st);
-            st.tun_name = name;
-            start_reader(&self.state, &mut st, tun, dns, None);
-        }
-        st.reconnect_nudge.notify_one();
-        Ok(())
+        network_changed(&self.state, prefixes, handover).await
     }
     pub async fn shutdown(&self) {
         self.shutdown.send_replace(true);
@@ -455,7 +433,7 @@ pub(super) fn install(
         platform.parked = Some(streams);
         return Ok(());
     }
-    let spec = platform.request(&st.config_doc, &st.cloud_rules, st.ipv6.capture);
+    let spec = platform.request(&st.config_doc, &st.cloud_rules, st.ipv6, st.server);
     if let Some((old, dns)) = &platform.active
         && *old == spec
         && let Some(session) = &st.pump_session
@@ -476,8 +454,12 @@ pub(super) async fn sync_cloud_tun(state: &SharedState, session_id: u64) -> Resu
     let Some(platform) = st.platform.as_ref() else {
         return Ok(());
     };
-    let spec = platform.request(&st.config_doc, &st.cloud_rules, st.ipv6.capture);
-    if platform.active.as_ref().is_some_and(|(old, _)| *old == spec) {
+    let spec = platform.request(&st.config_doc, &st.cloud_rules, st.ipv6, st.server);
+    if platform
+        .active
+        .as_ref()
+        .is_some_and(|(old, _)| *old == spec)
+    {
         return Ok(());
     }
     let released = replace_tun(state, &mut st, spec, None)?;
@@ -493,7 +475,7 @@ pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> 
     let _lock = lifecycle.lock().await;
     let mut st = state.lock().await;
     let platform = st.platform.as_ref().unwrap();
-    let spec = platform.request(&cfg, &st.cloud_rules, st.ipv6.capture);
+    let spec = platform.request(&cfg, &st.cloud_rules, st.ipv6, st.server);
     let mut released = None;
     if cfg.mode == Mode::Off {
         if let Some(session) = &st.pump_session {
@@ -510,10 +492,106 @@ pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> 
         released = replace_tun(state, &mut st, spec, None)?;
     }
     let persisted = crate::persist::write_rules_yaml(&serde_yaml::to_string(&cfg)?);
+    #[cfg(windows)]
+    if persisted.is_ok() && crate::persist::EMBEDDED_DIR.try_with(|_| ()).is_err() {
+        crate::persist::sync_rules_into_profile(&cfg)?;
+        if let Some(yaml) = &mut st.profile_yaml {
+            let mut profile = ClientProfile::from_yaml_str(yaml)?;
+            profile.rules = Some(cfg.clone());
+            *yaml = crate::persist::public_profile(&dodo_core::client_profile_to_yaml(&profile)?)?;
+        }
+    }
     st.rebuild_effective_rules(cfg)?;
+    #[cfg(windows)]
+    if let Ok(path) = &persisted
+        && st.last_config_path.as_ref() == Some(path)
+    {
+        st.config_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    }
     drop(st);
     if let Some(done) = released {
         let _ = done.await;
     }
     persisted.map(|_| ())
+}
+
+pub(super) async fn network_changed(
+    state: &SharedState,
+    prefixes: Vec<String>,
+    handover: bool,
+) -> Result<()> {
+    let lifecycle = {
+        let mut st = state.lock().await;
+        st.system_dns = crate::system_dns::discover();
+        let platform = st.platform.as_mut().unwrap();
+        let handover = handover || platform.underlying != prefixes;
+        platform.underlying = prefixes;
+        st.dns_epoch.send_modify(|e| *e = e.wrapping_add(1));
+        st.dns_cache.clear();
+        st.dns_neg.clear();
+        if !handover || !st.want_connected || !st.session_was_up {
+            return Ok(());
+        }
+        st.connect_revision = st.connect_revision.wrapping_add(1);
+        st.connect_cancel.notify_waiters();
+        st.lifecycle.clone()
+    };
+    let _lock = lifecycle.lock().await;
+    let mut st = state.lock().await;
+    if !st.want_connected {
+        return Ok(());
+    }
+    st.clear_transport();
+    // Reuse the descriptor but retire every old DIRECT mapping, including
+    // deferred SNI flows. A changed subnet is replanned on redial.
+    if st.mode == Mode::Off {
+        stop_reader(&mut st);
+    } else if let Some(session) = &st.pump_session {
+        let tun = session.tun.clone();
+        #[cfg(windows)]
+        if let Some(platform) = &mut st.platform
+            && let Some(tun) = platform.provider.current_subnet()
+            && let Some((spec, dns)) = &mut platform.active
+        {
+            dns.local = tun.local_ip;
+            dns.peer = tun.peer_dns_ip;
+            spec.underlying.clone_from(&platform.underlying);
+        }
+        let dns = st
+            .platform
+            .as_ref()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .1
+            .clone();
+        let name = st.tun_name.take();
+        stop_reader(&mut st);
+        st.tun_name = name;
+        start_reader(state, &mut st, tun, dns, None);
+    }
+    st.reconnect_nudge.notify_one();
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn attach(
+    st: &mut AppState,
+    provider: Arc<dyn PlatformTunProvider>,
+    protector: Arc<dyn dodo_core::SocketProtector>,
+) {
+    st.no_helper = true;
+    st.socket_protector = Some(protector);
+    st.platform = Some(Platform {
+        provider,
+        zone: Arc::new(dodo_dns_stub::Zone::new()),
+        capacity: crate::persist::load_prefs().capacity,
+        released: None,
+        underlying: vec![],
+        active: None,
+        tcp_connect: false,
+        parked: None,
+        mtu: dodo_core::tun_mtu(),
+    });
 }

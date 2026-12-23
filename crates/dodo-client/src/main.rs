@@ -16,6 +16,21 @@ use tracing::{info, warn};
     about = "Dodo Plus userspace tunnel daemon and CLI"
 )]
 struct Args {
+    #[cfg(windows)]
+    #[arg(long, group = "windows_mode")]
+    service: bool,
+    #[cfg(windows)]
+    #[arg(long, hide = true, group = "windows_mode")]
+    verify_wfp_hold: bool,
+    #[cfg(windows)]
+    #[arg(long, group = "windows_mode")]
+    console: bool,
+    #[cfg(windows)]
+    #[arg(long, group = "windows_mode")]
+    install_service: bool,
+    #[cfg(windows)]
+    #[arg(long, group = "windows_mode")]
+    uninstall_service: bool,
     /// Print example rules config as YAML and exit.
     #[arg(long)]
     print_example_config: bool,
@@ -58,8 +73,8 @@ struct Args {
     #[arg(long)]
     tls_tcp_remote: Option<SocketAddr>,
 
-    /// Unix stream control socket (JSON lines). Default daemon mode when no one-shot flag.
-    #[arg(long, default_value = "/tmp/dodo-plus-client.sock")]
+    /// Local control endpoint (JSON lines). Default daemon mode when no one-shot flag.
+    #[arg(long, default_value = dodo_bridge::control::DEFAULT_CONTROL_ENDPOINT)]
     control_sock: PathBuf,
 
     /// Helper Unix socket for `create_tun` / SCM_RIGHTS.
@@ -149,8 +164,29 @@ async fn run_ping(server: SocketAddr, profile: Option<&ClientProfile>) -> Result
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let args = Args::parse();
+    #[cfg(windows)]
+    if args.service {
+        return dodo_client::win::service::dispatch(move |hooks| {
+            tokio::runtime::Runtime::new()?.block_on(run(args, Some(hooks)))
+        });
+    }
+    #[cfg(windows)]
+    if args.verify_wfp_hold {
+        return dodo_client::win::verify_wfp_hold();
+    }
+    tokio::runtime::Runtime::new()?.block_on(run(
+        args,
+        #[cfg(windows)]
+        None,
+    ))
+}
+
+async fn run(
+    args: Args,
+    #[cfg(windows)] hooks: Option<dodo_client::win::service::Hooks>,
+) -> Result<()> {
     use tracing_subscriber::prelude::*;
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -165,7 +201,27 @@ async fn main() -> Result<()> {
         .install_default()
         .expect("install rustls aws-lc-rs provider");
 
-    let args = Args::parse();
+    #[cfg(windows)]
+    {
+        use dodo_client::win;
+        if args.install_service {
+            return win::service::install();
+        }
+        if args.uninstall_service {
+            return win::service::uninstall();
+        }
+        if args.service
+            || (!args.no_helper
+                && !args.no_tun_pump
+                && !args.ping
+                && args.verify_config.is_none()
+                && args.demo_domain.is_none()
+                && !args.print_example_config
+                && !args.print_example_profile)
+        {
+            win::secure_dir()?;
+        }
+    }
     flight_recorder::init();
     info!(
         version = dodo_core::VERSION,
@@ -210,11 +266,13 @@ async fn main() -> Result<()> {
     let mut profile_yaml: Option<String> = None;
     let mut server = args.server;
     let mut helper_sock = args.helper_sock;
+    #[cfg(unix)]
     let mut no_helper = args.no_helper;
     let mut apply_netcfg = args.apply_netcfg
         || std::env::var("DODO_APPLY_NETCFG")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+    #[cfg(unix)]
     let mut no_tun_pump = args.no_tun_pump;
     let mut dns_stub = args.dns_stub.or_else(|| {
         std::env::var("DODO_DNS_STUB")
@@ -274,6 +332,10 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("read profile {}", path.display()))?;
             let profile = ClientProfile::from_yaml_str(&raw)
                 .with_context(|| format!("load profile {}", path.display()))?;
+            #[cfg(windows)]
+            if args.service {
+                control_server::validate_service_profile(&profile)?;
+            }
             let report = profile.verify(&VerifyOptions {
                 strict_files: args.strict_files,
                 base_dir: path.parent().map(std::path::Path::to_path_buf),
@@ -290,12 +352,24 @@ async fn main() -> Result<()> {
             None
         }
     };
+    let defer_lookup = !args.ping
+        && args.server.is_none()
+        && args.tls_tcp_remote.is_none()
+        && (cfg!(windows) || args.profile.is_none());
     if let Some((raw, profile)) = startup_profile {
-        server = args.server.or(Some(profile.remote_addr()?));
+        if !defer_lookup {
+            server = args.server.or(Some(profile.remote_addr()?));
+        }
         helper_sock = profile.helper_sock.clone();
-        no_helper = profile.no_helper;
+        #[cfg(unix)]
+        {
+            no_helper = profile.no_helper;
+        }
         apply_netcfg = apply_netcfg || profile.apply_netcfg;
-        no_tun_pump = no_tun_pump || profile.no_tun_pump;
+        #[cfg(unix)]
+        {
+            no_tun_pump = no_tun_pump || profile.no_tun_pump;
+        }
         if let Some(ref stub) = profile.dns_stub {
             dns_stub = Some(stub.parse().context("profile dns_stub")?);
         }
@@ -370,7 +444,7 @@ async fn main() -> Result<()> {
         args.tls_tcp_remote
     } else if let Some(p) = loaded_profile
         .as_ref()
-        .filter(|p| p.transport.tls_tcp_remote.is_some())
+        .filter(|p| !defer_lookup && p.transport.tls_tcp_remote.is_some())
     {
         Some(p.tls_tcp_addr(server.context("profile has no server")?)?)
     } else {
@@ -391,7 +465,9 @@ async fn main() -> Result<()> {
                 .copied()
         })
         .unwrap_or(transport.mode);
-    if selected == dodo_core::profile::TransportMode::TlsTcp {
+    if !(defer_lookup && loaded_profile.is_some())
+        && selected == dodo_core::profile::TransportMode::TlsTcp
+    {
         anyhow::ensure!(tcp_server.is_some(), "tls_tcp requires a TCP endpoint");
     }
     if args.ping {
@@ -435,12 +511,15 @@ async fn main() -> Result<()> {
     }
 
     // Apply after profiles and environment overrides: benchmarks never configure the OS.
+    #[cfg(unix)]
     if args.tun_mock_pair.is_some() {
         no_helper = true;
         apply_netcfg = false;
         no_tun_pump = false;
     }
-    control_server::run(control_server::ControlConfig {
+    #[cfg(windows)]
+    let (no_helper, no_tun_pump) = (args.no_helper, args.no_tun_pump);
+    let cfg = control_server::ControlConfig {
         sock_path: args.control_sock,
         server,
         transport,
@@ -465,6 +544,10 @@ async fn main() -> Result<()> {
         profile_yaml,
         replace: args.replace,
         initial_config_path,
-    })
-    .await
+    };
+    #[cfg(windows)]
+    if let Some(hooks) = hooks {
+        return hooks.run(cfg).await;
+    }
+    control_server::run(cfg).await
 }

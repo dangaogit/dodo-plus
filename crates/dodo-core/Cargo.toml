@@ -26,10 +26,15 @@ password-hash.workspace = true
 rand_core.workspace = true
 base64.workspace = true
 maxminddb.workspace = true
-libc.workspace = true
 tokio.workspace = true
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno", "assembler-max-segment-count-16"] }
 quinn = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [features]
 default = []

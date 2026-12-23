@@ -1,6 +1,7 @@
 //! Isolated QUIC peers and an AF-framed Unix socket pair. Never opens a real TUN.
 use std::sync::Arc;
 
+#[cfg(unix)]
 use crate::tun_io::TunDevice;
 
 pub async fn quic_pair(
@@ -55,6 +56,7 @@ pub async fn quic_pair_with_window(
     )
 }
 
+#[cfg(unix)]
 pub fn tun_pair() -> (Arc<TunDevice>, tokio::net::UnixDatagram) {
     let (tun, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
     peer.set_nonblocking(true).unwrap();

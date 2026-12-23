@@ -1,6 +1,6 @@
 //! Discover the DHCP-assigned resolver (not the hijacked 127.0.0.1 stub).
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -140,12 +140,12 @@ pub fn invalidate() {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(windows, target_os = "android"))]
 fn probe_resolvers() -> Option<SystemResolvers> {
     Some(domestic_resolvers())
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 fn probe_resolvers() -> Option<SystemResolvers> {
     let iface = default_iface()?;
     let mut ips = Vec::new();
@@ -158,7 +158,7 @@ fn probe_resolvers() -> Option<SystemResolvers> {
     SystemResolvers::from_list(ips)
 }
 
-#[cfg(any(not(target_os = "android"), test))]
+#[cfg(any(all(unix, not(target_os = "android")), test))]
 fn merge_nameservers(dst: &mut Vec<String>, extra: Vec<String>) {
     for s in extra {
         if !dst.contains(&s) {
@@ -167,7 +167,7 @@ fn merge_nameservers(dst: &mut Vec<String>, extra: Vec<String>) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 fn default_iface() -> Option<String> {
     if let Ok(name) = std::env::var("DODO_BIND_IFACE") {
         if !name.trim().is_empty() {
@@ -179,7 +179,7 @@ fn default_iface() -> Option<String> {
     crate::direct_bind::parse_default_iface(&out).map(str::to_string)
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 fn run_capture(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).output().ok()?;
     if !out.status.success() {

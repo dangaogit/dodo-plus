@@ -158,7 +158,7 @@ pub async fn command(program: &str, args: &[&str]) -> Value {
 }
 
 async fn tcp_probe(peer: SocketAddr, protector: Option<&dyn dodo_core::SocketProtector>) -> Value {
-    use std::os::fd::AsRawFd;
+    use dodo_core::AsNativeSocket;
     let start = Instant::now();
     let socket = if peer.is_ipv4() {
         TcpSocket::new_v4()
@@ -171,7 +171,7 @@ async fn tcp_probe(peer: SocketAddr, protector: Option<&dyn dodo_core::SocketPro
     };
     // Same peer is excluded from capture routes. Also bind to the physical iface on macOS.
     let binding = if let Some(p) = protector {
-        if let Err(e) = p.protect(socket.as_raw_fd()) {
+        if let Err(e) = p.protect(socket.as_native_socket()) {
             return json!({"peer":peer,"protect_error":e.to_string()});
         }
         json!({"protected":true})
@@ -184,7 +184,7 @@ async fn tcp_probe(peer: SocketAddr, protector: Option<&dyn dodo_core::SocketPro
             return json!({"peer":peer,"bind_error":"physical default interface unavailable or is itself a tunnel","interface":interface});
         }
         match crate::direct_bind::ifindex_of(interface) {
-            Ok(index) => match dodo_core::bind_ipv4_ifindex(socket.as_raw_fd(), index) {
+            Ok(index) => match dodo_core::bind_ipv4_ifindex(socket.as_native_socket(), index) {
                 Ok(()) => json!({"ifindex":index,"interface":interface}),
                 Err(e) => return json!({"peer":peer,"bind_error":e.to_string()}),
             },
@@ -253,11 +253,17 @@ pub async fn collect(target: Target, cause: &'static str) {
         "network_collection_begin",
         json!({"id":id,"cause":cause,"peer":target.peer,"tcp_peer":target.tcp_peer}),
     );
+    #[cfg(windows)]
+    if target.protector.is_some() {
+        crate::win::evidence::refresh();
+    }
     let snapshot = PLATFORM_SNAPSHOT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let platform = target.protector.is_some() || snapshot.is_some() || cfg!(target_os = "android");
+    let platform = target.protector.is_some()
+        || snapshot.is_some()
+        || cfg!(any(windows, target_os = "android"));
     if platform {
         crate::flight_recorder::record(
             "platform_network_snapshot",
@@ -269,11 +275,11 @@ pub async fn collect(target: Target, cause: &'static str) {
         "process_status",
         json!({"collection_id":id, "source":"/proc/self/status", "result":process_status()}),
     );
-    #[cfg(target_os = "android")]
+    #[cfg(any(windows, target_os = "android"))]
     let os = async { Value::Null };
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(unix, not(target_os = "android")))]
     let ip = target.peer.ip().to_string();
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(unix, not(target_os = "android")))]
     let os = async {
         if platform {
             return Value::Null;
@@ -351,11 +357,16 @@ pub async fn collect(target: Target, cause: &'static str) {
 }
 
 /// Renew a short helper capture lease. It expires even if the client crashes.
+#[cfg(windows)]
+pub async fn observe_icmp(target: Target) {
+    let _ = tokio::task::spawn_blocking(move || crate::win::evidence::echo(target.peer.ip())).await;
+}
+#[cfg(unix)]
 pub async fn observe_icmp(target: Target) {
     let Some(helper) = target.helper else {
         crate::flight_recorder::record(
             "icmp_observer",
-            if cfg!(target_os = "android") {
+            if cfg!(any(windows, target_os = "android")) {
                 json!({"mode":"ip_recverr","peer":target.peer,"source":"QUIC UDP socket","privileged":false})
             } else {
                 json!({"available":false,"reason":"helper disabled"})
@@ -417,6 +428,7 @@ pub async fn observe_icmp(target: Target) {
     crate::flight_recorder::record("icmp_observer", data);
 }
 
+#[cfg(any(unix, test))]
 fn drain_icmp_events(source: &mut Value) {
     static SEEN: OnceLock<Mutex<std::collections::VecDeque<(String, u64)>>> = OnceLock::new();
     let Some(id) = source["capture_id"].as_str().map(str::to_owned) else {
@@ -515,6 +527,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn stalled_collector_is_bounded_and_reported() {
         let start = Instant::now();
         let result = command("/bin/sleep", &["20"]).await;

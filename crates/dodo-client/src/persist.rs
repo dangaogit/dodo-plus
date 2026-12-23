@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -27,8 +28,21 @@ pub fn state_dir() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".config").join("dodo-plus")
+    #[cfg(windows)]
+    {
+        let machine = crate::win::program_data();
+        if fs::read_dir(&machine).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            && let Some(home) = std::env::var_os("LOCALAPPDATA")
+        {
+            return PathBuf::from(home).join(dodo_bridge::control::WINDOWS_PROGRAM_DATA_SUBDIR);
+        }
+        machine
+    }
+    #[cfg(unix)]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        PathBuf::from(home).join(".config").join("dodo-plus")
+    }
 }
 
 pub fn default_profile_path() -> PathBuf {
@@ -99,14 +113,34 @@ pub fn write_prefs(prefs: &ClientPrefs) -> Result<()> {
 pub fn ensure_state_dir() -> Result<()> {
     let dir = state_dir();
     fs::create_dir_all(&dir).context("create DODO state dir")?;
+    #[cfg(unix)]
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
         .context("chmod 0700 DODO state dir")?;
     Ok(())
 }
 
+// Machine-wide profile files and GetProfile must not expose interactive credentials.
+#[cfg(any(windows, test))]
+pub(crate) fn public_profile(yaml: &str) -> Result<String> {
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&dodo_core::profile::preprocess_profile_yaml(yaml))?;
+    if let Some(auth) = doc.get_mut("auth") {
+        *auth = serde_yaml::Value::Mapping(Default::default());
+    }
+    if let Some(tls) = doc
+        .get_mut("tls")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+    {
+        tls.remove("key_pem");
+    }
+    Ok(serde_yaml::to_string(&doc)?)
+}
+
 pub fn write_profile_yaml(yaml: &str) -> Result<PathBuf> {
     ensure_state_dir()?;
     let path = default_profile_path();
+    #[cfg(windows)]
+    let yaml = public_profile(yaml)?;
     atomic_write(&path, yaml.as_bytes(), 0o600)?;
     Ok(path)
 }
@@ -156,6 +190,16 @@ pub fn sync_rules_into_profile(cfg: &dodo_core::Config) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn write_credentials(_: &StoredCredentials) -> Result<()> {
+    Ok(())
+}
+#[cfg(windows)]
+pub fn load_credentials() -> Result<Option<StoredCredentials>> {
+    Ok(None)
+}
+
+#[cfg(unix)]
 pub fn write_credentials(creds: &StoredCredentials) -> Result<()> {
     ensure_state_dir()?;
     let path = credentials_path();
@@ -164,6 +208,7 @@ pub fn write_credentials(creds: &StoredCredentials) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn load_credentials() -> Result<Option<StoredCredentials>> {
     let path = credentials_path();
     if !path.exists() {
@@ -184,6 +229,22 @@ pub fn load_profile_if_present() -> Result<Option<(PathBuf, String)>> {
     Ok(Some((path, raw)))
 }
 
+#[cfg(windows)]
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], _: u32) -> Result<()> {
+    let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    Ok(result?)
+}
+#[cfg(unix)]
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let tmp = path.with_extension("tmp");
     if let Ok(meta) = fs::symlink_metadata(&tmp) {
@@ -224,6 +285,31 @@ mod tests {
     static LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn machine_profile_round_trip_keeps_target_and_rule_edits_only() {
+        let yaml = "remote: vpn.example:443\nauth: {username: alice, password: private, session_token: ticket}\nrules: {mode: rule}";
+        let public = public_profile(yaml).unwrap();
+        assert!(
+            !["alice", "private", "ticket"]
+                .iter()
+                .any(|s| public.contains(s))
+        );
+        let dir = tempfile::tempdir().unwrap();
+        EMBEDDED_DIR.sync_scope(dir.path().to_path_buf(), || {
+            write_profile_yaml(&public).unwrap();
+            let mut cfg = dodo_core::Config::example();
+            cfg.sync_cloud = false;
+            sync_rules_into_profile(&cfg).unwrap();
+            let (_, saved) = load_profile_if_present().unwrap().unwrap();
+            let profile = dodo_core::ClientProfile::from_yaml_str(&saved).unwrap();
+            let loaded = prefer_rules(profile.rules, None);
+            assert_eq!(loaded.rules.len(), cfg.rules.len());
+            assert!(!loaded.sync_cloud);
+            let target = dodo_bridge::control::profile_credential_target;
+            assert_eq!(target(yaml), target(&saved));
+        });
+    }
+
+    #[test]
     fn profile_and_credentials_roundtrip() {
         let _g = LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -239,9 +325,22 @@ mod tests {
             password: "s3cret".into(),
         })
         .unwrap();
-        let c = load_credentials().unwrap().unwrap();
-        assert_eq!(c.username, "alice");
-        assert_eq!(c.password, "s3cret");
+        #[cfg(windows)]
+        {
+            assert!(!credentials_path().exists());
+            write_profile_yaml("auth: {password: s3cret}").unwrap();
+            assert!(
+                !fs::read_to_string(default_profile_path())
+                    .unwrap()
+                    .contains("s3cret")
+            );
+        }
+        #[cfg(unix)]
+        {
+            let c = load_credentials().unwrap().unwrap();
+            assert_eq!(c.username, "alice");
+            assert_eq!(c.password, "s3cret");
+        }
         unsafe {
             std::env::remove_var("DODO_STATE_DIR");
         }

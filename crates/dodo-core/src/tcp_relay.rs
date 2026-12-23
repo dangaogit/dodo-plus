@@ -8,9 +8,9 @@
 #[cfg(test)]
 use crate::ipv4_tcp::parse_tcp_v4;
 
+use crate::protect::AsNativeSocket;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -606,12 +606,12 @@ async fn connect_egress(dest: SocketAddr, egress: Egress) -> std::io::Result<Egr
         Egress::System => TcpStream::connect(dest).await.map(EgressStream::from_tcp),
         Egress::Bound { ifindex } => {
             let sock = TcpSocket::new_v4()?;
-            bind_ipv4_ifindex(sock.as_raw_fd(), ifindex)?;
+            bind_ipv4_ifindex(sock.as_native_socket(), ifindex)?;
             sock.connect(dest).await.map(EgressStream::from_tcp)
         }
         Egress::Protected(protector) => {
             let sock = TcpSocket::new_v4()?;
-            protector.protect(sock.as_raw_fd())?;
+            protector.protect(sock.as_native_socket())?;
             sock.connect(dest).await.map(EgressStream::from_tcp)
         }
         Egress::Tunnel(opener) => match dest {
@@ -1008,8 +1008,47 @@ async fn run_flow(
     }
 }
 
+#[cfg(windows)]
 fn enable_tcp_keepalive(stream: &TcpStream) {
-    let fd = stream.as_raw_fd();
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_KEEPALIVE_VALS, SO_KEEPALIVE, SOCKET_ERROR, SOL_SOCKET, WSAIoctl, setsockopt,
+        tcp_keepalive,
+    };
+    let socket = stream.as_native_socket() as _;
+    let settings = tcp_keepalive {
+        onoff: 1,
+        keepalivetime: 120_000,
+        keepaliveinterval: 10_000,
+    };
+    let mut bytes = 0;
+    // Best effort, as on Unix. Both calls are synchronous.
+    unsafe {
+        if setsockopt(
+            socket,
+            SOL_SOCKET,
+            SO_KEEPALIVE,
+            (&raw const settings.onoff).cast(),
+            size_of::<u32>() as i32,
+        ) != SOCKET_ERROR
+        {
+            WSAIoctl(
+                socket,
+                SIO_KEEPALIVE_VALS,
+                (&raw const settings).cast(),
+                size_of::<tcp_keepalive>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes,
+                std::ptr::null_mut(),
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn enable_tcp_keepalive(stream: &TcpStream) {
+    let fd = stream.as_native_socket();
     unsafe {
         let on: libc::c_int = 1;
         libc::setsockopt(
@@ -1171,19 +1210,37 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingProtector {
-        calls: Mutex<Vec<std::os::fd::RawFd>>,
+        calls: Mutex<Vec<crate::NativeSocket>>,
         deny: bool,
     }
 
     impl crate::SocketProtector for RecordingProtector {
-        fn protect(&self, fd: std::os::fd::RawFd) -> std::io::Result<()> {
-            // Duplicate the live socket to inspect it without taking ownership.
-            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-            let socket = std::net::TcpStream::from(borrowed.try_clone_to_owned()?);
-            assert_eq!(
-                socket.peer_addr().unwrap_err().kind(),
-                std::io::ErrorKind::NotConnected
-            );
+        fn protect(&self, fd: crate::NativeSocket) -> std::io::Result<()> {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Networking::WinSock::{
+                    SO_TYPE, SOCK_STREAM, SOL_SOCKET, getsockopt,
+                };
+                let mut ty = 0i32;
+                let mut len = size_of::<i32>() as i32;
+                assert_eq!(
+                    unsafe {
+                        getsockopt(fd as _, SOL_SOCKET, SO_TYPE, (&raw mut ty).cast(), &mut len)
+                    },
+                    0
+                );
+                assert_eq!(ty, SOCK_STREAM);
+            }
+            #[cfg(unix)]
+            {
+                // Duplicate the live socket to inspect it without taking ownership.
+                let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+                let socket = std::net::TcpStream::from(borrowed.try_clone_to_owned()?);
+                assert_eq!(
+                    socket.peer_addr().unwrap_err().kind(),
+                    std::io::ErrorKind::NotConnected
+                );
+            }
             self.calls.lock().unwrap().push(fd);
             if self.deny {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -1203,6 +1260,7 @@ mod tests {
         .unwrap();
         let calls = protector.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
+        #[cfg(unix)]
         assert!(calls[0] >= 0);
     }
 

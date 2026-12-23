@@ -43,7 +43,7 @@ pub use auth::{
     is_weak_production_token, verify_password, verify_password_constant_time,
     verify_token_constant_time,
 };
-pub use bind_device::bind_ipv4_ifindex;
+pub use bind_device::{bind_ipv4_ifindex, encode_windows_ipv4_unicast_if};
 pub use camouflage::{
     CamouflageStrategy, ChromeQuicV1Camouflage, FingerprintSummary, HttpLookalikeCamouflage,
     NoOpCamouflage, SniHintCamouflage, from_env as camouflage_from_env, parse as camouflage_parse,
@@ -85,7 +85,9 @@ pub use profile::{
     VerifyOptions, VerifyReport, client_profile_to_yaml, default_alpn, issue_client_profile,
     load_profile_path, load_profile_yaml, parse_host_port, verify_pair, verify_profile,
 };
-pub use protect::{NoopProtector, SocketProtector, raise_nofile_soft_limit};
+pub use protect::{
+    AsNativeSocket, NativeSocket, NoopProtector, SocketProtector, raise_nofile_soft_limit,
+};
 #[cfg(feature = "quic")]
 pub use quic_limits::apply_quic_speed_limits;
 pub use quic_limits::{
@@ -99,7 +101,8 @@ pub use tunnel_frame::{FRAME_TYPE_IP, FrameError, MAX_FRAME_BODY, decode, encode
 pub use udp_nat::UdpNat;
 pub use version::{GIT_DIRTY, GIT_SHA, GIT_SHA_SHORT, LONG_VERSION, PKG_VERSION, VERSION};
 pub use vpn_routes::{
-    AndroidRoutePlan, TunSubnet, allocate_tun_subnet, plan_android_routes, subtract_ipv4_nets,
+    AndroidRoutePlan, TunSubnet, WindowsRoutePlan, allocate_tun_subnet, plan_android_routes,
+    plan_windows_routes, subtract_ipv4_nets,
 };
 
 pub use ipv4_tcp::{TcpView, view_tcp_v4};

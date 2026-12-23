@@ -1,15 +1,14 @@
-//! Asynchronous Unix control-socket RPC worker talking directly to `dodo-client`.
+//! Asynchronous control RPC worker talking directly to `dodo-client`.
 
 use dodo_bridge::control::{ControlRequest, ControlResponse};
 use oxiview::desktop::WindowWaker;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Default `dodo-client` Unix control socket path.
-pub const DEFAULT_CONTROL_SOCK: &str = "/tmp/dodo-plus-client.sock";
+pub use crate::DEFAULT_CONTROL_SOCK;
 
 /// Tagged request submitted from the UI thread to the background socket worker.
 #[derive(Debug)]
@@ -83,6 +82,8 @@ pub struct ClientBridge {
     waker: Arc<Mutex<Option<WindowWaker>>>,
     sock_path: PathBuf,
     enabled: bool,
+    #[cfg(windows)]
+    worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 impl ClientBridge {
@@ -94,16 +95,15 @@ impl ClientBridge {
         let worker_waker = waker.clone();
         let worker_sock = sock_path.clone();
 
-        let _ = thread::Builder::new()
+        let _worker = thread::Builder::new()
             .name("dodo-ui-control".into())
             .spawn(move || {
                 let mut supervisor = crate::daemon::ClientSupervisor::new(worker_sock.clone());
+                #[cfg(windows)]
+                let mut credentials = crate::credentials_win::Session::default();
                 for cmd in cmd_rx {
                     match cmd {
-                        WorkerCommand::Shutdown => {
-                            supervisor.shutdown();
-                            break;
-                        }
+                        WorkerCommand::Shutdown => break,
                         WorkerCommand::Request { tag, request } => {
                             let for_connect = matches!(
                                 request,
@@ -111,8 +111,21 @@ impl ClientBridge {
                             );
                             let ready = supervisor.ensure_ready(for_connect);
                             let started = Instant::now();
+                            #[cfg(unix)]
                             let result =
                                 ready.and_then(|()| send_control_request(&worker_sock, &request));
+                            #[cfg(windows)]
+                            let result = {
+                                let result = ready.and_then(|()| {
+                                    credentials.dispatch(
+                                        &request,
+                                        &crate::credentials_win::UserVault,
+                                        |req| send_control_request(&worker_sock, req),
+                                    )
+                                });
+                                crate::credentials_win::clear_request(request);
+                                result
+                            };
                             let elapsed_ms = started.elapsed().as_millis() as u64;
                             let _ = evt_tx.send(WorkerEvent::Response {
                                 tag,
@@ -146,6 +159,8 @@ impl ClientBridge {
             rx: Arc::new(Mutex::new(evt_rx)),
             waker,
             sock_path,
+            #[cfg(windows)]
+            worker: Arc::new(Mutex::new(_worker.ok())),
             enabled: true,
         }
     }
@@ -159,6 +174,8 @@ impl ClientBridge {
             rx: Arc::new(Mutex::new(evt_rx)),
             waker: Arc::new(Mutex::new(None)),
             sock_path: PathBuf::from(DEFAULT_CONTROL_SOCK),
+            #[cfg(windows)]
+            worker: Arc::default(),
             enabled: false,
         }
     }
@@ -207,6 +224,14 @@ impl ClientBridge {
     pub fn shutdown(&self) {
         if self.enabled {
             let _ = self.tx.send(WorkerCommand::Shutdown);
+            // The last window can exit the process before a detached worker
+            // has a chance to tell an elevated console to disconnect.
+            #[cfg(windows)]
+            if let Ok(mut guard) = self.worker.lock()
+                && let Some(worker) = guard.take()
+            {
+                let _ = worker.join();
+            }
         }
     }
 
@@ -223,24 +248,57 @@ impl ClientBridge {
 
 /// Sends one JSON-line request to `dodo-client` and decodes its `ControlResponse`.
 pub fn send_control_request(
-    sock_path: &PathBuf,
+    sock_path: &Path,
     req: &ControlRequest,
 ) -> Result<ControlResponse, String> {
     const MAX_CONTROL_REPLY_BYTES: usize = 4 * 1024 * 1024;
-    let mut stream = dodo_bridge::control::connect_same_uid(sock_path)
-        .map_err(|e| format!("dodo-client unavailable ({}): {e}", sock_path.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    let mut payload =
-        serde_json::to_string(req).map_err(|e| format!("serialize control request: {e}"))?;
-    payload.push('\n');
+    let mut stream =
+        dodo_bridge::control::connect_control_endpoint(sock_path, Duration::from_secs(2))
+            .map_err(|e| format!("dodo-client unavailable ({}): {e}", sock_path.display()))?;
     stream
-        .write_all(payload.as_bytes())
-        .map_err(|e| format!("write control sock: {e}"))?;
+        .set_io_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set control write timeout: {e}"))?;
+
+    // Reserve enough for JSON escapes so a password never moves through a
+    // succession of discarded allocations before the buffer can be wiped.
+    let mut payload = match req {
+        #[cfg(windows)]
+        ControlRequest::ImportProfile { yaml } => Vec::with_capacity(64 + 6 * yaml.len()),
+        ControlRequest::SetCredentials {
+            username,
+            password,
+            #[cfg(windows)]
+            session_token,
+            #[cfg(windows)]
+            expected_profile_target,
+        } => {
+            let size = username.len() + password.len();
+            #[cfg(windows)]
+            let size = size
+                + session_token.as_ref().map_or(0, String::len)
+                + expected_profile_target.as_ref().map_or(0, String::len);
+            Vec::with_capacity(128 + 6 * size)
+        }
+        _ => Vec::new(),
+    };
+    serde_json::to_writer(&mut payload, req)
+        .map_err(|e| format!("serialize control request: {e}"))?;
+    payload.push(b'\n');
+    let written = stream.write_all(&payload);
+    #[cfg(windows)]
+    if matches!(
+        req,
+        ControlRequest::SetCredentials { .. } | ControlRequest::ImportProfile { .. }
+    ) {
+        crate::credentials_win::wipe(&mut payload);
+    }
+    written.map_err(|e| format!("write control sock: {e}"))?;
     stream
         .flush()
         .map_err(|e| format!("flush control sock: {e}"))?;
+    stream
+        .set_io_timeout(Some(Duration::from_secs(12)))
+        .map_err(|e| format!("set control read timeout: {e}"))?;
 
     let reader = BufReader::new(stream);
     let mut buf = Vec::new();

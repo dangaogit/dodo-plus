@@ -8,7 +8,7 @@ use std::process::ExitCode;
 #[derive(Debug, Parser)]
 #[command(name = "dodo-plus", version = dodo_core::VERSION, about = "Dodo Plus desktop UI (oxiview)")]
 struct Cli {
-    /// Path to `dodo-client`'s Unix control socket (also honors `DODO_CONTROL_SOCK`).
+    /// Unix control socket or Windows named pipe (also honors `DODO_CONTROL_SOCK`).
     #[arg(long)]
     control_sock: Option<PathBuf>,
 

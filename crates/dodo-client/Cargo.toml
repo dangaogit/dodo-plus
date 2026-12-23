@@ -19,7 +19,6 @@ clap.workspace = true
 dodo-core = { workspace = true, features = ["quic"] }
 dodo-bridge.workspace = true
 dodo-dns-stub = { path = "../dodo-dns-stub" }
-dodo-helper.workspace = true
 libc.workspace = true
 quinn.workspace = true
 rustls.workspace = true
@@ -44,3 +43,11 @@ criterion = { version = "0.5", features = ["async_tokio"] }
 [[bench]]
 name = "hot_paths"
 harness = false
+
+[target.'cfg(unix)'.dependencies]
+dodo-helper.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+aws-lc-rs = { version = "1.17.1", default-features = false }
+windows-service.workspace = true

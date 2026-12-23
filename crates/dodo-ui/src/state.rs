@@ -509,8 +509,13 @@ impl AppModel {
     }
 
     pub fn request_initial_sync(&self) {
+        // Restore this user's credentials before displaying service status.
+        #[cfg(windows)]
+        self.bridge
+            .send(RequestTag::InitialProfile, ControlRequest::GetProfile);
         self.bridge
             .send(RequestTag::InitialStatus, ControlRequest::GetStatus);
+        #[cfg(unix)]
         self.bridge
             .send(RequestTag::InitialProfile, ControlRequest::GetProfile);
         self.bridge
@@ -544,8 +549,9 @@ impl AppModel {
                 self.bridge.send(RequestTag::Disconnect, ControlRequest::Disconnect);
                 self.push_log(LogLevel::Warning, LogModule::Core, "Disconnecting tunnel…");
             }
-            ConnState::Connecting | ConnState::Stale => {}
-            ConnState::Disconnected | ConnState::Error | ConnState::NoConfig => {
+            ConnState::Connecting => {}
+            ConnState::Stale if cfg!(unix) => {}
+            ConnState::Disconnected | ConnState::Error | ConnState::NoConfig | ConnState::Stale => {
                 let _ = self.conn_state.set(ConnState::Connecting);
                 self.bridge.send(RequestTag::Connect, ControlRequest::Connect);
                 self.push_log(LogLevel::Info, LogModule::Core, "Connecting to Dodo server…");
@@ -1034,6 +1040,10 @@ impl AppModel {
             ControlRequest::SetCredentials {
                 username: user,
                 password: pass,
+                #[cfg(windows)]
+                session_token: None,
+                #[cfg(windows)]
+                expected_profile_target: None,
             },
         );
     }
@@ -1140,7 +1150,17 @@ impl AppModel {
             let failures = self.poll_failures.get();
             self.poll_failures.set(failures.saturating_add(1));
             if failures == 2 {
-                let _ = self.conn_state.set(ConnState::Stale);
+                // A missing service requires an explicit click to start on Windows.
+                let next = if cfg!(windows)
+                    && !matches!(
+                        self.conn_state.get(),
+                        Ok(ConnState::Connected | ConnState::Holding)
+                    ) {
+                    ConnState::Error
+                } else {
+                    ConnState::Stale
+                };
+                let _ = self.conn_state.set(next);
                 *self.prev_bytes.borrow_mut() = None;
                 self.push_log(
                     LogLevel::Warning,
@@ -1282,10 +1302,14 @@ impl AppModel {
                 if !version.is_empty() {
                     let _ = self.client_version.set_if_changed(version);
                 }
+                // A profile can suggest a different username than this user's vault.
+                let restored =
+                    cfg!(windows) && has_password && !self.has_password.get().unwrap_or(false);
                 if let Some(u) = username.filter(|s| !s.is_empty())
-                    && self.auth_user.get().unwrap_or_default().is_empty() {
-                        let _ = self.auth_user.set(u);
-                    }
+                    && (restored || self.auth_user.get().unwrap_or_default().is_empty())
+                {
+                    let _ = self.auth_user.set(u);
+                }
                 let _ = self.has_password.set_if_changed(has_password);
 
                 let proto = match (transport.protocol.as_deref(), transport.active) {
@@ -1621,6 +1645,13 @@ impl AppModel {
                     self.compile_feedback();
                 }
                 RequestTag::ImportProfile => {
+                    #[cfg(windows)]
+                    {
+                        let _ = self.has_password.set(false);
+                        let _ = self.auth_msg.set(None);
+                        let _ = self.auth_pass.set(String::new());
+                        let _ = self.auth_user.set(String::new());
+                    }
                     let _ = self.profile_msg.set(Some(
                         loc.pick("配置已导入。", "Profile imported.").into(),
                     ));

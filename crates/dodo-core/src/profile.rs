@@ -202,10 +202,13 @@ impl UsersFile {
         Ok(serde_yaml::to_string(self)?.into_bytes())
     }
 
-    /// Atomically replace `path`. When `owner_from` exists, copy its uid/gid onto the new file.
+    /// Atomically replace `path`. On Unix copy uid/gid from `owner_from` when available.
     pub fn save(&self, path: &Path, owner_from: Option<&Path>) -> Result<Vec<u8>, ProfileError> {
         let bytes = self.to_yaml()?;
         atomic_write(path, &bytes, 0o640)?;
+        #[cfg(windows)]
+        let _ = owner_from;
+        #[cfg(unix)]
         if let Some(src) = owner_from.filter(|p| p.is_file()) {
             if copy_owner(src, path).is_err() && is_root() {
                 set_mode(path, 0o644)?;
@@ -281,42 +284,86 @@ pub fn valid_username(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
+#[cfg(unix)]
 fn is_root() -> bool {
-    #[cfg(unix)]
-    {
-        unsafe { libc::geteuid() == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    unsafe { libc::geteuid() == 0 }
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<(), ProfileError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
 
+#[cfg(unix)]
 fn copy_owner(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, chown};
-        let meta = fs::metadata(from)?;
-        chown(to, Some(meta.uid()), Some(meta.gid()))?;
+    use std::os::unix::fs::{MetadataExt, chown};
+    let meta = fs::metadata(from)?;
+    chown(to, Some(meta.uid()), Some(meta.gid()))
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Apply the private DACL at creation, before writing any authentication data.
+#[cfg(windows)]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+    };
+    let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (from, to);
+    name.push(0);
+    // Protected DACL: owner and LocalSystem only.
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            windows_sys::w!("D:P(A;;FA;;;OW)(A;;FA;;;SY)"),
+            SDDL_REVISION_1,
+            &mut attrs.lpSecurityDescriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &attrs,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        let result = if handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(fs::File::from_raw_handle(handle))
+        };
+        LocalFree(attrs.lpSecurityDescriptor);
+        result
     }
-    Ok(())
 }
 
 fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> Result<(), ProfileError> {
@@ -341,19 +388,16 @@ fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> Result<(), ProfileEr
         std::process::id(),
         uuid_nonce()
     ));
+    let mut file = create_private_file(&tmp_path)?;
     let write_res = (|| -> Result<(), ProfileError> {
-        let mut opts = fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
+        #[cfg(windows)]
+        let _ = mode;
         use std::io::Write;
         file.write_all(contents)?;
         file.sync_all()?;
+        #[cfg(unix)]
         set_mode(&tmp_path, mode)?;
+        drop(file);
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();

@@ -1,8 +1,17 @@
-//! Single-instance flock + pidfile helpers shared by helper and client.
+//! Single-instance lifecycle shared by helper and client.
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -14,12 +23,14 @@ pub fn pid_path(sock: &Path) -> PathBuf {
     PathBuf::from(format!("{}.pid", sock.display()))
 }
 
+#[cfg(unix)]
 pub struct InstanceLock {
     lock: File,
     pid: File,
     sock: PathBuf,
 }
 
+#[cfg(unix)]
 impl InstanceLock {
     /// Exclusive non-blocking flock. Err if another live holder.
     pub fn try_acquire(sock: &Path) -> anyhow::Result<Self> {
@@ -78,6 +89,7 @@ impl InstanceLock {
     }
 }
 
+#[cfg(unix)]
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         for (file, path) in [
@@ -91,14 +103,17 @@ impl Drop for InstanceLock {
     }
 }
 
+#[cfg(unix)]
 fn same_file(file: &File, path: &Path) -> bool {
     matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
+#[cfg(unix)]
 pub fn write_pidfile(sock: &Path, pid: u32) -> std::io::Result<()> {
     create_pidfile(sock, pid).map(drop)
 }
 
+#[cfg(unix)]
 fn create_pidfile(sock: &Path, pid: u32) -> std::io::Result<File> {
     let p = pid_path(sock);
     let euid = unsafe { libc::geteuid() } as u32;
@@ -131,6 +146,7 @@ fn create_pidfile(sock: &Path, pid: u32) -> std::io::Result<File> {
     Ok(f)
 }
 
+#[cfg(unix)]
 pub fn read_pidfile(sock: &Path) -> std::io::Result<Option<u32>> {
     let p = pid_path(sock);
     let lmeta = match fs::symlink_metadata(&p) {
@@ -177,7 +193,7 @@ pub const CLIENT_REPLACE_GRACE_MS: u64 = 8_000;
 /// SIGTERM grace for helper `--replace` (its own handler already calls `reset_all`).
 pub const HELPER_REPLACE_GRACE_MS: u64 = 3_000;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 pub(crate) fn is_allowed_dodo_exe_path(path: &str) -> bool {
     path.ends_with("/dodo-helper")
         || path.ends_with("/app.dodoplus.helper")
@@ -185,6 +201,7 @@ pub(crate) fn is_allowed_dodo_exe_path(path: &str) -> bool {
         || path.ends_with("/dodo-dns-stub")
 }
 
+#[cfg(unix)]
 fn is_dodo_process(pid: u32) -> bool {
     if pid <= 1 {
         return false;
@@ -236,6 +253,7 @@ fn is_dodo_process(pid: u32) -> bool {
 
 /// SIGTERM → wait up to `grace_ms` → SIGKILL if still alive.
 /// Only signals verified Dodo processes (`pid > 1`). Best-effort; ignores ESRCH.
+#[cfg(unix)]
 pub fn terminate_pid(pid: u32, grace_ms: u64) {
     if pid <= 1 || pid == std::process::id() {
         return;
@@ -266,7 +284,16 @@ pub fn terminate_pid(pid: u32, grace_ms: u64) {
     }
 }
 
-#[cfg(test)]
+/// Reuse the verified PID and signal policy of the Unix daemon.
+#[cfg(unix)]
+pub fn replace_existing(sock: &Path, grace: std::time::Duration) -> std::io::Result<()> {
+    if let Some(pid) = read_pidfile(sock)? {
+        terminate_pid(pid, grace.as_millis().min(u128::from(u64::MAX)) as u64);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tempfile::tempdir;

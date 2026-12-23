@@ -1,11 +1,15 @@
+#[cfg(unix)]
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
+#[cfg(unix)]
 use dodo_client::{
     delivery::{DeliveryHandle, l3_action},
     flow_mux::FlowMux,
     tun_io::{TunDevice, TunReadBuf},
 };
+#[cfg(unix)]
 use std::sync::{Arc, atomic::AtomicU64};
 
+#[cfg(unix)]
 fn packet(port: u16) -> Vec<u8> {
     dodo_core::build_tcp_v4(&dodo_core::TcpV4Packet {
         src: "10.8.0.2".parse().unwrap(),
@@ -21,6 +25,7 @@ fn packet(port: u16) -> Vec<u8> {
     .unwrap()
 }
 
+#[cfg(unix)]
 fn benches(c: &mut Criterion) {
     let cfg = dodo_core::Config::example();
     let engine = dodo_core::RuleEngine::from_config(&cfg).unwrap();
@@ -108,5 +113,10 @@ fn benches(c: &mut Criterion) {
         drop(server_conn);
     }
 }
+#[cfg(unix)]
 criterion_group! { name = hot; config = Criterion::default().sample_size(20); targets = benches }
+#[cfg(unix)]
 criterion_main!(hot);
+
+#[cfg(windows)]
+fn main() {}

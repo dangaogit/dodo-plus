@@ -4,11 +4,13 @@
 //! big-endian `u32` address family — `AF_INET` (2) or `AF_INET6` (30).
 
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use tokio::sync::watch;
 
 use thiserror::Error;
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 
 /// Bytes prepended to every utun read/write.
@@ -83,6 +85,7 @@ pub fn prefix_af_header(l3: &[u8]) -> Result<Vec<u8>, TunIoError> {
     Ok(out)
 }
 
+#[cfg(unix)]
 fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
     let raw = fd.as_raw_fd();
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
@@ -104,7 +107,11 @@ pub struct TunReadBuf {
 impl TunReadBuf {
     pub fn new() -> Self {
         Self {
+            #[cfg(unix)]
             raw: vec![0; 65535 + AF_HEADER_LEN].into_boxed_slice(),
+            // Raw L3 batches transfer ownership of the packet copied out of the ring.
+            #[cfg(windows)]
+            raw: Box::default(),
         }
     }
 }
@@ -145,7 +152,7 @@ impl TunBatch {
     }
 }
 
-/// Async wrapper around a TUN `OwnedFd` using [`AsyncFd`] + `read`/`write` syscalls.
+/// Async TUN I/O over a Unix descriptor or a Windows packet ring.
 pub struct TunDevice {
     framing: TunFraming,
     source: Source,
@@ -155,7 +162,10 @@ enum Source {
     Platform(watch::Sender<Option<Arc<TunFd>>>),
 }
 pub(crate) struct TunFd {
+    #[cfg(unix)]
     afd: AsyncFd<OwnedFd>,
+    #[cfg(windows)]
+    afd: WindowsTunHandle,
     // Field drop order guarantees the platform callback follows close(2), even
     // when a cancelled packet worker briefly outlives the reader.
     _release: Option<crate::control_server::TunRelease>,
@@ -163,11 +173,15 @@ pub(crate) struct TunFd {
 
 impl TunFd {
     pub(crate) fn platform(
-        fd: OwnedFd,
+        fd: crate::control_server::PlatformTunFd,
         release: crate::control_server::TunRelease,
     ) -> io::Result<Self> {
+        #[cfg(unix)]
         set_nonblocking(&fd)?;
         Ok(Self {
+            #[cfg(windows)]
+            afd: fd,
+            #[cfg(unix)]
             afd: AsyncFd::new(fd)?,
             _release: Some(release),
         })
@@ -211,6 +225,7 @@ impl TunDevice {
     /// Drain one readiness notification, stopping at EAGAIN or 64 packets.
     /// No await occurs after consuming a packet, so select cancellation cannot
     /// discard a partially collected batch.
+    #[cfg(unix)]
     async fn drain(&self, afd: &AsyncFd<OwnedFd>, batch: &mut TunBatch) -> io::Result<usize> {
         loop {
             batch.readiness_waits += 1;
@@ -251,10 +266,12 @@ impl TunDevice {
             tokio::task::yield_now().await;
         }
     }
+    #[cfg(unix)]
     pub fn new(fd: OwnedFd) -> io::Result<Self> {
         Self::new_with_framing(fd, TunFraming::default())
     }
 
+    #[cfg(unix)]
     pub fn new_with_framing(fd: OwnedFd, framing: TunFraming) -> io::Result<Self> {
         set_nonblocking(&fd)?;
         Ok(Self {
@@ -271,6 +288,7 @@ impl TunDevice {
     }
 
     /// Read one frame directly into reusable storage and return its mutable L3 slice.
+    #[cfg(unix)]
     pub async fn read_l3_into<'a>(&self, buf: &'a mut TunReadBuf) -> io::Result<&'a mut [u8]> {
         let Source::Fixed(fd) = &self.source else {
             return Err(io::ErrorKind::Unsupported.into());
@@ -327,6 +345,7 @@ impl TunDevice {
             }
         }
     }
+    #[cfg(unix)]
     async fn write_fd(&self, afd: &AsyncFd<OwnedFd>, l3: &[u8]) -> io::Result<()> {
         let header = af_family_for_l3(l3)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
@@ -375,6 +394,7 @@ impl TunDevice {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn raw_l3_reads_and_writes_in_place() {
         let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -397,6 +417,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn raw_l3_rejects_bad_versions() {
         let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -415,6 +436,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn read_l3_into_strips_af_header_without_copy() {
         let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -429,6 +451,7 @@ mod tests {
         assert_eq!(buf.raw[5], 9);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn write_l3_writev_single_frame() {
         let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -508,5 +531,147 @@ mod tests {
         let l3 = [0x45u8, 0x00, 0x00, 0x14];
         let framed = prefix_af_header(&l3).unwrap();
         assert_eq!(strip_af_header(&framed).unwrap(), &l3);
+    }
+}
+
+#[cfg(windows)]
+pub use windows::WindowsTunHandle;
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use crate::win::wintun_adapter::Ring;
+    use std::collections::VecDeque;
+    use tokio::sync::{Mutex, mpsc};
+
+    type Packets = VecDeque<Vec<u8>>;
+    struct Reader {
+        rx: mpsc::Receiver<Packets>,
+        pending: Packets,
+    }
+    enum Writer {
+        Ring(Ring),
+        Memory(mpsc::Sender<Packets>),
+    }
+    // Drop the receiver first to unblock a producer waiting on a full queue.
+    #[derive(Clone)]
+    pub struct WindowsTunHandle {
+        reader: Arc<Mutex<Reader>>,
+        writer: Arc<Writer>,
+    }
+    impl WindowsTunHandle {
+        fn new(rx: mpsc::Receiver<Packets>, writer: Writer) -> Self {
+            Self {
+                reader: Arc::new(Mutex::new(Reader {
+                    rx,
+                    pending: Packets::new(),
+                })),
+                writer: Arc::new(writer),
+            }
+        }
+        pub(crate) fn ring(rx: mpsc::Receiver<Packets>, ring: Ring) -> Self {
+            Self::new(rx, Writer::Ring(ring))
+        }
+        pub fn channel_pair(capacity: usize) -> (Self, Self) {
+            let (a, ar) = mpsc::channel(capacity);
+            let (b, br) = mpsc::channel(capacity);
+            (
+                Self::new(ar, Writer::Memory(b)),
+                Self::new(br, Writer::Memory(a)),
+            )
+        }
+        async fn read(
+            &self,
+            buffers: &mut [TunReadBuf],
+            lengths: &mut [usize],
+        ) -> io::Result<usize> {
+            let mut r = self.reader.lock().await;
+            if r.pending.is_empty() {
+                r.pending = r.rx.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
+            }
+            let mut n = 0;
+            for (dst, len) in buffers.iter_mut().zip(lengths) {
+                if r.pending.is_empty() {
+                    let Ok(next) = r.rx.try_recv() else { break };
+                    r.pending = next;
+                }
+                let Some(packet) = r.pending.pop_front() else {
+                    break;
+                };
+                TunFraming::RawL3.validate(&packet)?;
+                *len = packet.len();
+                dst.raw = packet.into_boxed_slice();
+                n += 1;
+            }
+            Ok(n)
+        }
+    }
+    impl TunDevice {
+        pub fn new(fd: WindowsTunHandle) -> io::Result<Self> {
+            Self::new_with_framing(fd, TunFraming::RawL3)
+        }
+        pub fn new_with_framing(fd: WindowsTunHandle, framing: TunFraming) -> io::Result<Self> {
+            if framing != TunFraming::RawL3 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            Ok(Self {
+                framing,
+                source: Source::Fixed(TunFd {
+                    afd: fd,
+                    _release: None,
+                }),
+            })
+        }
+        pub(super) async fn drain(
+            &self,
+            fd: &WindowsTunHandle,
+            batch: &mut TunBatch,
+        ) -> io::Result<usize> {
+            batch.readiness_waits += 1;
+            batch.offset = self.framing.offset();
+            fd.read(&mut batch.buffers, &mut batch.lengths).await
+        }
+        pub async fn read_l3_into<'a>(&self, buf: &'a mut TunReadBuf) -> io::Result<&'a mut [u8]> {
+            let Source::Fixed(fd) = &self.source else {
+                return Err(io::ErrorKind::Unsupported.into());
+            };
+            let mut len = [0];
+            fd.afd.read(std::slice::from_mut(buf), &mut len).await?;
+            Ok(&mut buf.raw[..len[0]])
+        }
+        pub(super) async fn write_fd(&self, fd: &WindowsTunHandle, l3: &[u8]) -> io::Result<()> {
+            self.framing.validate(l3)?;
+            if l3.len() > 65535 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            match &*fd.writer {
+                Writer::Memory(tx) => tx
+                    .send(VecDeque::from([l3.to_vec()]))
+                    .await
+                    .map_err(|_| io::ErrorKind::BrokenPipe.into()),
+                Writer::Ring(r) => r.send(l3),
+            }
+        }
+    }
+    #[tokio::test]
+    async fn raw_channel_batches_preserve_order() {
+        let (a, b) = WindowsTunHandle::channel_pair(65);
+        let (a, b) = (TunDevice::new(a).unwrap(), TunDevice::new(b).unwrap());
+        for i in 0..65 {
+            a.write_l3(&[0x45, i]).await.unwrap();
+        }
+        let mut batch = TunBatch::default();
+        assert_eq!(b.read_batch(&mut batch).await.unwrap(), 64);
+        for i in 0..64 {
+            assert_eq!(batch.packet_mut(i), [0x45, i as u8])
+        }
+        assert_eq!(b.read_batch(&mut batch).await.unwrap(), 1);
+        assert_eq!(batch.packet_mut(0), [0x45, 64]);
+        assert!(a.write_l3(&[0x50]).await.is_err());
+        drop(a);
+        assert_eq!(
+            b.read_batch(&mut batch).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 }

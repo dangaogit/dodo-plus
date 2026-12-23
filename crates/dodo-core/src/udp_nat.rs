@@ -712,14 +712,35 @@ async fn sweep_tables(
 }
 
 fn is_destination_send_error(err: &io::Error) -> bool {
-    matches!(
+    if matches!(
         err.kind(),
         io::ErrorKind::PermissionDenied
             | io::ErrorKind::InvalidInput
             | io::ErrorKind::AddrNotAvailable
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::HostUnreachable
-    ) || matches!(
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{
+            WSAEACCES, WSAEADDRNOTAVAIL, WSAEHOSTUNREACH, WSAEINVAL, WSAEMSGSIZE, WSAENETUNREACH,
+        };
+        matches!(
+            err.raw_os_error(),
+            Some(
+                WSAEACCES
+                    | WSAEINVAL
+                    | WSAEMSGSIZE
+                    | WSAEADDRNOTAVAIL
+                    | WSAENETUNREACH
+                    | WSAEHOSTUNREACH
+            )
+        )
+    }
+    #[cfg(unix)]
+    matches!(
         err.raw_os_error(),
         Some(
             libc::EACCES
@@ -730,6 +751,19 @@ fn is_destination_send_error(err: &io::Error) -> bool {
                 | libc::EHOSTUNREACH
         )
     )
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn winsock_destination_errors_are_not_resource_exhaustion() {
+    for code in [10013, 10022, 10040, 10049, 10051, 10065] {
+        assert!(is_destination_send_error(&io::Error::from_raw_os_error(
+            code
+        )));
+    }
+    assert!(!is_destination_send_error(&io::Error::from_raw_os_error(
+        10055
+    )));
 }
 
 enum BindOutcome {

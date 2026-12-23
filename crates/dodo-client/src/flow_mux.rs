@@ -22,9 +22,9 @@ use crate::packet_queue::{self, Packet, PacketSender, SendOutcome};
 use crate::tun_io::TunDevice;
 use crate::tunnel;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const FLOW_Q: usize = 64;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const FLOW_BUDGET: usize = crate::health::PROXY_BUDGET_TOTAL;
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 const HALF_CLOSE_IDLE: Duration = Duration::from_secs(120);
@@ -526,7 +526,7 @@ async fn flow_recv_loop(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::proxy_test_support::{quic_pair, syn, tun_pair};
@@ -737,6 +737,10 @@ mod tests {
                 }
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(119)).await;
+                // The packet crosses real loopback sockets. While waiting for
+                // readiness a paused runtime can auto-advance to QUIC timers,
+                // consuming the one-second margin before the sweep below.
+                tokio::time::resume();
                 if upstream {
                     flow.up.payload = payload;
                     flow.transmit().await;
@@ -744,6 +748,7 @@ mod tests {
                     flow.down.payload = payload;
                     flow.receive().await;
                 }
+                tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(119)).await;
                 flow.mux.sweep();
                 assert!(

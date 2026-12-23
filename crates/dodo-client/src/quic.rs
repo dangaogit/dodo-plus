@@ -103,17 +103,29 @@ pub async fn dial_with_config(
     } else {
         "[::]:0"
     };
-    let raw = std::net::UdpSocket::bind(bind).context("client UDP bind")?;
-    use std::os::fd::AsRawFd;
+    let raw = std::net::UdpSocket::bind(
+        crate::direct_bind::udp_source(bind, protector.is_some()).as_ref(),
+    )
+    .context("client UDP bind")?;
+    use dodo_core::AsNativeSocket;
     if let Some(p) = protector {
-        p.protect(raw.as_raw_fd())?;
+        p.protect(raw.as_native_socket())?;
     }
+    #[cfg(windows)]
+    crate::win::evidence::disable_udp_reset(&raw)?;
+    #[cfg(unix)]
+    use libc::{SO_RCVBUF, SO_SNDBUF};
+    #[cfg(windows)]
+    use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF};
+    #[cfg(windows)]
+    let buffer_size = |option| crate::win::evidence::buffer_size(&raw, option);
+    #[cfg(unix)]
     let buffer_size = |option| {
         let mut size: libc::c_int = 0;
         let mut len = std::mem::size_of_val(&size) as libc::socklen_t;
         let rc = unsafe {
             libc::getsockopt(
-                raw.as_raw_fd(),
+                raw.as_native_socket(),
                 libc::SOL_SOCKET,
                 option,
                 (&mut size as *mut libc::c_int).cast(),
@@ -125,7 +137,7 @@ pub async fn dial_with_config(
     crate::flight_recorder::record(
         "quic_parameters",
         serde_json::json!({"peer":server,"local":raw.local_addr().ok(),
-        "udp_recv_buffer_initial":buffer_size(libc::SO_RCVBUF),"udp_send_buffer_initial":buffer_size(libc::SO_SNDBUF),
+        "udp_recv_buffer_initial":buffer_size(SO_RCVBUF),"udp_send_buffer_initial":buffer_size(SO_SNDBUF),
         "keep_alive_ms":15000,"max_idle_ms":120000,"stage_timeout_ms":STAGE_TIMEOUT.as_millis() as u64,
         "path_stall_ms":crate::reconnect::PATH_STALL_AFTER.as_millis() as u64,"sni":server_name}),
     );

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use dodo_client::tun_io::{TunBatch, TunDevice, TunFraming};
 use std::os::fd::AsRawFd;
 

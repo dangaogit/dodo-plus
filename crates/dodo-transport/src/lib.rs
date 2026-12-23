@@ -6,11 +6,11 @@ mod protected_datagram;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, Bytes};
 use dodo_core::profile::{TlsSpec, TransportMode};
+use dodo_core::protect::AsNativeSocket;
 pub use h3::{H3DatagramStats, accept_h3, connect_h3};
 use std::{
     fmt,
     net::{SocketAddr, SocketAddrV4},
-    os::fd::AsRawFd,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1097,7 +1097,7 @@ pub async fn dial_h2_with_protector(
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
     if let Some(protector) = protector {
-        protector.protect(socket.as_raw_fd())?;
+        protector.protect(socket.as_native_socket())?;
         #[cfg(target_os = "android")]
         tracing::debug!("H2 socket protected before connect");
     }
@@ -1844,10 +1844,16 @@ mod tests {
     }
 
     impl dodo_core::SocketProtector for TestProtector {
-        fn protect(&self, fd: std::os::fd::RawFd) -> std::io::Result<()> {
+        fn protect(&self, fd: dodo_core::NativeSocket) -> std::io::Result<()> {
             // The dialer owns the socket throughout this synchronous callback.
+            #[cfg(windows)]
+            let fd = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(fd) };
+            #[cfg(unix)]
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
             let socket = socket2::SockRef::from(&fd);
+            #[cfg(windows)]
+            assert_eq!(socket.r#type()?, socket2::Type::STREAM);
+            #[cfg(unix)]
             assert_eq!(
                 socket.peer_addr().unwrap_err().kind(),
                 std::io::ErrorKind::NotConnected

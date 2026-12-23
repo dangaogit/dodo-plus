@@ -4,6 +4,95 @@ pub const ERR_NO_PROFILE: &str = "no_profile";
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+pub const DEFAULT_CONTROL_ENDPOINT: &str = "/tmp/dodo-plus-client.sock";
+#[cfg(windows)]
+pub const DEFAULT_CONTROL_ENDPOINT: &str = r"\\.\pipe\dodo-plus-client";
+
+pub const WINDOWS_SERVICE_NAME: &str = "DodoPlusService";
+pub const WINDOWS_SERVICE_DISPLAY_NAME: &str = "Dodo Plus Tunnel Service";
+pub const WINDOWS_PROGRAM_DATA_SUBDIR: &str = "DodoPlus";
+pub const WINDOWS_WINTUN_ADAPTER_NAME: &str = "Dodo Plus";
+pub const WINDOWS_WINTUN_TUNNEL_TYPE: &str = "DodoPlus";
+
+pub fn profile_credential_target(profile_yaml: &str) -> Option<String> {
+    use dodo_core::{ClientProfile, camouflage_parse};
+    let profile = ClientProfile::from_yaml_str(profile_yaml).ok()?;
+    let (_, port) = profile.remote_host_port().ok()?;
+    if profile.kind != "client" || port == 0 || profile.remote.contains(['\0', '/', '\\', '@']) {
+        return None;
+    }
+    // Match both dialers: explicit SNI, then the camouflage hint, then localhost.
+    let camouflage = camouflage_parse(profile.camouflage.as_deref().unwrap_or_default());
+    let sni = profile
+        .sni
+        .as_deref()
+        .or_else(|| camouflage.sni_hint())
+        .unwrap_or("localhost");
+    let identity = serde_json::to_vec(&(
+        &profile.remote,
+        &profile.transport.tls_tcp_remote,
+        sni,
+        profile.tls.effective_mode().ok()?,
+        &profile.tls.ca,
+        &profile.tls.ca_pem,
+    ))
+    .ok()?;
+    // FNV-1a-128 over an unambiguous tuple. Keep the algorithm stable for v1.
+    let hash = identity
+        .iter()
+        .fold(0x6c62272e07bb014262b821756295c58d_u128, |h, &byte| {
+            (h ^ u128::from(byte)).wrapping_mul(0x1000000000000000000013b)
+        });
+    Some(format!("DodoPlus/v1/{}/{hash:032x}", profile.remote))
+}
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{
+    ControlClientStream, connect_control_endpoint, current_user_sid, pipe_client_sid,
+    windows_pipe_path,
+};
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ControlClientStream(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl ControlClientStream {
+    pub fn set_io_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(timeout)?;
+        self.0.set_write_timeout(timeout)
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Read for ControlClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Write for ControlClientStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+pub fn connect_control_endpoint(
+    endpoint: &std::path::Path,
+    _wait_budget: std::time::Duration,
+) -> std::io::Result<ControlClientStream> {
+    connect_same_uid(endpoint).map(ControlClientStream)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
@@ -97,8 +186,17 @@ pub enum ControlRequest {
     GetProfile,
     /// Set username/password for AUTH (not written into profile YAML).
     SetCredentials {
+        #[cfg_attr(windows, serde(default))]
         username: String,
+        #[cfg_attr(windows, serde(default))]
         password: String,
+        // Keep the two-field Rust constructor used by the mobile shell.
+        #[cfg(windows)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
+        #[cfg(windows)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_profile_target: Option<String>,
     },
     /// Read UI prefs (`~/.config/dodo-plus/prefs.json`).
     GetPrefs,
@@ -459,11 +557,13 @@ pub fn is_allowed_peer_uid(peer_uid: u32, my_euid: u32, allow_root: bool) -> boo
 }
 
 /// Read the peer's effective UID from a connected Unix domain stream socket.
+#[cfg(unix)]
 pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
     use std::os::unix::io::AsRawFd;
     peer_uid_raw(stream.as_raw_fd())
 }
 
+#[cfg(unix)]
 pub fn peer_uid_raw(fd: std::os::unix::io::RawFd) -> std::io::Result<u32> {
     #[cfg(any(
         target_os = "macos",
@@ -520,6 +620,7 @@ pub fn peer_uid_raw(fd: std::os::unix::io::RawFd) -> std::io::Result<u32> {
 }
 
 /// Verify the peer UID on a connected Unix stream socket matches `geteuid()` (or `0` if `allow_root`).
+#[cfg(unix)]
 pub fn verify_peer_uid(
     stream: &std::os::unix::net::UnixStream,
     allow_root: bool,
@@ -539,6 +640,7 @@ pub fn verify_peer_uid(
 }
 
 /// Connect to a Unix control/helper socket and verify peer UID is `geteuid()` or `0` (root).
+#[cfg(unix)]
 pub fn connect_verified(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
     let stream = std::os::unix::net::UnixStream::connect(path)?;
     verify_peer_uid(&stream, true)?;
@@ -546,6 +648,7 @@ pub fn connect_verified(path: &std::path::Path) -> std::io::Result<std::os::unix
 }
 
 /// Connect to a Unix control socket and verify peer UID strictly equals `geteuid()`.
+#[cfg(unix)]
 pub fn connect_same_uid(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
     let stream = std::os::unix::net::UnixStream::connect(path)?;
     verify_peer_uid(&stream, false)?;
@@ -581,6 +684,28 @@ mod peer_auth_tests {
         assert!(!is_allowed_peer_uid(502, 501, true));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn control_stream_round_trip() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctrl.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut client = connect_control_endpoint(&path, Duration::ZERO).unwrap();
+        client.set_io_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(b"ping\n").unwrap();
+        let mut line = [0; 5];
+        server.read_exact(&mut line).unwrap();
+        assert_eq!(&line, b"ping\n");
+        server.write_all(b"pong\n").unwrap();
+        client.read_exact(&mut line).unwrap();
+        assert_eq!(&line, b"pong\n");
+        client.set_io_timeout(None).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn connect_verified_and_same_uid_succeed_for_current_user() {
         let dir = tempfile::tempdir().unwrap();

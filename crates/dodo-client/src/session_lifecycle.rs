@@ -8,6 +8,9 @@ pub(super) async fn teardown_session(state: &SharedState) {
 }
 
 async fn teardown_session_locked(state: &SharedState) {
+    #[cfg(windows)]
+    let pump = state.lock().await.clear_session();
+    #[cfg(unix)]
     let (helper_sock, no_helper, apply_netcfg, pump) = {
         let mut st = state.lock().await;
         let helper_sock = st.helper_sock.clone();
@@ -34,30 +37,37 @@ async fn teardown_session_locked(state: &SharedState) {
     if let Some(done) = released {
         let _ = done.await;
     }
-    if no_helper {
-        return;
-    }
-    // Always ResetNetcfg when this client applies Capture — even if tun_name was
-    // cleared or connect failed after hijack. Helper owner-watch is the backstop.
-    if apply_netcfg {
-        let helper = helper_sock.clone();
-        let reset = async {
-            helper_client::clear_netcfg_on_disconnect(helper.clone(), Vec::new(), String::new())
-                .await;
-            helper_client::destroy_tun_async(helper).await;
-        };
-        if tokio::time::timeout(std::time::Duration::from_secs(8), reset)
-            .await
-            .is_err()
-        {
-            warn!("helper teardown timed out after 8s");
+    #[cfg(unix)]
+    {
+        if no_helper {
+            return;
         }
-    } else {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(8),
-            helper_client::destroy_tun_async(helper_sock),
-        )
-        .await;
+        // Always ResetNetcfg when this client applies Capture — even if tun_name was
+        // cleared or connect failed after hijack. Helper owner-watch is the backstop.
+        if apply_netcfg {
+            let helper = helper_sock.clone();
+            let reset = async {
+                helper_client::clear_netcfg_on_disconnect(
+                    helper.clone(),
+                    Vec::new(),
+                    String::new(),
+                )
+                .await;
+                helper_client::destroy_tun_async(helper).await;
+            };
+            if tokio::time::timeout(std::time::Duration::from_secs(8), reset)
+                .await
+                .is_err()
+            {
+                warn!("helper teardown timed out after 8s");
+            }
+        } else {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(8),
+                helper_client::destroy_tun_async(helper_sock),
+            )
+            .await;
+        }
     }
 }
 
@@ -109,6 +119,7 @@ pub(super) fn watch_capture(state: SharedState, capture: tun_pump::PumpSession) 
     });
 }
 
+#[cfg(unix)]
 pub(super) async fn sync_global_routes(state: &SharedState) -> Result<()> {
     if state.lock().await.platform.is_some() {
         return Ok(());
@@ -135,10 +146,12 @@ pub(super) async fn sync_global_routes(state: &SharedState) -> Result<()> {
             st.no_helper,
             st.tun_name.clone(),
             st.server
-                .and_then(|s| helper_client::server_ipv4_host(&s.to_string())),
+                .and_then(|s| server_v4(s).map(|ip| ip.to_string())),
             gateway,
-            st.config_doc.capture_direct_cidrs_with_cloud(&st.cloud_rules),
-            st.config_doc.capture_exception_cidrs_with_cloud(&st.cloud_rules),
+            st.config_doc
+                .capture_direct_cidrs_with_cloud(&st.cloud_rules),
+            st.config_doc
+                .capture_exception_cidrs_with_cloud(&st.cloud_rules),
             st.ipv6,
         )
     };
@@ -183,10 +196,24 @@ pub(super) async fn sync_global_routes(state: &SharedState) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) async fn sync_global_routes(state: &SharedState) -> Result<()> {
+    // The provider commits the plan synchronously during establish. Recheck
+    // the physical interface after a redial even if notifications coalesced.
+    if state.lock().await.platform.is_some() {
+        crate::win::netcfg::recheck();
+    }
+    Ok(())
+}
+
 pub(super) async fn do_reconnect(state: &SharedState) -> Result<ControlResponse> {
     {
         let mut st = state.lock().await;
-        if st.server.is_none() {
+        #[cfg(windows)]
+        if let Err(e) = st.authorize(&caller_sid(), false) {
+            return Ok(denied(e));
+        }
+        if st.server.is_none() && st.profile_yaml.is_none() {
             return Ok(ControlResponse::Error {
                 code: dodo_bridge::control::ERR_NO_PROFILE.into(),
                 message: "请先导入配置，或显式指定 --server".into(),
@@ -245,6 +272,47 @@ pub(super) async fn do_connect(state: &SharedState) -> Result<ControlResponse> {
         let st = state.lock().await;
         if revision != st.connect_revision || !st.want_connected {
             return Ok(st.state_response());
+        }
+    }
+    let pending = {
+        let st = state.lock().await;
+        if st.server.is_none() {
+            st.profile_yaml.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(yaml) = pending {
+        let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
+            let profile = dodo_core::ClientProfile::from_yaml_str(&yaml)?;
+            let server = profile.remote_addr()?;
+            let tcp = profile
+                .transport
+                .tls_tcp_remote
+                .as_ref()
+                .map(|_| profile.tls_tcp_addr(server))
+                .transpose()?;
+            Ok((server, tcp))
+        });
+        let resolved = tokio::select! {
+            result = lookup => result.context("endpoint resolver").and_then(|r| r),
+            _ = &mut cancelled => anyhow::bail!("connect cancelled"),
+        };
+        let mut st = state.lock().await;
+        if revision != st.connect_revision || !st.want_connected {
+            return Ok(st.state_response());
+        }
+        match resolved {
+            Ok((server, tcp)) => {
+                st.server = Some(server);
+                st.tcp_server = tcp;
+            }
+            Err(e) => {
+                if !st.session_was_up {
+                    st.want_connected = false;
+                }
+                return Err(e);
+            }
         }
     }
     let (target, mode) = {
@@ -313,15 +381,15 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         // Refresh the physical gateway and server exclusion before any redial.
         sync_global_routes(state).await?;
     }
-    {
-        let (helper_sock, no_helper) = {
-            let st = state.lock().await;
-            (st.helper_sock.clone(), st.no_helper)
-        };
-        maybe_flush_system_dns(helper_sock, no_helper).await;
-    }
+    #[cfg(unix)]
+    let (helper_sock, no_helper) = {
+        let st = state.lock().await;
+        (st.helper_sock.clone(), st.no_helper)
+    };
+    #[cfg(unix)]
+    maybe_flush_system_dns(helper_sock.clone(), no_helper).await;
 
-    let (server, helper_sock, no_helper, transport_mode) = {
+    let (server, transport_mode) = {
         let st = state.lock().await;
         let mode = st.transport_mode();
         let server = if mode == dodo_core::profile::TransportMode::TlsTcp {
@@ -331,12 +399,15 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
             st.server
                 .context("no_profile: import a profile or pass --server")?
         };
-        (server, st.helper_sock.clone(), st.no_helper, mode)
+        (server, mode)
     };
 
     // Each QUIC stage has its own 8s budget so a slow handshake does not steal ping/auth time.
     let protector = state.lock().await.socket_protector.clone();
     let dial_started = Instant::now();
+    #[cfg(windows)]
+    let mut capacity = crate::persist::load_prefs().capacity;
+    #[cfg(unix)]
     let mut capacity = state
         .lock()
         .await
@@ -593,8 +664,10 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
     let _ = token;
     info!(%server, elapsed_ms = dial_started.elapsed().as_millis() as u64, "connect verified via PING/PONG + tunnel stream");
 
+    #[cfg(unix)]
     let mock_pair = state.lock().await.tun_mock_pair.clone();
     let platform = state.lock().await.platform.is_some();
+    #[cfg(unix)]
     let (tun_name, tun_fd) = if platform {
         (state.lock().await.tun_name.clone(), None)
     } else if retained_capture {
@@ -623,6 +696,8 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         (Some(name), Some(fd))
     };
 
+    #[cfg(windows)]
+    let (tun_name, tun_fd) = (state.lock().await.tun_name.clone(), None);
     // Snapshot DHCP DNS before hijack points the iface at 127.0.0.1.
     if !retained_capture {
         let discovered = tokio::task::spawn_blocking(crate::system_dns::discover_resolvers)
@@ -638,16 +713,21 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
     }
 
     // P6: DNS hijack + host route (opt-in via --apply-netcfg / DODO_APPLY_NETCFG=1).
+    #[cfg(windows)]
+    let (dns_ifaces, route_dest) = (None, None);
+    #[cfg(unix)]
     let (mut dns_ifaces, mut route_dest) = if retained_capture {
         let st = state.lock().await;
         (st.dns_ifaces.clone(), st.route_dest.clone())
     } else {
         (None, None)
     };
+    #[cfg(unix)]
     let apply_netcfg = {
         let st = state.lock().await;
         st.apply_netcfg
     };
+    #[cfg(unix)]
     if apply_netcfg && !retained_capture {
         if let Some(ref name) = tun_name {
             if let Some(host) = helper_client::server_ipv4_host(&server.to_string()) {
@@ -720,6 +800,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                 st.route_dest = route_dest;
             }
             teardown_session_locked(state).await;
+            #[cfg(unix)]
             if !no_helper {
                 helper_client::destroy_tun_async(helper_sock).await;
             }
@@ -759,6 +840,10 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         if !st.want_connected || revision != st.connect_revision {
             anyhow::bail!("connect cancelled");
         }
+        #[cfg(windows)]
+        if platform {
+            st.system_dns = crate::system_dns::discover();
+        }
         st.endpoint = endpoint;
         st.connection = Some(conn.clone());
         st.tun_name = tun_name;
@@ -767,12 +852,8 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         st.connected = true;
         st.want_connected = true;
         st.last_dns_diagnostic = None;
-        if let Some(peer) = st
-            .server
-            .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
-            .and_then(|s| s.parse().ok())
-        {
-            st.delivery.set_server_peer(Some(peer));
+        if let Some(peer) = st.server.and_then(server_v4) {
+            st.delivery.set_server_peer(Some(peer.into()));
         }
 
         let prev_health = st.health.clone();
@@ -789,38 +870,41 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                 state.clone(),
             ));
         } else if spawn_pump {
-            let fd = tun_fd.expect("spawn_pump requires tun_fd");
-            let opts = tun_pump::PumpOpts {
-                tun_framing: Default::default(),
-                socket_protector: None,
-                virtual_dns: None,
-                traffic: st.traffic.clone(),
-                health: st.health.clone(),
-                delivery: st.delivery.clone(),
-                ifindex: crate::direct_bind::physical_ifindex().ok(),
-                quic: Some(conn.clone()),
-                tcp_connect,
-                sni_peek: st
-                    .profile_yaml
-                    .as_deref()
-                    .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok())
-                    .is_none_or(|p| p.delivery.sni_peek),
-            };
-            if let Some(session) = st.pump_session.as_ref() {
-                session.install(tunnel_streams, &opts);
-                st.tun_fd = Some(fd);
-            } else {
-                // Keep a client-side FD alive for the session. Pump abort must not
-                // destroy utun before / during global route install.
-                let pump_fd = dup_owned_fd(&fd).context("dup utun fd for pump")?;
-                st.tun_fd = Some(fd);
-                let (pump, session) = tun_pump::spawn_capture(pump_fd, tunnel_streams, opts)?;
-                st.pump = Some(pump);
-                watch_capture(state.clone(), session.clone());
-                st.pump_session = Some(session);
+            #[cfg(unix)]
+            {
+                let fd = tun_fd.expect("spawn_pump requires tun_fd");
+                let opts = tun_pump::PumpOpts {
+                    tun_framing: Default::default(),
+                    socket_protector: None,
+                    virtual_dns: None,
+                    traffic: st.traffic.clone(),
+                    health: st.health.clone(),
+                    delivery: st.delivery.clone(),
+                    ifindex: crate::direct_bind::physical_ifindex().ok(),
+                    quic: Some(conn.clone()),
+                    tcp_connect,
+                    sni_peek: st
+                        .profile_yaml
+                        .as_deref()
+                        .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok())
+                        .is_none_or(|p| p.delivery.sni_peek),
+                };
+                if let Some(session) = st.pump_session.as_ref() {
+                    session.install(tunnel_streams, &opts);
+                    st.tun_fd = Some(fd);
+                } else {
+                    // Keep a client-side FD alive for the session. Pump abort must not
+                    // destroy utun before / during global route install.
+                    let pump_fd = dup_owned_fd(&fd).context("dup utun fd for pump")?;
+                    st.tun_fd = Some(fd);
+                    let (pump, session) = tun_pump::spawn_capture(pump_fd, tunnel_streams, opts)?;
+                    st.pump = Some(pump);
+                    watch_capture(state.clone(), session.clone());
+                    st.pump_session = Some(session);
+                }
+                st.tunnel = probe_streams;
+                info!("TUN pump spawned");
             }
-            st.tunnel = probe_streams;
-            info!("TUN pump spawned");
         } else {
             st.tunnel = Some(tunnel_streams);
             st.tun_fd = tun_fd;

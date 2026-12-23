@@ -207,6 +207,8 @@ impl AsyncUdpSocket for ObservedUdp {
                 c.tx_errors += 1;
                 c.last_os_error = e.raw_os_error();
                 drop(c);
+                #[cfg(windows)]
+                crate::win::evidence::udp_error(e);
                 self.drain_error_queue();
             }
             _ => {}
@@ -233,6 +235,8 @@ impl AsyncUdpSocket for ObservedUdp {
                 c.rx_errors += 1;
                 c.last_os_error = e.raw_os_error();
                 drop(c);
+                #[cfg(windows)]
+                crate::win::evidence::udp_error(e);
                 self.drain_error_queue();
             }
             _ => {}

@@ -1,0 +1,225 @@
+name: Windows verify
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      include_ui:
+        description: Build dodo-plus.exe with the Win32 backend
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # Use the locked aws-lc-sys package's x64 objects if NASM is absent.
+      AWS_LC_SYS_PREBUILT_NASM: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+      - name: Test core, transport, bridge and client
+        run: cargo test --locked -p dodo-core -p dodo-transport -p dodo-bridge -p dodo-client
+      - uses: actions/cache@v4
+        with:
+          path: target/windows-cache/wintun-0.14.1.zip
+          key: wintun-0.14.1-07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+      - name: Build both MSVC targets and verify Wintun SHA-256 and Authenticode
+        run: pwsh ./scripts/build-windows.ps1 -Arch both -Profile release ${{ inputs.include_ui && '-IncludeUi' || '' }}
+      - name: Verify service, pipe RPC and crash recovery
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent()
+          if (![Security.Principal.WindowsPrincipal]::new($user).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+              throw 'Service smoke test requires an elevated runner'
+          }
+          # A writable workspace ancestor can replace a protected child.
+          # Stage the smoke test under a trusted parent with explicit owners.
+          $stage = Join-Path $env:ProgramFiles ("DodoPlus-CI-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          function Protect-Stage($path, $sddl) {
+              $acl = Get-Acl -LiteralPath $path
+              $acl.SetSecurityDescriptorSddlForm($sddl)
+              Set-Acl -LiteralPath $path -AclObject $acl
+          }
+          Protect-Stage $stage 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+          foreach ($name in 'dodo-client.exe','wintun.dll') {
+              $dest = Join-Path $stage $name
+              Copy-Item -LiteralPath "target/windows-dist/x86_64/$name" -Destination $dest
+              Protect-Stage $dest 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+          }
+          $client = Join-Path $stage 'dodo-client.exe'
+          $serviceName = 'DodoPlusService'
+          $timeout = [TimeSpan]::FromSeconds(20)
+
+          function Wait-ServiceState($state) {
+              $service = Get-Service -Name $serviceName
+              try {
+                  $service.WaitForStatus($state, $timeout)
+                  if ($service.DisplayName -cne 'Dodo Plus Tunnel Service') {
+                      throw "Unexpected service display name: $($service.DisplayName)"
+                  }
+              } finally {
+                  $service.Dispose()
+              }
+          }
+
+          function Assert-Pong {
+              # A successful bounded connection also checks that \\.\pipe\dodo-plus-client exists.
+              $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'dodo-plus-client', 'InOut', 'Asynchronous')
+              try {
+                  $pipe.Connect(10000)
+                  $reader = [IO.StreamReader]::new($pipe)
+                  $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false))
+                  $writer.NewLine = [char]10
+                  $writer.AutoFlush = $true
+                  $writer.WriteLine('{"op":"ping"}')
+                  $line = $reader.ReadLineAsync().WaitAsync($timeout).GetAwaiter().GetResult()
+                  if (($line | ConvertFrom-Json).op -cne 'pong') { throw 'Missing pong response' }
+              } finally {
+                  $pipe.Dispose()
+              }
+          }
+
+          # Query the filtering engine directly. Firewall rules alone miss WFP objects.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Wfp {
+              const string Dll = "fwpuclnt.dll";
+              [DllImport(Dll)] static extern uint FwpmEngineOpen0(IntPtr server, uint auth, IntPtr identity, IntPtr session, out IntPtr engine);
+              [DllImport(Dll)] static extern uint FwpmEngineClose0(IntPtr engine);
+              [DllImport(Dll)] static extern void FwpmFreeMemory0(ref IntPtr entries);
+              [DllImport(Dll)] static extern uint FwpmSubLayerCreateEnumHandle0(IntPtr engine, IntPtr template, out IntPtr handle);
+              [DllImport(Dll)] static extern uint FwpmSubLayerEnum0(IntPtr engine, IntPtr handle, uint size, out IntPtr entries, out uint count);
+              [DllImport(Dll)] static extern uint FwpmSubLayerDestroyEnumHandle0(IntPtr engine, IntPtr handle);
+              [DllImport(Dll)] static extern uint FwpmFilterCreateEnumHandle0(IntPtr engine, IntPtr template, out IntPtr handle);
+              [DllImport(Dll)] static extern uint FwpmFilterEnum0(IntPtr engine, IntPtr handle, uint size, out IntPtr entries, out uint count);
+              [DllImport(Dll)] static extern uint FwpmFilterDestroyEnumHandle0(IntPtr engine, IntPtr handle);
+
+              static void Check(uint code) {
+                  if (code != 0) throw new Exception($"WFP query failed: 0x{code:X8}");
+              }
+              static void Inspect(IntPtr engine, bool filters, bool present) {
+                  bool found = false;
+                  IntPtr handle, entries;
+                  uint count;
+                  Check(filters ? FwpmFilterCreateEnumHandle0(engine, IntPtr.Zero, out handle)
+                                : FwpmSubLayerCreateEnumHandle0(engine, IntPtr.Zero, out handle));
+                  try {
+                      do {
+                          Check(filters ? FwpmFilterEnum0(engine, handle, 256, out entries, out count)
+                                        : FwpmSubLayerEnum0(engine, handle, 256, out entries, out count));
+                          try {
+                              for (int i = 0; i < count; i++) {
+                                  // FWPM_FILTER0 and FWPM_SUBLAYER0 both start with GUID, displayData.name.
+                                  var item = Marshal.ReadIntPtr(entries, i * IntPtr.Size);
+                                  var name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(item, Marshal.SizeOf<Guid>()));
+                                  if (name != null && (name.StartsWith("DodoPlus", StringComparison.OrdinalIgnoreCase)
+                                      || name.StartsWith("Dodo Plus", StringComparison.OrdinalIgnoreCase)
+                                      || name.StartsWith("dodo-client", StringComparison.OrdinalIgnoreCase)))
+                                  {
+                                      if (!present) throw new Exception($"Residual WFP object: {name}");
+                                      found |= filters ? name.StartsWith("DodoPlus W", StringComparison.Ordinal)
+                                                       : name == "DodoPlusWfpSublayer";
+                                  }
+                              }
+                          } finally { if (entries != IntPtr.Zero) FwpmFreeMemory0(ref entries); }
+                      } while (count == 256);
+                      if (present && !found) throw new Exception(filters ? "No DodoPlus filters" : "No DodoPlus sublayer");
+                  } finally {
+                      if (filters) FwpmFilterDestroyEnumHandle0(engine, handle);
+                      else FwpmSubLayerDestroyEnumHandle0(engine, handle);
+                  }
+              }
+              public static void AssertClean() => Verify(false);
+              public static void AssertPresent() => Verify(true);
+              static void Verify(bool present) {
+                  Check(FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, IntPtr.Zero, out var engine));
+                  try {
+                      Inspect(engine, false, present); // DodoPlusWfpSublayer
+                      Inspect(engine, true, present);
+                  } finally { FwpmEngineClose0(engine); }
+              }
+          }
+          '@
+
+          function Assert-Network {
+              Clear-DnsClientCache
+              $answers = Resolve-DnsName github.com -Type A -DnsOnly -NoHostsFile
+              if (!($answers | Where-Object Type -eq 'A')) { throw 'External DNS failed' }
+              $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+              $socket = [Net.Sockets.TcpClient]::new()
+              try {
+                  $listener.Start()
+                  $null = $socket.ConnectAsync('127.0.0.1', $listener.LocalEndpoint.Port).WaitAsync($timeout).GetAwaiter().GetResult()
+                  $listener.AcceptTcpClientAsync().WaitAsync($timeout).GetAwaiter().GetResult().Dispose()
+              } finally {
+                  $socket.Dispose()
+                  $listener.Stop()
+              }
+          }
+
+          if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw 'Service already installed' }
+          try {
+              & $client --install-service
+              if ($LASTEXITCODE -ne 0) { throw "Service install failed: $LASTEXITCODE" }
+              Wait-ServiceState Running
+              Assert-Pong
+
+              # SCM must launch the staged binary with --service, never --console.
+              $svc = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+              if ($svc.StartName -ne 'LocalSystem' -or $svc.PathName -notmatch '\s--service(\s|$)' -or
+                  $svc.ProcessId -le 0 -or (Get-Process -Id $svc.ProcessId).Path -ne $client) {
+                  throw 'Unexpected service identity, command or process'
+              }
+              Stop-Process -Id $svc.ProcessId -Force
+              Wait-ServiceState Stopped
+              [Wfp]::AssertClean()
+              Assert-Network
+
+              $psi = [Diagnostics.ProcessStartInfo]::new($client, '--verify-wfp-hold')
+              $psi.UseShellExecute = $false
+              $psi.RedirectStandardOutput = $true
+              $holder = [Diagnostics.Process]::Start($psi)
+              try {
+                  $ready = $holder.StandardOutput.ReadLineAsync().WaitAsync($timeout).GetAwaiter().GetResult()
+                  if ($ready -cne 'WFP_READY') { throw "WFP startup failed: $ready" }
+                  [Wfp]::AssertPresent()
+              } finally {
+                  if (!$holder.HasExited) { Stop-Process -Id $holder.Id -Force }
+                  if (!$holder.WaitForExit(10000)) { throw 'WFP holder did not exit' }
+                  $holder.Dispose()
+              }
+              [Wfp]::AssertClean()
+              Assert-Network
+
+              Start-Service -Name $serviceName
+              Wait-ServiceState Running
+              Assert-Pong
+              & $client --uninstall-service
+              if ($LASTEXITCODE -ne 0) { throw "Service uninstall failed: $LASTEXITCODE" }
+              $timer = [Diagnostics.Stopwatch]::StartNew()
+              while (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
+                  if ($timer.Elapsed -gt $timeout) { throw 'Service still registered' }
+                  Start-Sleep -Milliseconds 250
+              }
+              [Wfp]::AssertClean()
+          } finally {
+              if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
+                  & $client --uninstall-service
+              }
+              Remove-Item -LiteralPath $stage -Recurse -Force
+          }
+      - name: Compile Inno Setup installers and check output
+        run: pwsh ./scripts/build-windows.ps1 -Arch both -Profile release -Installer -SkipWintunDownload ${{ inputs.include_ui && '-IncludeUi' || '' }}

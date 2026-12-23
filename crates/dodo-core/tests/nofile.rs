@@ -1,6 +1,7 @@
 //! Exercise the process-wide limit in its own integration-test process.
 use dodo_core::{process_fd_snapshot, raise_nofile_soft_limit};
 
+#[cfg(unix)]
 #[test]
 fn raises_soft_limit_without_changing_hard_limit() {
     let before = process_fd_snapshot();
@@ -20,4 +21,16 @@ fn raises_soft_limit_without_changing_hard_limit() {
     #[cfg(not(target_os = "macos"))]
     assert_eq!(after.soft_limit, before.hard_limit);
     assert_eq!(raise_nofile_soft_limit().unwrap(), limits);
+}
+
+#[cfg(windows)]
+#[test]
+fn handle_budget_matches_snapshot() {
+    let snap = process_fd_snapshot();
+    assert!(snap.open.is_some_and(|n| n > 0));
+    assert_eq!(
+        raise_nofile_soft_limit().unwrap(),
+        (snap.soft_limit, snap.hard_limit)
+    );
+    assert_eq!(snap.soft_limit, 16_777_216);
 }

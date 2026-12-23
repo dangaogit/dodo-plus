@@ -31,11 +31,28 @@ impl FdSnapshot {
     }
 }
 
+#[cfg(windows)]
+pub(crate) const HANDLE_LIMIT: u64 = 16_777_216;
+
+#[cfg(windows)]
+pub fn is_emfile(err: &io::Error) -> bool {
+    use windows_sys::Win32::{
+        Foundation::ERROR_TOO_MANY_OPEN_FILES,
+        Networking::WinSock::{WSAEMFILE, WSAENOBUFS},
+    };
+    matches!(err.raw_os_error(), Some(WSAEMFILE | WSAENOBUFS))
+        || err.raw_os_error() == Some(ERROR_TOO_MANY_OPEN_FILES as i32)
+}
+
+#[cfg(unix)]
 pub fn is_emfile(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
 }
 
 pub fn process_fd_snapshot() -> FdSnapshot {
+    #[cfg(windows)]
+    let (soft_limit, hard_limit) = (HANDLE_LIMIT, HANDLE_LIMIT);
+    #[cfg(unix)]
     let (soft_limit, hard_limit) = rlimit_nofile()
         .map(|lim| (lim.rlim_cur as u64, lim.rlim_max as u64))
         .unwrap_or_default();
@@ -77,6 +94,7 @@ pub fn prometheus_fd_metrics() -> String {
     out
 }
 
+#[cfg(unix)]
 pub(crate) fn rlimit_nofile() -> io::Result<libc::rlimit> {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
@@ -89,6 +107,15 @@ pub(crate) fn rlimit_nofile() -> io::Result<libc::rlimit> {
     Ok(lim)
 }
 
+#[cfg(windows)]
+fn open_fd_count() -> Option<u64> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut count = 0;
+    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    (ok != 0).then_some(u64::from(count))
+}
+
+#[cfg(unix)]
 fn open_fd_count() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -104,6 +131,7 @@ fn open_fd_count() -> Option<u64> {
     }
 }
 
+#[cfg(unix)]
 fn count_dir_fds(path: &str) -> Option<u64> {
     let n = std::fs::read_dir(path).ok()?.count() as u64;
     Some(n.saturating_sub(1))
@@ -143,10 +171,13 @@ mod tests {
 
     #[test]
     fn emfile_detects_raw_os_code() {
-        let err = io::Error::from_raw_os_error(libc::EMFILE);
-        assert!(is_emfile(&err));
-        let enfile = io::Error::from_raw_os_error(libc::ENFILE);
-        assert!(is_emfile(&enfile));
+        #[cfg(unix)]
+        let codes = [libc::EMFILE, libc::ENFILE];
+        #[cfg(windows)]
+        let codes = [10024, 10055, 4];
+        for code in codes {
+            assert!(is_emfile(&io::Error::from_raw_os_error(code)));
+        }
         assert!(!is_emfile(&io::Error::from(
             io::ErrorKind::ConnectionRefused
         )));

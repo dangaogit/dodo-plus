@@ -4,12 +4,16 @@
 //! per-A `/32` path for rollback / `verify-rule-dns-pave.sh`.
 
 use std::net::Ipv4Addr;
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 use anyhow::Result;
 use dodo_core::{Config, MatchInput, Mode, OutboundKind, RuleEngine};
+#[cfg(unix)]
 use tracing::{info, warn};
 
+#[cfg(unix)]
 use crate::helper_client;
 
 /// Compat: pave public A records into utun. Product path is Capture + classify.
@@ -85,6 +89,7 @@ pub fn ips_to_pave(
 }
 
 /// Pave host routes via helper (`-interface <tun>`). Best-effort; logs failures.
+#[cfg(unix)]
 pub fn pave_host_routes(helper_sock: &Path, tun: &str, ips: &[Ipv4Addr]) -> Result<usize> {
     let mut n = 0;
     for ip in ips {

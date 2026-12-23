@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Real control socket regression; isolated state, no helper or host routes.
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -85,6 +86,20 @@ fn corrupt_saved_profile_keeps_import_control_available() {
     let client = Client::start(Some("remote: [unterminated"), &[]);
     assert_eq!(client.request("connect")["code"], "no_profile");
     assert_eq!(client.request("get_status")["profile_loaded"], false);
+}
+
+#[test]
+fn saved_hostname_does_not_require_dns_at_startup() {
+    let mut profile = dodo_core::ClientProfile::example();
+    profile.remote = "offline.invalid:443".into();
+    profile.transport.tls_tcp_remote = Some("offline.invalid:8443".into());
+    let yaml = serde_yaml::to_string(&profile).unwrap();
+    let client = Client::start(Some(&yaml), &[]);
+    let status = client.request("get_status");
+    assert_eq!(status["profile_loaded"], true);
+    assert_eq!(status["server"], "offline.invalid:443");
+    assert_eq!(status["can_reconnect"], true);
+    assert_eq!(client.request("get_prefs")["tcp_available"], true);
 }
 
 #[test]

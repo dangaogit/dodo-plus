@@ -1,8 +1,9 @@
 //! Resolve the physical default iface and bind IPv4 sockets to it.
 
+use dodo_core::AsNativeSocket;
 use std::io;
 use std::net::UdpSocket as StdUdp;
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::process::Command;
 
 use dodo_core::bind_ipv4_ifindex;
@@ -22,6 +23,7 @@ pub fn parse_default_iface(stdout: &str) -> Option<&str> {
     None
 }
 
+#[cfg(unix)]
 pub fn ifindex_of(name: &str) -> io::Result<u32> {
     let cname = std::ffi::CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "iface name"))?;
@@ -32,6 +34,7 @@ pub fn ifindex_of(name: &str) -> io::Result<u32> {
     Ok(idx)
 }
 
+#[cfg(unix)]
 /// Physical ifindex for DIRECT egress. Override: `DODO_BIND_IFINDEX` / `DODO_BIND_IFACE`.
 pub fn physical_ifindex() -> io::Result<u32> {
     if let Ok(v) = std::env::var("DODO_BIND_IFINDEX") {
@@ -50,6 +53,7 @@ pub fn physical_ifindex() -> io::Result<u32> {
     ifindex_of(&name)
 }
 
+#[cfg(unix)]
 fn default_iface_name() -> io::Result<String> {
     let out = Command::new("/sbin/route")
         .args(["-n", "get", "default"])
@@ -70,10 +74,18 @@ fn default_iface_name() -> io::Result<String> {
         .ok_or_else(|| io::Error::other("no interface in route get default"))
 }
 
+#[cfg(windows)]
+pub fn physical_ifindex() -> io::Result<u32> {
+    crate::win::protector::physical_index()
+}
+#[cfg(windows)]
+pub fn ifindex_of(name: &str) -> io::Result<u32> {
+    crate::win::netcfg::ifindex(name)
+}
 /// UDP socket bound to `ifindex` (wildcard local port).
 pub fn bound_udp_socket(ifindex: u32) -> io::Result<UdpSocket> {
     let std = StdUdp::bind("0.0.0.0:0")?;
-    bind_ipv4_ifindex(std.as_raw_fd(), ifindex)?;
+    bind_ipv4_ifindex(std.as_native_socket(), ifindex)?;
     std.set_nonblocking(true)?;
     UdpSocket::from_std(std)
 }
@@ -100,4 +112,12 @@ destination: default
     fn lo0_ifindex_nonzero() {
         assert!(ifindex_of("lo0").unwrap() > 0);
     }
+}
+
+pub(crate) fn udp_source(default: &str, _protected: bool) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    if _protected && default != "[::]:0" {
+        return format!("{}:0", crate::win::protector::source()).into();
+    }
+    default.into()
 }

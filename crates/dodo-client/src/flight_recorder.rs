@@ -236,6 +236,16 @@ struct Journal {
     file: Option<std::fs::File>,
     bytes: u64,
 }
+fn journal_options() -> std::fs::OpenOptions {
+    #[cfg(windows)]
+    return std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        opts
+    }
+}
 impl Journal {
     fn new(dir: PathBuf) -> Self {
         Self {
@@ -245,8 +255,10 @@ impl Journal {
         }
     }
     fn append(&mut self, event: &Value) -> std::io::Result<()> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&self.dir)?;
+        #[cfg(unix)]
         std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
         let path = self.dir.join("events.jsonl");
         if event["kind"] == "pinned_incident" {
@@ -267,24 +279,17 @@ impl Journal {
             if marker.exists() {
                 std::fs::rename(marker, previous_marker)?;
             }
-            let mut f = std::fs::OpenOptions::new()
+            let mut f = journal_options()
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .mode(0o600)
                 .open(incident)?;
             serde_json::to_writer(&mut f, event)?;
             return f.flush();
         }
         if self.file.is_none() {
             self.bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-            self.file = Some(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(&path)?,
-            );
+            self.file = Some(journal_options().create(true).append(true).open(&path)?);
         }
         let mut bytes = serde_json::to_vec(event)?;
         bytes.push(b'\n');
@@ -293,18 +298,16 @@ impl Journal {
             if std::fs::metadata(&path).map_or(0, |m| m.len()) + bytes.len() as u64
                 <= 2 * 1024 * 1024
             {
-                std::fs::OpenOptions::new()
+                journal_options()
                     .create(true)
                     .append(true)
-                    .mode(0o600)
                     .open(path)?
                     .write_all(&bytes)?;
             } else {
-                std::fs::OpenOptions::new()
+                journal_options()
                     .create(true)
                     .write(true)
                     .truncate(true)
-                    .mode(0o600)
                     .open(self.dir.join("incident-after.jsonl.truncated"))?;
             }
         }
@@ -315,13 +318,7 @@ impl Journal {
                 std::fs::rename(&previous, self.dir.join("events.2.jsonl"))?;
             }
             std::fs::rename(&path, previous)?;
-            self.file = Some(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(&path)?,
-            );
+            self.file = Some(journal_options().create(true).append(true).open(&path)?);
             self.bytes = 0;
         }
         self.file.as_mut().unwrap().write_all(&bytes)?;

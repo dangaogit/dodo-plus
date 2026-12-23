@@ -181,7 +181,10 @@ pub(super) struct TunnelDns {
 }
 
 impl TunnelDns {
-    fn open(conn: &Connection, tun: Option<Arc<crate::tun_io::TunDevice>>) -> impl std::future::Future<Output = Result<Arc<Self>>> + use<> {
+    fn open(
+        conn: &Connection,
+        tun: Option<Arc<crate::tun_io::TunDevice>>,
+    ) -> impl std::future::Future<Output = Result<Arc<Self>>> + use<> {
         let conn = conn.clone();
         let conn_id = conn.stable_id();
         async move {
@@ -209,12 +212,9 @@ impl TunnelDns {
                 };
                 let reader = async {
                     loop {
-                        let (kind, frame) = tunnel::read_one_frame_framed(
-                            &mut recv,
-                            &mut recv_buf,
-                            capsules,
-                        )
-                        .await?;
+                        let (kind, frame) =
+                            tunnel::read_one_frame_framed(&mut recv, &mut recv_buf, capsules)
+                                .await?;
                         if kind != dodo_core::FRAME_TYPE_IP {
                             continue;
                         }
@@ -261,12 +261,7 @@ impl TunnelDns {
         self.conn_id == conn.stable_id() && !self.closed.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    async fn exchange(
-        &self,
-        local: Ipv4Addr,
-        server: SocketAddr,
-        q: &[u8],
-    ) -> Result<Vec<u8>> {
+    async fn exchange(&self, local: Ipv4Addr, server: SocketAddr, q: &[u8]) -> Result<Vec<u8>> {
         let SocketAddr::V4(server_v4) = server else {
             anyhow::bail!("IPv4 DNS required");
         };
@@ -374,11 +369,7 @@ pub(super) async fn warm_tunnel_dns(state: SharedState) {
     let _ = get_or_open_tunnel_dns(&state).await;
 }
 
-async fn via_tunnel(
-    state: &SharedState,
-    server: SocketAddr,
-    q: &[u8],
-) -> Result<Vec<u8>> {
+async fn via_tunnel(state: &SharedState, server: SocketAddr, q: &[u8]) -> Result<Vec<u8>> {
     let (mux, local) = get_or_open_tunnel_dns(state).await?;
     mux.exchange(local, server, q).await
 }
@@ -398,8 +389,7 @@ pub(super) async fn lookup_a(
     let ask = |server| async move {
         let id = dns_stub::fresh_dns_id();
         let q = dns_stub::build_a_query_with_id(name, id)?;
-        let answer =
-            tokio::time::timeout(TUNNEL_DNS_WAIT, via_tunnel(state, server, &q)).await??;
+        let answer = tokio::time::timeout(TUNNEL_DNS_WAIT, via_tunnel(state, server, &q)).await??;
         Ok::<_, anyhow::Error>((
             dns_stub::parse_a_resolution_for(&answer, id, name)?,
             format!("tunnel:{server}"),
@@ -450,8 +440,10 @@ async fn forward_other(state: &SharedState, q: &[u8], name: &str) -> Result<Vec<
         if route.via_tunnel {
             return via_tunnel(state, server, q).await;
         }
-        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-        protector.protect(socket.as_raw_fd())?;
+        let socket =
+            tokio::net::UdpSocket::bind(crate::direct_bind::udp_source("0.0.0.0:0", true).as_ref())
+                .await?;
+        protector.protect(dodo_core::AsNativeSocket::as_native_socket(&socket))?;
         socket.connect(server).await?;
         socket.send(q).await?;
         let mut buf = [0; 4096];

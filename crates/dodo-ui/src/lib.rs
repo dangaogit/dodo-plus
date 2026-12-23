@@ -1,10 +1,12 @@
 //! Dodo Plus desktop UI built on `oxiview` using the declarative `.oxi` paradigm.
 //!
-//! Talks directly to `dodo-client`'s Unix control socket (`dodo_bridge::control`)
+//! Talks directly to `dodo-client` via `dodo_bridge::control`
 //! and renders the Linear Precision interface specified in `DESIGN.md`.
 
 pub mod chart;
 pub mod client;
+#[cfg(any(windows, test))]
+mod credentials_win;
 pub mod daemon;
 pub mod diagnostics;
 pub mod host;
@@ -27,8 +29,8 @@ use std::time::Duration;
 /// Default logical window dimensions matching `DESIGN.md`.
 pub const DEFAULT_WINDOW_SIZE: Size = Size::new(1180.0, 760.0);
 
-/// Default Unix control socket path served by `dodo-client`.
-pub const DEFAULT_CONTROL_SOCK: &str = "/tmp/dodo-plus-client.sock";
+/// Default Unix socket or Windows named pipe served by `dodo-client`.
+pub const DEFAULT_CONTROL_SOCK: &str = dodo_bridge::control::DEFAULT_CONTROL_ENDPOINT;
 
 /// Launches the native desktop window connected to `control_sock`.
 pub fn run_native(control_sock: PathBuf, dark_initial: bool) -> Result<(), String> {

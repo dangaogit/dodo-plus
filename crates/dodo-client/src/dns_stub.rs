@@ -31,12 +31,12 @@ async fn lookup_protected(
     } else {
         "0.0.0.0:0"
     };
-    let sock = UdpSocket::bind(bind)
+    let sock = UdpSocket::bind(crate::direct_bind::udp_source(bind, protector.is_some()).as_ref())
         .await
         .with_context(|| format!("bind dns client ({bind})"))?;
     if let Some(p) = protector {
-        use std::os::fd::AsRawFd;
-        p.protect(sock.as_raw_fd())?;
+        use dodo_core::AsNativeSocket;
+        p.protect(sock.as_native_socket())?;
     }
     sock.send_to(&q, resolver)
         .await

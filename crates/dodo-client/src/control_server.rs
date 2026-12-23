@@ -1,9 +1,11 @@
-//! Unix-stream JSON-line control protocol for shell ↔ dodo-client.
+//! Local JSON-line control protocol for shell ↔ dodo-client.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,15 +19,21 @@ use dodo_core::{Config, GeoDb, MatchInput, Mode, RuleEngine, TlsMode, default_ge
 use dodo_transport::Connection;
 use quinn::Endpoint;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::delivery::{self, DeliveryHandle};
+#[cfg(unix)]
+use crate::delivery;
+use crate::delivery::DeliveryHandle;
+#[cfg(unix)]
 use crate::dns_pave;
 use crate::dns_stub;
+#[cfg(unix)]
 use crate::helper_client;
 use crate::quic;
 use crate::tun_pump;
@@ -34,7 +42,7 @@ use crate::tunnel::{self, TunnelStreams};
 #[path = "embedded.rs"]
 mod embedded;
 pub(crate) use embedded::TunRelease;
-pub use embedded::{EmbeddedClient, PlatformTun, PlatformTunProvider, TunRequest};
+pub use embedded::{EmbeddedClient, PlatformTun, PlatformTunFd, PlatformTunProvider, TunRequest};
 #[path = "virtual_dns.rs"]
 mod virtual_dns;
 pub use virtual_dns::VirtualDns;
@@ -83,7 +91,17 @@ pub struct ControlConfig {
     pub initial_config_path: Option<PathBuf>,
 }
 
+fn server_v4(addr: SocketAddr) -> Option<std::net::Ipv4Addr> {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        _ => None,
+    }
+}
 pub struct AppState {
+    #[cfg(any(windows, test))]
+    credential_owner_sid: Option<String>,
+    #[cfg(any(windows, test))]
+    service_mode: bool,
     platform: Option<embedded::Platform>,
     socket_protector: Option<Arc<dyn dodo_core::SocketProtector>>,
     pub mode: Mode,
@@ -100,7 +118,7 @@ pub struct AppState {
     pub apply_netcfg: bool,
     pub no_tun_pump: bool,
     pub tun_name: Option<String>,
-    tun_fd: Option<OwnedFd>,
+    tun_fd: Option<PlatformTunFd>,
     endpoint: Option<Endpoint>,
     connection: Option<Connection>,
     /// Post-PING tunnel bi-stream (held for `debug_inject` when pump is skipped).
@@ -255,17 +273,22 @@ impl AppState {
     pub fn new(cfg: &ControlConfig) -> Self {
         let rules = RuleEngine::from_config(&cfg.initial_config)
             .expect("initial config must build a valid RuleEngine");
-        let geo = GeoDb::open(default_geoip_path())
-            .ok()
-            .map(std::sync::Arc::new);
+        let geo_path = default_geoip_path();
+        #[cfg(windows)]
+        let geo_path = if std::env::var_os("DODO_GEOIP_DB").is_none_or(|s| s.is_empty()) {
+            crate::persist::state_dir().join("GeoLite2-Country.mmdb")
+        } else {
+            geo_path
+        };
+        let geo = GeoDb::open(&geo_path).ok().map(std::sync::Arc::new);
         if geo.is_some() {
             tracing::info!(
-                path = %default_geoip_path().display(),
+                path = %geo_path.display(),
                 "GeoIP db loaded"
             );
         } else {
             tracing::info!(
-                path = %default_geoip_path().display(),
+                path = %geo_path.display(),
                 "GeoIP db missing; country rules skipped until DODO_GEOIP_DB is set"
             );
         }
@@ -279,6 +302,10 @@ impl AppState {
             .map(|p| p.remote.clone())
             .or_else(|| cfg.server.map(|s| s.to_string()));
         Self {
+            #[cfg(any(windows, test))]
+            credential_owner_sid: None,
+            #[cfg(any(windows, test))]
+            service_mode: false,
             platform: None,
             socket_protector: None,
             mode: cfg.initial_config.mode,
@@ -361,6 +388,7 @@ impl AppState {
     }
 
     fn transport_mode(&self) -> dodo_core::profile::TransportMode {
+        #[cfg(unix)]
         if self.platform.is_some() {
             return self.transport_override.unwrap_or(self.transport.mode);
         }
@@ -378,7 +406,10 @@ impl AppState {
         ControlResponse::State {
             mode: self.mode,
             connected: self.connected,
-            server: self.server.map(|s| s.to_string()),
+            server: self
+                .server
+                .map(|s| s.to_string())
+                .or_else(|| self.server_str.clone()),
             tun_name: self.tun_name.clone(),
             want_connected: self.want_connected,
         }
@@ -467,6 +498,7 @@ impl std::fmt::Display for DnsPaused {
 }
 impl std::error::Error for DnsPaused {}
 
+#[cfg(unix)]
 fn dup_owned_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     let duped = unsafe { libc::dup(fd.as_raw_fd()) };
     if duped < 0 {
@@ -499,6 +531,7 @@ fn debug_probes_enabled() -> bool {
     cfg!(debug_assertions) || std::env::var_os("DODO_ENABLE_DEBUG_PROBES").is_some()
 }
 
+#[cfg(unix)]
 fn authorize_control_peer(stream: &UnixStream) -> Result<()> {
     let cred = stream.peer_cred().context("control peer_cred")?;
     let euid = unsafe { libc::geteuid() } as u32;
@@ -510,6 +543,7 @@ fn authorize_control_peer(stream: &UnixStream) -> Result<()> {
 }
 
 /// Install or clear OpenVPN-style split-default when mode/connection/tun change.
+#[cfg(unix)]
 pub async fn run(cfg: ControlConfig) -> Result<()> {
     let sock_path = cfg.sock_path.clone();
     let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM watcher")?;
@@ -700,6 +734,7 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn bind_control(sock_path: &std::path::Path) -> Result<(UnixListener, (u64, u64))> {
     let euid = unsafe { libc::geteuid() } as u32;
     let listener =
@@ -718,11 +753,13 @@ fn bind_control(sock_path: &std::path::Path) -> Result<(UnixListener, (u64, u64)
     Ok((listener, (bound_meta.dev(), bound_meta.ino())))
 }
 
+#[cfg(unix)]
 struct SockGuard {
     path: PathBuf,
     id: (u64, u64),
 }
 
+#[cfg(unix)]
 impl SockGuard {
     fn restore(&mut self, lock: &mut InstanceLock) -> Result<Option<UnixListener>> {
         match std::fs::symlink_metadata(&self.path) {
@@ -746,6 +783,7 @@ impl SockGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for SockGuard {
     fn drop(&mut self) {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.id) {
@@ -755,12 +793,12 @@ impl Drop for SockGuard {
 }
 
 async fn handle_client(
-    stream: UnixStream,
+    #[cfg(windows)] stream: tokio::net::windows::named_pipe::NamedPipeServer,
+    #[cfg(unix)] stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     state: SharedState,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<()> {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
+    let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
 
     loop {
@@ -778,7 +816,7 @@ async fn handle_client(
                 code: "request_too_large".into(),
                 message: format!("control request exceeds {MAX_CONTROL_LINE_BYTES} bytes"),
             };
-            let _ = write_response(&mut writer, &resp).await;
+            let _ = write_response(&mut reader, &resp).await;
             anyhow::bail!("control request line exceeded {MAX_CONTROL_LINE_BYTES} bytes");
         }
         let line_str = match String::from_utf8(std::mem::take(&mut buf)) {
@@ -788,7 +826,7 @@ async fn handle_client(
                     code: "bad_request".into(),
                     message: format!("request utf-8: {e}"),
                 };
-                write_response(&mut writer, &resp).await?;
+                write_response(&mut reader, &resp).await?;
                 continue;
             }
         };
@@ -804,13 +842,19 @@ async fn handle_client(
                     code: "bad_request".into(),
                     message: format!("{e:#}"),
                 };
-                write_response(&mut writer, &resp).await?;
+                write_response(&mut reader, &resp).await?;
                 continue;
             }
         };
 
+        #[cfg(windows)]
+        let (resp, do_shutdown) = {
+            let sid = dodo_bridge::control::pipe_client_sid(reader.get_ref())?;
+            CALLER_SID.scope(sid, dispatch(req, &state)).await
+        };
+        #[cfg(unix)]
         let (resp, do_shutdown) = dispatch(req, &state).await;
-        write_response(&mut writer, &resp).await?;
+        write_response(&mut reader, &resp).await?;
         if do_shutdown {
             let _ = shutdown_tx.send(true);
             break;
@@ -821,7 +865,7 @@ async fn handle_client(
 }
 
 async fn write_response(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     resp: &ControlResponse,
 ) -> Result<()> {
     let mut line = serde_json::to_string(resp).context("serialize response")?;
@@ -834,7 +878,94 @@ async fn write_response(
     Ok(())
 }
 
+#[cfg(windows)]
+tokio::task_local! { static CALLER_SID: String; }
+
+#[cfg(any(windows, test))]
+impl AppState {
+    fn owns_credentials(&self, sid: &str) -> bool {
+        sid == "S-1-5-18"
+            || self
+                .credential_owner_sid
+                .as_deref()
+                .is_none_or(|owner| owner == sid)
+    }
+
+    // Called with the state mutex held through the corresponding mutation.
+    fn authorize(&mut self, sid: &str, replacing: bool) -> Result<()> {
+        if !self.owns_credentials(sid) {
+            anyhow::ensure!(
+                !self.connected && !self.want_connected && !self.holding(),
+                "another Windows user owns the active connection"
+            );
+            self.clear_auth();
+            anyhow::ensure!(replacing, "provide credentials for this Windows user");
+        }
+        if sid != "S-1-5-18" || self.credential_owner_sid.is_none() {
+            self.credential_owner_sid = Some(sid.to_owned());
+        }
+        Ok(())
+    }
+
+    fn clear_auth(&mut self) {
+        self.username = None;
+        for secret in [self.password.take(), self.session_token.take()]
+            .into_iter()
+            .flatten()
+        {
+            for byte in &mut secret.into_bytes() {
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+        }
+    }
+
+    fn validate_request(&self, req: &ControlRequest) -> Result<()> {
+        if self.service_mode {
+            match req {
+                ControlRequest::LoadConfig { path: Some(_), .. } => {
+                    anyhow::bail!("service requires inline YAML or PutConfigYaml")
+                }
+                ControlRequest::ImportProfile { yaml } => {
+                    let profile = dodo_core::ClientProfile::from_yaml_str(yaml)?;
+                    validate_service_profile(&profile)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn validate_service_profile(profile: &dodo_core::ClientProfile) -> Result<()> {
+    anyhow::ensure!(
+        !matches!(profile.tls.effective_mode(), Ok(TlsMode::Files))
+            && (profile.rules.is_some() || profile.rules_file.is_none()),
+        "external files prohibited: use --issue-client-profile with tls.mode=inline and inline rules"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn caller_sid() -> String {
+    // Only in-process requests lack a pipe identity.
+    CALLER_SID
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| "S-1-5-18".into())
+}
+#[cfg(windows)]
+fn denied(error: anyhow::Error) -> ControlResponse {
+    ControlResponse::Error {
+        code: "access_denied".into(),
+        message: error.to_string(),
+    }
+}
+
 async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse, bool) {
+    #[cfg(windows)]
+    if let Err(e) = state.lock().await.validate_request(&req) {
+        return (denied(e), false);
+    }
     match req {
         ControlRequest::Ping => (ControlResponse::Pong, false),
         ControlRequest::GetState => {
@@ -870,7 +1001,11 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
         ControlRequest::Connect => {
             {
                 let mut st = state.lock().await;
-                if st.server.is_none() {
+                #[cfg(windows)]
+                if let Err(e) = st.authorize(&caller_sid(), false) {
+                    return (denied(e), false);
+                }
+                if st.server.is_none() && st.profile_yaml.is_none() {
                     st.last_error = Some("请先导入配置".into());
                     return (
                         ControlResponse::Error {
@@ -909,6 +1044,15 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
         ControlRequest::Disconnect => {
             {
                 let mut st = state.lock().await;
+                #[cfg(windows)]
+                if !st.owns_credentials(&caller_sid()) && (st.connected || st.want_connected) {
+                    return (
+                        denied(anyhow::anyhow!(
+                            "another Windows user owns the active connection"
+                        )),
+                        false,
+                    );
+                }
                 st.want_connected = false;
                 st.connect_revision = st.connect_revision.wrapping_add(1);
                 st.connect_cancel.notify_waiters();
@@ -1071,6 +1215,10 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
             let st = state.lock().await;
             let (bytes_up, bytes_down) = st.traffic.snapshot();
             let has_password = st.password.as_ref().map(|p| !p.is_empty()).unwrap_or(false);
+            #[cfg(windows)]
+            let visible = st.owns_credentials(&caller_sid());
+            #[cfg(not(windows))]
+            let visible = true;
             let datapath = st.health.snapshot(st.connected);
             (
                 ControlResponse::Status {
@@ -1088,19 +1236,25 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                     diagnostics_schema: 1,
                     connected: st.connected,
                     mode: st.mode,
-                    server: st.server.map(|s| s.to_string()),
+                    server: st
+                        .server
+                        .map(|s| s.to_string())
+                        .or_else(|| st.server_str.clone()),
                     tun_name: st.tun_name.clone(),
                     last_error: st.last_error.clone(),
                     session_gen: st.session_gen,
-                    can_reconnect: st.server.is_some(),
+                    can_reconnect: st.server.is_some() || st.profile_yaml.is_some(),
                     want_connected: st.want_connected,
                     camouflage: Some(st.camouflage.clone()),
                     tls_mode: Some(format!("{:?}", st.tls.mode).to_ascii_lowercase()),
                     ech_enabled: st.ech_enabled,
-                    username: st.username.clone(),
+                    username: st.username.clone().filter(|_| visible),
                     bytes_up,
                     bytes_down,
-                    has_password,
+                    has_password: visible
+                        && (has_password
+                            || (cfg!(windows)
+                                && st.session_token.as_ref().is_some_and(|s| !s.is_empty()))),
                     version: dodo_core::VERSION.into(),
                     git_sha: dodo_core::GIT_SHA.into(),
                     git_dirty: dodo_core::GIT_DIRTY,
@@ -1191,7 +1345,11 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
         ControlRequest::GetProfile => {
             let st = state.lock().await;
             match &st.profile_yaml {
-                Some(yaml) => (ControlResponse::ProfileYaml { yaml: yaml.clone() }, false),
+                Some(yaml) => {
+                    #[cfg(windows)]
+                    let yaml = crate::persist::public_profile(yaml).unwrap_or_default();
+                    (ControlResponse::ProfileYaml { yaml: yaml.clone() }, false)
+                }
                 None => (
                     ControlResponse::Error {
                         code: "no_profile".into(),
@@ -1209,7 +1367,7 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                     flush_dns_on_start: prefs.flush_dns_on_start,
                     capacity: prefs.capacity,
                     transport_mode: st.transport_mode(),
-                    tcp_available: st.tcp_server.is_some(),
+                    tcp_available: st.tcp_server.is_some() || st.transport.tls_tcp_remote.is_some(),
                 },
                 false,
             )
@@ -1248,6 +1406,7 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
             }
             if transport_mode == Some(dodo_core::profile::TransportMode::TlsTcp)
                 && st.tcp_server.is_none()
+                && st.transport.tls_tcp_remote.is_none()
             {
                 return (
                     ControlResponse::Error {
@@ -1268,7 +1427,8 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                         flush_dns_on_start,
                         capacity: prefs.capacity,
                         transport_mode: st.transport_mode(),
-                        tcp_available: st.tcp_server.is_some(),
+                        tcp_available: st.tcp_server.is_some()
+                            || st.transport.tls_tcp_remote.is_some(),
                     },
                     false,
                 ),
@@ -1281,7 +1441,45 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 ),
             }
         }
+        #[cfg(windows)]
+        ControlRequest::SetCredentials {
+            username,
+            password,
+            session_token,
+            expected_profile_target,
+        } => {
+            let mut st = state.lock().await;
+            if let Some(expected) = expected_profile_target
+                && st
+                    .profile_yaml
+                    .as_deref()
+                    .and_then(dodo_bridge::control::profile_credential_target)
+                    .as_ref()
+                    != Some(&expected)
+            {
+                return (
+                    ControlResponse::Error {
+                        code: "profile_changed".into(),
+                        message: "Reload the active profile".into(),
+                    },
+                    false,
+                );
+            }
+            if let Err(e) = st.authorize(&caller_sid(), true) {
+                return (denied(e), false);
+            }
+            st.clear_auth();
+            st.username = Some(username).filter(|s| !s.is_empty());
+            st.password = Some(password).filter(|s| !s.is_empty());
+            st.session_token = session_token.filter(|s| !s.is_empty());
+            crate::flight_recorder::protect(
+                st.password.iter().chain(st.session_token.iter()).cloned(),
+            );
+            (ControlResponse::Ok, false)
+        }
+        #[cfg(unix)]
         ControlRequest::SetCredentials { username, password } => {
+            crate::flight_recorder::protect([password.clone()]);
             if let Err(e) = crate::persist::write_credentials(&crate::persist::StoredCredentials {
                 username: username.clone(),
                 password: password.clone(),
@@ -1447,7 +1645,14 @@ async fn do_load_config(state: &SharedState, path: Option<&str>, yaml: Option<&s
 
 async fn apply_config(state: &SharedState, cfg: Config, path: Option<PathBuf>) -> Result<()> {
     if state.lock().await.platform.is_some() {
-        return embedded::apply_rules(state, cfg).await;
+        embedded::apply_rules(state, cfg).await?;
+        #[cfg(windows)]
+        if let Some(path) = path {
+            let mut st = state.lock().await;
+            st.config_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            st.last_config_path = Some(path);
+        }
+        return Ok(());
     }
     let saved = crate::persist::default_rules_path();
     if path.as_ref() != Some(&saved) {
@@ -1539,7 +1744,7 @@ async fn do_get_config_yaml(state: &SharedState) -> Result<String> {
 fn apply_imported_profile_to_state(
     st: &mut AppState,
     profile: &dodo_core::ClientProfile,
-    server: SocketAddr,
+    server: Option<SocketAddr>,
     tcp_server: Option<SocketAddr>,
     dns_stub: Option<SocketAddr>,
 ) {
@@ -1563,7 +1768,7 @@ fn apply_imported_profile_to_state(
     let is_dev_tls = matches!(profile.tls.effective_mode(), Ok(TlsMode::Dev) | Err(_));
 
     st.connect_revision = st.connect_revision.wrapping_add(1);
-    st.server = Some(server);
+    st.server = server;
     st.server_str = Some(profile.remote.clone());
     st.ipv6 = profile.ipv6;
     st.kill_switch = profile.kill_switch;
@@ -1581,9 +1786,15 @@ fn apply_imported_profile_to_state(
     }
     st.transport = profile.transport.clone();
     st.helper_sock = profile.helper_sock.clone();
-    st.no_helper = profile.no_helper;
+    #[cfg(unix)]
+    {
+        st.no_helper = profile.no_helper;
+    }
     st.apply_netcfg = st.apply_netcfg || profile.apply_netcfg;
-    st.no_tun_pump = st.no_tun_pump || profile.no_tun_pump;
+    #[cfg(unix)]
+    {
+        st.no_tun_pump = st.no_tun_pump || profile.no_tun_pump;
+    }
     if st.tun_mock_pair.is_some() {
         st.no_helper = true;
         st.apply_netcfg = false;
@@ -1623,7 +1834,9 @@ async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
     let profile = dodo_core::ClientProfile::from_yaml_str(yaml).context("parse profile")?;
     let report = profile.verify(&dodo_core::VerifyOptions::default())?;
     info!(summary = %report.summary, "import_profile verified");
+    #[cfg(unix)]
     let server = profile.remote_addr()?;
+    #[cfg(unix)]
     let tcp_server = if profile.transport.tls_tcp_remote.is_some() {
         Some(profile.tls_tcp_addr(server)?)
     } else {
@@ -1654,23 +1867,49 @@ async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
         }
     }
     RuleEngine::from_config(&cfg)?;
-    apply_imported_profile_to_state(&mut st, &profile, server, tcp_server, dns_stub);
-    st.rebuild_effective_rules(cfg)?;
-    st.profile_yaml = Some(yaml.to_string());
-    if let Err(e) = crate::persist::write_profile_yaml(yaml) {
-        warn!(error = %e, "failed to persist imported profile");
+    #[cfg(windows)]
+    {
+        let public = crate::persist::public_profile(yaml)?;
+        st.authorize(&caller_sid(), true)?;
+        crate::persist::write_profile_yaml(&public)?;
+        let target = dodo_bridge::control::profile_credential_target(yaml);
+        if target.is_none()
+            || target
+                != st
+                    .profile_yaml
+                    .as_deref()
+                    .and_then(dodo_bridge::control::profile_credential_target)
+            || profile.auth.password.is_some()
+            || profile.auth.session_token.is_some()
+        {
+            st.clear_auth();
+        }
+        st.profile_yaml = Some(public);
     }
-    // Persist username/password sidecar when present in imported YAML.
-    // Username-only is still written so UI can show the account after restart
-    // even before the user re-enters the password.
-    let user = st.username.clone().unwrap_or_default();
-    let pass = st.password.clone().unwrap_or_default();
-    if !user.is_empty() {
-        if let Err(e) = crate::persist::write_credentials(&crate::persist::StoredCredentials {
-            username: user,
-            password: pass,
-        }) {
-            warn!(error = %e, "failed to persist credentials from profile");
+    #[cfg(unix)]
+    let endpoints = (Some(server), tcp_server);
+    #[cfg(windows)]
+    let endpoints = (None, None);
+    apply_imported_profile_to_state(&mut st, &profile, endpoints.0, endpoints.1, dns_stub);
+    st.rebuild_effective_rules(cfg)?;
+    #[cfg(unix)]
+    {
+        st.profile_yaml = Some(yaml.to_string());
+        if let Err(e) = crate::persist::write_profile_yaml(yaml) {
+            warn!(error = %e, "failed to persist imported profile");
+        }
+        // Persist username/password sidecar when present in imported YAML.
+        // Username-only is still written so UI can show the account after restart
+        // even before the user re-enters the password.
+        let user = st.username.clone().unwrap_or_default();
+        let pass = st.password.clone().unwrap_or_default();
+        if !user.is_empty() {
+            if let Err(e) = crate::persist::write_credentials(&crate::persist::StoredCredentials {
+                username: user,
+                password: pass,
+            }) {
+                warn!(error = %e, "failed to persist credentials from profile");
+            }
         }
     }
     Ok(())
@@ -2117,6 +2356,7 @@ async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns
         .with_context(|| format!("parse upstream {upstream}"))?;
 
     // Compat: pave upstream DNS host when DODO_DNS_PAVE=1 (Capture already covers it).
+    #[cfg(unix)]
     if dns_pave::pave_enabled() && route.via_tunnel && connected {
         if let std::net::IpAddr::V4(ip) = upstream_sa.ip() {
             let (helper, tun, no_helper) = {
@@ -2229,10 +2469,7 @@ async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns
                     .or_else(|| st.system_dns.clone())
                     .map(|s| dodo_core::normalize_dns_server(&s))
                     .filter(|s| s != &effective_upstream);
-                let server_peer = st
-                    .server
-                    .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
-                    .and_then(|s| s.parse().ok());
+                let server_peer = st.server.and_then(server_v4).map(Into::into);
                 direct_server.map(|srv| (srv, geo, server_peer))
             } else {
                 None
@@ -2326,34 +2563,36 @@ async fn lookup_a_system(name: &str) -> Result<std::net::Ipv4Addr> {
 /// Remember A records for classify; pave host routes only when `DODO_DNS_PAVE=1`.
 async fn do_notify_dns_answers(state: &SharedState, domain: &str, ips: &[String]) -> Result<()> {
     let parsed: Vec<std::net::Ipv4Addr> = ips.iter().filter_map(|s| s.parse().ok()).collect();
+    #[cfg(windows)]
+    state.lock().await.delivery.remember(domain, &parsed);
     if parsed.is_empty() {
         return Ok(());
     }
 
-    let (to_pave, helper, tun) = {
-        let st = state.lock().await;
-        st.delivery.remember(domain, &parsed);
-        if !dns_pave::pave_enabled() || !st.connected || st.no_helper {
+    #[cfg(unix)]
+    {
+        let (to_pave, helper, tun) = {
+            let st = state.lock().await;
+            st.delivery.remember(domain, &parsed);
+            if !dns_pave::pave_enabled() || !st.connected || st.no_helper {
+                return Ok(());
+            }
+            let Some(tun) = st.tun_name.clone() else {
+                return Ok(());
+            };
+            let peer = st.server.and_then(server_v4);
+            let to_pave =
+                dns_pave::ips_to_pave(st.mode, &st.rules, &st.config_doc, domain, &parsed, peer);
+            (to_pave, st.helper_sock.clone(), tun)
+        };
+
+        if to_pave.is_empty() {
             return Ok(());
         }
-        let Some(tun) = st.tun_name.clone() else {
-            return Ok(());
-        };
-        let peer = st
-            .server
-            .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
-            .and_then(|s| s.parse().ok());
-        let to_pave =
-            dns_pave::ips_to_pave(st.mode, &st.rules, &st.config_doc, domain, &parsed, peer);
-        (to_pave, st.helper_sock.clone(), tun)
-    };
-
-    if to_pave.is_empty() {
-        return Ok(());
+        tokio::task::spawn_blocking(move || dns_pave::pave_host_routes(&helper, &tun, &to_pave))
+            .await
+            .context("dns pave join")??;
     }
-    tokio::task::spawn_blocking(move || dns_pave::pave_host_routes(&helper, &tun, &to_pave))
-        .await
-        .context("dns pave join")??;
     Ok(())
 }
 
@@ -2409,10 +2648,7 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
     let kind = parse_trace_target(target)?;
     let (mode, connected, system_dns, server_peer) = {
         let st = state.lock().await;
-        let peer = st
-            .server
-            .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
-            .and_then(|s| s.parse().ok());
+        let peer = st.server.and_then(server_v4).map(Into::into);
         (st.mode, st.connected, st.system_dns.clone(), peer)
     };
 
@@ -2964,6 +3200,7 @@ async fn do_debug_inject(state: &SharedState, hex: &str) -> Result<String> {
     Ok(reply_hex)
 }
 
+#[cfg(unix)]
 async fn maybe_flush_system_dns(helper_sock: PathBuf, no_helper: bool) {
     if no_helper {
         return;
@@ -2979,6 +3216,7 @@ async fn maybe_flush_system_dns(helper_sock: PathBuf, no_helper: bool) {
     }
 }
 
+#[cfg(unix)]
 async fn do_get_netcfg(state: &SharedState) -> Result<ControlResponse> {
     let (helper_sock, no_helper) = {
         let st = state.lock().await;
@@ -3097,6 +3335,87 @@ mod trace_target_tests {
     }
 
     #[test]
+    fn sid_switch_clears_secrets_and_preserves_live_owner() {
+        let mut st = make_test_state();
+        st.authorize("A", true).unwrap();
+        st.want_connected = true;
+        assert!(st.authorize("B", false).is_err());
+        assert!(st.authorize("B", true).is_err());
+        st.authorize("S-1-5-18", false).unwrap();
+        assert_eq!(st.credential_owner_sid.as_deref(), Some("A"));
+        assert!(st.password.is_some());
+        st.want_connected = false;
+        assert!(st.authorize("B", false).is_err());
+        assert!(st.password.is_none() && st.session_token.is_none() && st.username.is_none());
+        st.authorize("B", true).unwrap();
+        assert_eq!(st.credential_owner_sid.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn service_rejects_external_references_before_profile_verification() {
+        use super::ControlRequest::*;
+        let mut st = make_test_state();
+        st.service_mode = true;
+        assert!(
+            st.validate_request(&LoadConfig {
+                path: Some("private".into()),
+                yaml: None
+            })
+            .is_err()
+        );
+        assert!(
+            st.validate_request(&LoadConfig {
+                path: None,
+                yaml: Some("{}".into())
+            })
+            .is_ok()
+        );
+        for extra in ["tls: {mode: files, ca: private}", "rules_file: private"] {
+            let req = ImportProfile {
+                yaml: format!("remote: vpn.example:443\n{extra}"),
+            };
+            assert!(
+                st.validate_request(&req)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--issue-client-profile")
+            );
+        }
+        assert!(
+            st.validate_request(&ImportProfile {
+                yaml:
+                    "remote: vpn.example:443\ntls: {mode: inline, ca_pem: CA}\nrules: {mode: rule}"
+                        .into()
+            })
+            .is_ok()
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rejects_stale_target_without_mutating_credentials() {
+        let mut st = make_test_state();
+        st.profile_yaml = Some("remote: new.example:443".into());
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(st));
+        let req = super::ControlRequest::SetCredentials {
+            username: String::new(),
+            password: String::new(),
+            session_token: Some("ticket".into()),
+            expected_profile_target: dodo_bridge::control::profile_credential_target(
+                "remote: old.example:443",
+            ),
+        };
+        let (resp, _) = super::dispatch(req, &state).await;
+        assert!(
+            matches!(resp, super::ControlResponse::Error { code, .. } if code == "profile_changed")
+        );
+        assert_eq!(
+            state.lock().await.session_token.as_deref(),
+            Some("old-session-tok")
+        );
+    }
+
+    #[test]
     fn cloud_rules_survive_same_endpoint_only_and_refresh_delivery() {
         let mut st = make_test_state();
         let mut profile = dodo_core::ClientProfile::example();
@@ -3121,7 +3440,7 @@ mod trace_target_tests {
             super::apply_imported_profile_to_state(
                 &mut st,
                 &profile,
-                profile.remote_addr().unwrap(),
+                Some(profile.remote_addr().unwrap()),
                 None,
                 None,
             );
@@ -3148,7 +3467,7 @@ mod trace_target_tests {
         super::apply_imported_profile_to_state(
             &mut st,
             &evil_dev,
-            "127.0.0.1:4433".parse().unwrap(),
+            Some("127.0.0.1:4433".parse().unwrap()),
             None,
             None,
         );
@@ -3174,7 +3493,7 @@ mod trace_target_tests {
         super::apply_imported_profile_to_state(
             &mut st2,
             &other_prod,
-            "198.51.100.20:4433".parse().unwrap(),
+            Some("198.51.100.20:4433".parse().unwrap()),
             None,
             None,
         );
@@ -3198,7 +3517,7 @@ mod trace_target_tests {
         super::apply_imported_profile_to_state(
             &mut st,
             &same,
-            "203.0.113.10:4433".parse().unwrap(),
+            Some("203.0.113.10:4433".parse().unwrap()),
             None,
             None,
         );
@@ -3211,7 +3530,7 @@ mod trace_target_tests {
         super::apply_imported_profile_to_state(
             &mut st,
             &new_with_pass,
-            "198.51.100.99:4433".parse().unwrap(),
+            Some("198.51.100.99:4433".parse().unwrap()),
             None,
             None,
         );
@@ -3233,6 +3552,7 @@ mod trace_target_tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handle_client_rejects_oversized_control_line() {
         let (server_stream, client_stream) = tokio::net::UnixStream::pair().unwrap();
@@ -3255,4 +3575,142 @@ mod trace_target_tests {
         assert!(resp.contains("request_too_large"), "got {resp}");
         assert!(task.await.unwrap().is_err());
     }
+}
+
+#[cfg(windows)]
+pub async fn run(cfg: ControlConfig) -> Result<()> {
+    run_windows(cfg, None, || Ok(())).await
+}
+#[cfg(windows)]
+pub(crate) async fn run_windows(
+    cfg: ControlConfig,
+    stop: Option<watch::Receiver<bool>>,
+    ready: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use crate::win;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    let path = &cfg.sock_path;
+    let name = dodo_bridge::control::windows_pipe_path(path)?;
+    if cfg.replace {
+        lifecycle::replace_existing(
+            path,
+            Duration::from_millis(lifecycle::CLIENT_REPLACE_GRACE_MS),
+        )?;
+    }
+    let lock = InstanceLock::try_acquire(path)?;
+    lifecycle::write_pidfile(path, std::process::id())?;
+    let mut listener = win::pipe(&name, true)?;
+    let mut st = AppState::new(&cfg);
+    st.service_mode = stop.is_some();
+    if st.password.is_some() || st.session_token.is_some() {
+        st.credential_owner_sid = Some(dodo_bridge::control::current_user_sid()?);
+        st.profile_yaml = st
+            .profile_yaml
+            .as_deref()
+            .map(crate::persist::public_profile)
+            .transpose()?;
+    }
+    st.no_helper = true;
+    st.apply_netcfg = false;
+    let platform = if !cfg.no_helper && !cfg.no_tun_pump {
+        let provider = Arc::new(win::netcfg::WinPlatformProvider::new()?);
+        embedded::attach(&mut st, provider.clone(), provider.protector.clone());
+        Some(provider)
+    } else {
+        None
+    };
+    drop(cfg);
+    let state = Arc::new(Mutex::new(st));
+    let (shutdown, mut rx) = watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
+    if let Some(provider) = platform {
+        let mut monitor = win::netcfg::Monitor::new()?;
+        let shared = state.clone();
+        tasks.spawn(async move {
+            loop {
+                monitor.changed().await;
+                if let Some((prefixes, changed)) = provider.refresh() {
+                    if let Err(err) = embedded::network_changed(&shared, prefixes, changed).await {
+                        warn!(%err,"network change");
+                    }
+                }
+            }
+        });
+    }
+    win::evidence::refresh();
+    let mut reconnect = shutdown.subscribe();
+    let shared = state.clone();
+    tasks.spawn(async move {
+        auto_reconnect_loop(shared, &mut reconnect).await;
+    });
+    let mut watch = shutdown.subscribe();
+    let shared = state.clone();
+    tasks.spawn(async move {
+        config_file_watch_loop(shared, &mut watch).await;
+    });
+    let signal = async move {
+        if let Some(mut stop) = stop {
+            let _ = stop.wait_for(|v| *v).await;
+        } else {
+            use tokio::signal::windows::*;
+            let (mut c, mut close, mut brk, mut os) =
+                (ctrl_c()?, ctrl_close()?, ctrl_break()?, ctrl_shutdown()?);
+            tokio::select! {_=c.recv()=>{},_=close.recv()=>{},_=brk.recv()=>{},_=os.recv()=>{}}
+        }
+        Ok::<_, io::Error>(())
+    };
+    tokio::pin!(signal);
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    ready()?;
+    let result: Result<()> = async {
+        loop {
+            tokio::select! {
+                _ = rx.changed() => break,
+                result = &mut signal => { result?; break },
+                _ = poll.tick() => if lock.wait_for_replace(Duration::ZERO)? { break },
+                Some(joined) = tasks.join_next() => {
+                    if let Err(e) = joined { warn!(%e, "control task failed"); }
+                }
+                connected = listener.connect() => {
+                    // Keep the pipe name continuously owned, including during request dispatch.
+                    let next = win::pipe(&name, false)?;
+                    let stream = std::mem::replace(&mut listener, next);
+                    if let Err(e) = connected {
+                        warn!(%e, "pipe connect");
+                        continue;
+                    }
+                    let mut pid = 0;
+                    if unsafe { GetNamedPipeClientProcessId(stream.as_raw_handle(), &mut pid) } != 0 {
+                        win::evidence::client(pid);
+                        debug!(pid, "pipe connected");
+                    }
+                    let shared = state.clone();
+                    let tx = shutdown.clone();
+                    tasks.spawn(async move {
+                        if let Err(e) = handle_client(stream, shared, tx).await {
+                            debug!(%e, "pipe client closed");
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }.await;
+    drop(listener);
+    shutdown.send_replace(true);
+    {
+        let mut st = state.lock().await;
+        st.want_connected = false;
+        st.session_was_up = false;
+        st.connect_revision = st.connect_revision.wrapping_add(1);
+        st.connect_cancel.notify_waiters();
+    }
+    tasks.shutdown().await;
+    teardown_session(&state).await;
+    result
+}
+#[cfg(windows)]
+async fn do_get_netcfg(_: &SharedState) -> Result<ControlResponse> {
+    Ok(crate::win::netcfg::snapshot())
 }

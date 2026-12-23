@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Exercise the real admin socket, authenticated H3 client and a second H2 subscriber.
 use anyhow::{Context, Result};
 use dodo_client::quic;

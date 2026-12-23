@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Count allocations at the real TUN I/O boundary, after runtime/FD warm-up.
 use dodo_client::tun_io::{TunDevice, TunReadBuf};
 use std::alloc::{GlobalAlloc, Layout, System};

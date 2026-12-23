@@ -3,20 +3,20 @@
 //! Both directions (plus DIRECT replies) run as sibling futures under one
 //! `select!`. Aborting the outer task drops all of them so the utun FD closes.
 
+use crate::control_server::PlatformTunFd as OwnedFd;
 use std::net::Ipv4Addr;
-use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use anyhow::Context;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use dodo_core::ipv4_udp::parse_udp_v4;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use dodo_core::ipv4_udp::{UdpV4Packet, build_udp_v4};
 use dodo_core::tunnel_frame::FRAME_TYPE_IP;
 use dodo_core::{TcpEgress, TcpRelay};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -27,13 +27,13 @@ use crate::direct_bind;
 use crate::direct_udp::{DirectUdp, SWEEP_INTERVAL};
 use crate::flow_mux::{self, FlowMux};
 use crate::health::HealthCounters;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::packet_queue::PacketSender;
 use crate::packet_queue::{self, Packet};
 use crate::tun_io::{TunBatch, TunDevice};
 use crate::tunnel::{self, TunnelStreams};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const MAIN_Q: usize = 256;
 
 fn direct_socket_budget(limit: u32) -> Arc<Semaphore> {
@@ -408,7 +408,7 @@ pub(crate) fn start_capture(
     (task, session)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 async fn tun_to_delivery(
     tun: Arc<TunDevice>,
@@ -582,7 +582,7 @@ async fn data_packet_loop(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn main_send_loop(
     send: dodo_transport::SendStream,
     rx: mpsc::Receiver<Packet>,
@@ -641,7 +641,7 @@ impl delivery::FlowOwners for PumpFlowOwners<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 async fn tun_dispatch_loop(
     tun: Arc<TunDevice>,
@@ -929,7 +929,7 @@ async fn quic_to_tun_framed(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod proxy_tests {
     use super::*;
     use crate::proxy_test_support::{quic_pair, syn, tun_pair};
@@ -2050,7 +2050,7 @@ mod proxy_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
