@@ -4,7 +4,7 @@
 
 **纯 Rust 端到端实现的 HTTP/3（QUIC）与 HTTP/2（TLS-TCP）智能分流 VPN 平台，配备基于 [oxiview](https://github.com/oxiview/oxiview) 自绘引擎的 GPU 加速原生桌面界面——零 WebView、零 Electron、严格特权隔离。**
 
-> **当前版本状态（`0.1.0` · 仅支持源码构建）**：项目暂未发布预编译二进制安装包，`dodo-server` 服务端与客户端各组件均需直接从源码编译，工作区固定使用 **Rust `1.100.1` 稳定版**（2024 Edition，由 [`rust-toolchain.toml`](rust-toolchain.toml) 自动接管）。当前代码库已完整交付 HTTP/3（QUIC）与多通道 HTTP/2（TLS 1.3 / TCP）双传输数据面、`utun` Capture + 用户态 Delivery 智能分流引擎、`Holding` 断线防泄漏保护（Kill-switch）、黑匣子故障诊断记录器、Linux `systemd` / Docker 服务端部署套件，以及基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 macOS 原生自绘桌面应用（`DodoPlus.app`）与确定性 `--headless` 无头渲染验证。
+> **当前版本状态（`0.1.0` · 仅支持源码构建）**：项目暂未发布预编译二进制安装包，`dodo-server` 服务端与客户端各组件均需直接从源码编译，工作区固定使用 **Rust `1.100.1` 稳定版**（2024 Edition，由 [`rust-toolchain.toml`](rust-toolchain.toml) 自动接管）。当前代码库已完整交付 HTTP/3（QUIC）与多通道 HTTP/2（TLS 1.3 / TCP）双传输数据面、`Capture` + 用户态 `Delivery` 智能分流引擎、认证后动态云端分流规则同步、`Holding` 断线防泄漏保护（Kill-switch）、黑匣子故障诊断记录器、防断连 Linux `systemd` / Docker 服务端部署升级套件，以及 ✅ **macOS Connect Client**（基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 `DodoPlus.app` 原生自绘桌面端与 `--headless` 无头渲染验证）和 ✅ **Android Connect Client**（支持 `Android 16+` 与 `HarmonyOS 7.0+` 卓易通兼容的 16 KB 对齐原生移动端 APK）。近期下一步计划为 **Windows Connect Client** 与 **iOS Connect Client**。
 
 ![Dodo Plus 原生 oxiview Linear Precision 桌面界面](docs/assets/ui-showcase.png)
 
@@ -15,7 +15,7 @@ cargo run --release -p dodo-ui
 cargo run --release -p dodo-ui -- --headless
 ```
 
-[UI 设计规范](DESIGN.md) · [领域上下文](CONTEXT.md) · [架构决策与 ADR](docs/decisions.md) · [服务端部署文档](docs/deploy-server.md)
+[桌面端 UI 设计规范](DESIGN.md) · [移动端 UI 设计规范](DESIGN_APP.md) · [领域上下文](CONTEXT.md) · [架构决策与 ADR](docs/decisions.md) · [服务端部署文档](docs/deploy-server.md)
 
 ## 为什么选择 Dodo Plus？
 
@@ -35,13 +35,14 @@ cargo run --release -p dodo-ui -- --headless
 
 ### Capture + 用户态 Delivery 智能分流
 
-- **兼容 Clash 语法的规则引擎与 SNI 嗅探**：提供可视化规则表与带实时编译反馈的 YAML 编辑器，支持 Clash 规则语法双向互转、可选 MaxMind `GeoLite2-Country.mmdb` 国家库匹配，以及缺少 DNS 身份时针对 `80`/`443` 端口的有界（`2 KiB / 300 ms`）TLS ClientHello SNI 延迟嗅探分流（[用户态分流](docs/userspace-delivery.md)）。
-- **出口感知 DNS Stub 与一键域名固定**：`dodo-dns-stub` 按域名匹配策略选择直连或隧道上游解析（杜绝 DNS 污染与泄漏），在 IPv4 捕获期间自动拦截 `AAAA`/`HTTPS`/`SVCB` 查询，可选启用 `198.18.0.0/15` Fake-IP 地址池，并向桌面 UI 实时推送最近 100 条 DNS 命中记录，支持一键将域名固定为 `直连` 或 `隧道`（[DNS Stub](docs/dns-stub.md) · [捕获路由](docs/global-routes.md)）。
-- **黑匣子连接故障诊断**：默认开启有界内存环形缓冲与持久化故障窗口，持续记录 QUIC/UDP 包大小分桶、链路往返探测、系统路由快照与物理网卡 ICMP 差错报文，支持从 UI 或控制套接字一键导出自动脱敏（隐藏私钥、密码与 Token）的完整诊断包（[客户端诊断](docs/client-diagnostics.md)）。
+- **兼容 Clash 语法的规则引擎、动态云端规则同步与 SNI 嗅探**：提供可视化规则表与带实时编译反馈的 YAML 编辑器，支持 Clash 规则语法双向互转、可选 MaxMind `GeoLite2-Country.mmdb` 国家库匹配、**认证后云端共享规则动态同步**（`sync-cloud: true|false`，服务端修改文件后通过 `--apply-cloud-rules` 离线校验并向在线客户端实时推送 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD` 与隧道安全隔离的 `IP-CIDR` 规则，全链路区分 `自定义` 与 `云端` 来源），以及缺少 DNS 身份时针对 `80`/`443` 端口的有界（`2 KiB / 300 ms`）TLS ClientHello SNI 延迟嗅探分流（[用户态分流](docs/userspace-delivery.md)）。
+- **出口感知 DNS Stub、持久隧道 DNS 流与出站筛选**：桌面端 `dodo-dns-stub` 与移动端 TUN 内置虚拟 DNS 按域名策略通过持久复用的隧道 DNS 流转发查询（杜绝 DNS 污染泄漏并消除冷启动建流延迟），在 IPv4 捕获期间自动拦截 `AAAA`/`HTTPS`/`SVCB` 查询，可选启用 `198.18.0.0/15` Fake-IP 地址池，并在 UI 实时展示最近 100 条 DNS 命中记录，支持 `全部` / `仅隧道` / `仅直连` 快速筛选、来源标签识别与一键域名固定（[DNS Stub](docs/dns-stub.md) · [捕获路由](docs/global-routes.md)）。
+- **黑匣子连接故障诊断**：默认开启有界内存环形缓冲与持久化故障窗口，持续记录 QUIC/UDP 包大小分桶、链路往返探测、系统路由快照与物理网卡 ICMP 差错报文（Linux/Android 支持 `IP_RECVERR`），支持从桌面端或移动端一键导出自动脱敏（隐藏私钥、密码与 Token）的完整诊断包（[客户端诊断](docs/client-diagnostics.md)）。
 
-### 原生 `oxiview` 自绘桌面 UI 与三层特权隔离
+### 原生 `oxiview` 自绘桌面端、Android/鸿蒙移动端与特权隔离
 
-- **声明式 `.oxi` 视图与 Linear Precision 主题体系**：直接基于 crates.io [`oxiview`](https://crates.io/crates/oxiview)、`oxiview-macros` 与 `oxiview-style` 构建。6 个预编译 `.oxi` 视图模块（`shell`、`sidebar`、`status_screen`、`rules_screen`、`advanced_screen`、`settings_screen`）配合 `crates/dodo-ui/theme.toml` 实现编译期 `@role` 主题令牌校验、贝塞尔曲线绘制的 30 秒实时上下行吞吐图、数据面压力仪表盘，以及集成了 `链路追踪（PathTrace）`/`Ping`/`DNS` 的网络诊断工具箱（[UI 设计规范](DESIGN.md)）。
+- **声明式 `.oxi` 桌面视图与 Linear Precision 主题体系**：直接基于 crates.io [`oxiview`](https://crates.io/crates/oxiview)、`oxiview-macros` 与 `oxiview-style` 构建。6 个预编译 `.oxi` 视图模块（`shell`、`sidebar`、`status_screen`、`rules_screen`、`advanced_screen`、`settings_screen`）配合 `crates/dodo-ui/theme.toml` 实现编译期 `@role` 主题令牌校验、贝塞尔曲线绘制的 30 秒实时上下行吞吐图、数据面压力仪表盘，以及集成了 `链路追踪（PathTrace）`/`Ping`/`DNS` 的网络诊断工具箱（[桌面端 UI 规范](DESIGN.md)）。
+- **Android 16+ 与 HarmonyOS 7.0+（卓易通）原生移动客户端**：采用 Kotlin + Jetpack Compose + 纯 AOSP 依赖（零 Google Play 服务）与进程内 `crates/dodo-mobile` UniFFI 构建（仅 64 位 `arm64-v8a` / `x86_64`，严格通过 16 KB 页对齐校验）。采用类 OpenVPN Connect 移动交互范式，支持多配置卡片一键切换、`.dodo.yaml` 文件/分享/剪贴板导入、Android Keystore AES-GCM 凭据加密（兼容卓易通软件级回退）、`VpnService` `RawL3` + `SocketProtector`、无冲突 `/30` TUN 内置虚拟 DNS、分应用代理及快捷磁贴/始终开启 VPN（[移动端 UI 规范](DESIGN_APP.md) · [Android 客户端架构](docs/android-client.md)）。
 - **日常零弹窗特权生命周期**：在 macOS 上，`DodoPlus.app` 自动托管子进程 `dodo-client`，仅在**首次点击连接**时请求一次管理员密码将 `app.dodoplus.helper` 与 `app.dodoplus.dns-stub` 安装为系统 LaunchDaemon；此后日常连接、断开与重启应用均无需再次输入密码（[macOS LaunchDaemon](docs/macos-launchdaemon.md) · [Helper 协议](docs/helper-protocol.md)）。
 - **无窗口确定性验证体系**：`dodo-plus --headless` 与 `dodo-plus --render <DIR>` 可在无显示服务器的 CI 环境中通过 `oxiview` 的 `HeadlessPlatform` + `vello_cpu` 软件光栅化后端离线挂载完整响应式 UI 树，校验深浅色全屏渲染并导出 PNG 快照。
 
@@ -53,7 +54,8 @@ cargo run --release -p dodo-ui -- --headless
 | `crates/dodo-transport` | 库 | 统一的 HTTP/3（`quinn` + `h3` + `h3-datagram`）与 HTTP/2（`tokio-rustls` + 补丁版 [`vendor/h2`](vendor/h2/DODO-PATCH.md)）传输层抽象、TCP 连接池与链路保活探测 |
 | `crates/dodo-bridge` | 库 | 跨进程 JSON-line 通信协议（`ControlRequest`/`ControlResponse`、`HelperRequest`/`HelperResponse`）与单实例 `flock`/pidfile 生命周期锁 |
 | `crates/dodo-server` | 库 + `dodo-server` | 多客户端 QUIC/H3 与 TLS-TCP/H2 隧道服务端、会话注册表、Unix 管理套接字（`health`、`metrics`、`list`、`kick`）及 `--issue-client-profile` 签发工具 |
-| `crates/dodo-client` | 库 + `dodo-client` | 普通用户态隧道守护进程、`utun` 数据泵、五元组流分类器、`Holding` 断线保护、黑匣子诊断与 `/tmp/dodo-plus-client.sock` 控制服务 |
+| `crates/dodo-client` | 库 + `dodo-client` | 普通用户态隧道守护进程、`utun` / `RawL3` 数据泵、五元组流分类器、云端规则实时订阅、`Holding` 断线保护、黑匣子诊断与控制服务 |
+| `crates/dodo-mobile` | `cdylib` + `rlib` | UniFFI 移动端桥接层，在进程内嵌入 `dodo-client` 与 `dodo-dns-stub`，供 Android（`VpnService`、`SocketProtector`、路由规划）及后续 iOS（`NEPacketTunnelProvider`）复用 |
 | `crates/dodo-helper` | 库 + `dodo-helper` | 特权 root 辅助守护进程：负责 macOS `utun` / Linux `/dev/net/tun` 创建、`SCM_RIGHTS` 描述符传递、捕获路由表维护与系统 DNS 劫持/恢复 |
 | `crates/dodo-dns-stub` | `dodo-dns-stub` | 本地并发 UDP DNS Stub（LaunchDaemon `:53` 或开发态 `:15353`）、Fake-IP 地址池与按规则出口转发 |
 | `crates/dodo-ui` | 库 + `dodo-plus` | 基于 [`oxiview`](https://github.com/oxiview/oxiview)（`.oxi` + Linear Precision `theme.toml`）的原生自绘桌面客户端，内置 `dodo-client` 进程托管及 `--headless` / `--render` 模式 |
@@ -267,16 +269,26 @@ sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
 
 若项目中尚无 GeoIP 资源，脚本依次查找 `$DODO_GEOIP_DB` 和 `~/.config/dodo-plus/GeoLite2-Country.mmdb`。请仅打包有权分发的数据库。加上 `--require-geoip` 可在缺失时中止构建。
 
-## 平台支持状态
+## 平台支持状态与近期计划
+
+### Connect 客户端路线图
+
+- [x] ✅ **macOS Connect Client** —— 基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 Metal GPU 原生自绘桌面客户端（`DodoPlus.app`）、LaunchDaemon 特权 Helper、`:53` DNS Stub 与通用 DMG 打包
+- [x] ✅ **Android Connect Client** —— 支持 Android 16+（API 36）与 HarmonyOS 7.0+（卓易通兼容）的原生移动客户端（`app.dodoplus`），Jetpack Compose + `dodo-mobile` UniFFI，16 KB 页对齐 APK
+- [ ] **Windows Connect Client** —— 近期计划：基于 [`oxiview`](https://github.com/oxiview/oxiview) Win32/D3D12 的原生自绘桌面客户端 + Wintun 特权服务 Helper
+- [ ] **iOS Connect Client** —— 近期计划：遵循 [`DESIGN_APP.md`](DESIGN_APP.md) 规范的 SwiftUI 原生移动客户端 + Network Extension（`NEPacketTunnelProvider`）+ `dodo-mobile` UniFFI
+
+### 全组件支持矩阵
 
 | 组件 / 平台 | 当前状态 | 原生技术栈与覆盖范围 |
 | --- | --- | --- |
-| **macOS 桌面客户端**（`aarch64` 与 `x86_64`） | **已完整交付** | 基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 Metal GPU 原生自绘桌面端（`DodoPlus.app`）、`utun` + `SCM_RIGHTS` LaunchDaemon Helper、`:53` DNS Stub、通用 DMG 与签名公证脚本 |
-| **Android 16+（API 36）与 HarmonyOS 7.0+（卓易通兼容）客户端** | **源码 APK** | `arm64-v8a` 与 `x86_64`，卓易通仅接管容器内 Android 应用。[移动端设计](DESIGN_APP.md) · [客户端架构](docs/android-client.md) |
+| ✅ **macOS Connect Client**（`aarch64` 与 `x86_64`） | **已完整交付** | 基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 Metal GPU 原生自绘桌面端（`DodoPlus.app`）、`utun` + `SCM_RIGHTS` LaunchDaemon Helper、`:53` DNS Stub、通用 DMG 与签名公证脚本 |
+| ✅ **Android Connect Client**（`Android 16+` API 36 与 `HarmonyOS 7.0+` 卓易通兼容） | **已完整交付（源码 APK）** | `arm64-v8a` 与 `x86_64` 16 KB 对齐 APK，Kotlin + Jetpack Compose + `crates/dodo-mobile` UniFFI；卓易通接管容器内 Android 应用。[移动端设计](DESIGN_APP.md) · [客户端架构](docs/android-client.md) |
+| **Windows Connect Client**（`x86_64` 与 `arm64`） | **近期计划** | 纯领域客户端与 UI 代码已具备跨平台可移植性；推进 Win32/D3D12 `oxiview` 原生桌面窗口与 Wintun 特权服务后端 |
+| **iOS Connect Client**（`arm64`） | **近期计划** | 共享 [`DESIGN_APP.md`](DESIGN_APP.md) 移动交互规范，采用 SwiftUI + Network Extension（`NEPacketTunnelProvider`）复用 `crates/dodo-mobile` UniFFI 核心 |
+| **Linux 服务端**（`x86_64` 与 `arm64`） | **生产就绪** | AlmaLinux 9 与 Debian Bookworm+ `systemd` 服务、防断连 `upgrade.sh --detach`、Docker Compose、每套接字 Linux 内核 TCP BBR、`--apply-cloud-rules` 动态规则热广播、Unix 管理套接字与 Prometheus 指标 |
 | **无头 UI 渲染验证**（macOS / Linux / Windows） | **已完整交付** | 基于 `oxiview` `HeadlessPlatform` + `vello_cpu` 软件光栅化（`dodo-plus --headless` 与 `--render`） |
-| **Linux 服务端**（`x86_64` 与 `arm64`） | **生产就绪** | AlmaLinux 9 与 Debian Bookworm+ `systemd` 服务、Docker Compose、每套接字 Linux 内核 TCP BBR、Unix 管理套接字与 Prometheus 指标 |
 | **Linux 客户端守护进程** | **CLI / 守护进程** | `dodo-client` + `dodo-helper`（`/dev/net/tun` 与绑定物理网卡的 `DIRECT` 套接字）；Linux 原生 Wayland/X11 桌面窗口跟随 `oxiview` Linux 后端演进 |
-| **Windows 桌面客户端** | **规划中** | 纯领域客户端与 UI 代码具备跨平台可移植性；Win32/D3D12 原生窗口与 Wintun Helper 后端跟随 `oxiview` Windows 后端演进 |
 
 ## 开发与本地验证
 
@@ -300,6 +312,6 @@ cargo run -p dodo-ui -- --headless
 
 `verify-p0.sh` 至 `verify-p2-mock.sh` 在无需 `sudo` 的前提下覆盖工作区单测、分流规则匹配、控制套接字 `connect`/`get_state` 真实握手、`--mock-tun` `SCM_RIGHTS` 描述符传递以及 `dodo-ui --headless` 全屏渲染校验。`verify-prod-tls.sh` 会自动在已 gitignore 的 `fixtures/tls/` 下生成临时测试 CA 与服务端证书（[`scripts/gen-prod-tls-fixtures.sh`](scripts/gen-prod-tls-fixtures.sh)），完成 Argon2 登录与错误 CA 拒绝测试。若手工执行特权真机测试时因强杀进程残留了 `dodo-client`、`utun` 或测试 DNS 配置，运行 [`./scripts/cleanup-dodo-plus.sh`](scripts/cleanup-dodo-plus.sh) 即可一键清理恢复（[ADR 0002](docs/adr/0002-residual-cleanup.md) · [手工验收清单](docs/manual-acceptance.md) · [会话认证](docs/session-auth.md) · [一键 VPN 脚本](docs/one-click-vpn.md)）。
 
-[领域上下文](CONTEXT.md) · [UI 设计规范](DESIGN.md) · [ADR 索引](docs/decisions.md) · [Profile 与认证](docs/profiles.md) · [双传输协议](docs/transport-protocol.md)
+[领域上下文](CONTEXT.md) · [桌面端 UI 规范](DESIGN.md) · [移动端 UI 规范](DESIGN_APP.md) · [ADR 索引](docs/decisions.md) · [Profile 与认证](docs/profiles.md) · [双传输协议](docs/transport-protocol.md)
 
 采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可证授权（含 [`vendor/h2`](vendor/h2/DODO-PATCH.md) 下采用 MIT 许可的 `h2` 局部补丁）。版权归 The dodo-plus Authors 所有。

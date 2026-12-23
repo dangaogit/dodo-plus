@@ -6,8 +6,8 @@
 |----|-------|---------|
 | D1 | Own VPN platform | Yes — QUIC/HTTP/3 + TLS-TCP server + clients |
 | D2 | Stack | Pure Rust workspace (core, transport, bridge, client, server, helper, dns-stub, bench, desktop UI) |
-| D3 | Desktop UI | Native [`oxiview`](https://github.com/oxiview/oxiview) (`.oxi` declarative modules + Linear Precision `theme.toml` in `crates/dodo-ui`, governed by [`DESIGN.md`](../DESIGN.md)), talking directly to `dodo-client`'s Unix control socket |
-| D4 | Mobile App UI & Android client | Mobile UI governed by [`DESIGN_APP.md`](../DESIGN_APP.md) (OpenVPN Connect paradigm, Stitch `projects/13699528872484726557`, shared across Android/iOS/mobile); Android 16+ (`minSdk 36`) & HarmonyOS 7.0+ (DroiTong) via Jetpack Compose + `crates/dodo-mobile` UniFFI — [`docs/android-client.md`](android-client.md) |
+| D3 | Desktop Connect clients | Native [`oxiview`](https://github.com/oxiview/oxiview) (`.oxi` declarative modules + Linear Precision `theme.toml` in `crates/dodo-ui`, governed by [`DESIGN.md`](../DESIGN.md)), talking directly to `dodo-client`'s control socket — ✅ **macOS Connect Client** shipped; **Windows Connect Client** (Win32/D3D12 + Wintun) planned next |
+| D4 | Mobile App UI & Connect clients | Mobile UI governed by [`DESIGN_APP.md`](../DESIGN_APP.md) (OpenVPN Connect paradigm, Stitch `projects/13699528872484726557`, shared across Android/iOS/mobile); ✅ **Android Connect Client** (`Android 16+ minSdk 36` & `HarmonyOS 7.0+` via DroiTong) shipped via Jetpack Compose + `crates/dodo-mobile` UniFFI ([`docs/android-client.md`](android-client.md)); **iOS Connect Client** (`NEPacketTunnelProvider` + SwiftUI + `dodo-mobile` UniFFI) planned next |
 
 ## ADRs (in-repo)
 
@@ -22,7 +22,7 @@
 | ADR 0007 | Holding kill-switch across reconnects | Implemented; retains Capture & fails DNS closed while reconnecting | [`docs/adr/0007-kill-switch.md`](adr/0007-kill-switch.md) |
 | ADR 0008 | HTTP semantic transport | HTTP/3 over QUIC default; HTTP/2 over TLS-TCP optional | [`docs/adr/0008-http-semantic-transport.md`](adr/0008-http-semantic-transport.md) · [`docs/transport-protocol.md`](transport-protocol.md) |
 | ADR 0009 | Client-terminated tunnel TCP | Implemented behind negotiated `tcp_connect` (`TcpRelay` + HTTP `CONNECT` splice) | [`docs/adr/0009-client-terminated-tcp.md`](adr/0009-client-terminated-tcp.md) |
-| ADR 0010 | Android client architecture & non-root adaptations | Accepted (`VpnService` RawL3 + `protect(fd)` + in-TUN DNS + `IP_RECVERR` + UniFFI) | [`docs/adr/0010-android-client-architecture.md`](adr/0010-android-client-architecture.md) · [`docs/android-client.md`](android-client.md) |
+| ADR 0010 | Android client architecture & non-root adaptations | Implemented (`VpnService` RawL3 + `protect(fd)` + in-TUN DNS + `IP_RECVERR` + UniFFI 16 KB APK) | [`docs/adr/0010-android-client-architecture.md`](adr/0010-android-client-architecture.md) · [`docs/android-client.md`](android-client.md) |
 
 ## Workspace layout
 
@@ -42,8 +42,8 @@ dodo-plus/
 │   ├── helper-protocol.md    # privileged helper IPC schema
 │   └── adr/                  # Architecture Decision Records (0001–0010)
 ├── crates/
-│   ├── dodo-core/            # rules + profile + TLS/QUIC + userspace relays
-│   ├── dodo-bridge/          # control-socket, helper IPC, and lifecycle wire types
+│   ├── dodo-core/            # rules + cloud-rules + profile + TLS/QUIC + userspace relays
+│   ├── dodo-bridge/          # control-socket, helper IPC, shared rules & diagnostics redaction
 │   ├── dodo-transport/       # HTTP/3 (QUIC) and HTTP/2 (TLS-TCP) transport framing
 │   ├── dodo-server/          # tunnel server binary
 │   ├── dodo-client/          # client runtime daemon + Unix control socket + embedded mobile pump
@@ -52,6 +52,7 @@ dodo-plus/
 │   ├── dodo-dns-stub/        # local Fake-IP & outbound-aware DNS stub
 │   ├── dodo-ui/              # native oxiview (.oxi) desktop UI (`dodo-plus`)
 │   └── dodo-bench/           # rootless socketpair datapath load generator
+├── android/                  # Kotlin + Jetpack Compose Android 16+ / HarmonyOS DroiTong client
 ├── deploy/                   # macOS LaunchDaemons, Linux systemd & Docker configs
 └── Cargo.toml                # workspace manifest
 ```

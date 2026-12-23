@@ -4,7 +4,7 @@
 
 **An end-to-end Rust HTTP/3 (QUIC) and HTTP/2 (TLS-TCP) split-routing VPN platform with a GPU-accelerated native desktop UI powered by [oxiview](https://github.com/oxiview/oxiview) — zero WebView, zero Electron, strict privilege separation.**
 
-> **Current Status (`0.1.0` · Source-Build Only)**: Prebuilt binary installers are not distributed yet; both `dodo-server` and client components are built directly from source on pinned **Rust `1.100.1` stable** (Edition 2024, [`rust-toolchain.toml`](rust-toolchain.toml)). Today the workspace delivers the dual HTTP/3 (QUIC) and pooled HTTP/2 (TLS 1.3 / TCP) data plane, `utun` Capture + userspace Delivery split-routing engine, `Holding` reconnect kill-switch, flight-recorder diagnostics, Linux `systemd` / Docker server deployment, and the native macOS [`oxiview`](https://github.com/oxiview/oxiview) desktop application (`DodoPlus.app`) with deterministic `--headless` CPU verification.
+> **Current Status (`0.1.0` · Source-Build Only)**: Prebuilt binary installers are not distributed yet; both `dodo-server` and client components are built directly from source on pinned **Rust `1.100.1` stable** (Edition 2024, [`rust-toolchain.toml`](rust-toolchain.toml)). Today the workspace delivers the dual HTTP/3 (QUIC) and pooled HTTP/2 (TLS 1.3 / TCP) data plane, `Capture` + userspace `Delivery` split-routing engine, authenticated dynamic cloud routing rules sync, `Holding` reconnect kill-switch, flight-recorder diagnostics, disconnect-safe Linux `systemd` / Docker server deployment, the ✅ **macOS Connect Client** (`DodoPlus.app` native [`oxiview`](https://github.com/oxiview/oxiview) GPU desktop app with `--headless` CPU verification), and the ✅ **Android Connect Client** (`Android 16+` & `HarmonyOS 7.0+` via DroiTong / 卓易通, 16 KB page-aligned APK). **Windows Connect Client** and **iOS Connect Client** are next on the short-term roadmap.
 
 ![Dodo Plus native oxiview Linear Precision UI](docs/assets/ui-showcase.png)
 
@@ -15,7 +15,7 @@ cargo run --release -p dodo-ui
 cargo run --release -p dodo-ui -- --headless
 ```
 
-[UI Design System](DESIGN.md) · [Domain Context](CONTEXT.md) · [Decisions & ADRs](docs/decisions.md) · [Server Deployment](docs/deploy-server.md)
+[Desktop UI Design](DESIGN.md) · [Mobile App UI Design](DESIGN_APP.md) · [Domain Context](CONTEXT.md) · [Decisions & ADRs](docs/decisions.md) · [Server Deployment](docs/deploy-server.md)
 
 ## Why Dodo Plus?
 
@@ -35,13 +35,14 @@ cargo run --release -p dodo-ui -- --headless
 
 ### Capture + Userspace Delivery Split Routing
 
-- **Clash-Compatible Rule Engine & SNI Peek**: Visual rule table and live-compiled YAML editor supporting bidirectional Clash rule syntax, optional MaxMind `GeoLite2-Country.mmdb` lookups, and bounded `2 KiB / 300 ms` TLS ClientHello SNI inspection on ports `80`/`443` when DNS identity is absent ([userspace delivery](docs/userspace-delivery.md)).
-- **Outbound-Aware DNS Stub & One-Click Domain Pinning**: `dodo-dns-stub` routes DNS queries according to domain policy (preventing domestic/tunnel DNS leaks), suppresses `AAAA`/`HTTPS`/`SVCB` under IPv4 capture, optionally allocates `198.18.0.0/15` Fake-IP handles, and streams a live 100-entry DNS hit log to the UI for 1-click `DIRECT` / `TUNNEL` domain pinning ([DNS stub](docs/dns-stub.md) · [capture routes](docs/global-routes.md)).
-- **Flight-Recorder Diagnostics**: Always-on bounded ring buffer and persistent incident windows record QUIC/UDP packet buckets, path probes, route snapshots, and ICMP errors, exporting a secret-redacted diagnostic bundle from the UI or control socket ([client diagnostics](docs/client-diagnostics.md)).
+- **Clash-Compatible Rule Engine, Authenticated Cloud Rules Sync & SNI Peek**: Visual rule table and live-compiled YAML editor supporting bidirectional Clash rule syntax, optional MaxMind `GeoLite2-Country.mmdb` lookups, post-auth dynamic **Cloud Rules Sync** (`sync-cloud: true|false`, hot-broadcasting shared server-side `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, and tunnel-safe `IP-CIDR` rules via `--apply-cloud-rules` with `Custom` vs `Cloud` provenance tracking), and bounded `2 KiB / 300 ms` TLS ClientHello SNI inspection on ports `80`/`443` when DNS identity is absent ([userspace delivery](docs/userspace-delivery.md)).
+- **Outbound-Aware DNS Stub, Persistent Tunnel DNS & Filtering**: `dodo-dns-stub` (desktop) and in-TUN virtual DNS (mobile) route queries according to domain policy over a persistent multiplexed tunnel DNS stream (preventing domestic/tunnel DNS leaks and avoiding cold-stream setup latency), suppress `AAAA`/`HTTPS`/`SVCB` under IPv4 capture, optionally allocate `198.18.0.0/15` Fake-IP handles, and stream a live 100-entry DNS hit log with `All` / `Tunnel` / `Direct` outbound filters, `Custom` / `Cloud` rule-source badges, and 1-click domain pinning ([DNS stub](docs/dns-stub.md) · [capture routes](docs/global-routes.md)).
+- **Flight-Recorder Diagnostics**: Always-on bounded ring buffer and persistent incident windows record QUIC/UDP packet buckets, path probes, route snapshots, and ICMP errors (`IP_RECVERR` on Linux/Android), exporting a secret-redacted diagnostic bundle from desktop or mobile ([client diagnostics](docs/client-diagnostics.md)).
 
-### Native `oxiview` Desktop UI & 3-Tier Privilege Split
+### Native `oxiview` Desktop UI, Android/HarmonyOS Mobile Client & Privilege Split
 
-- **Declarative `.oxi` Views & Linear Precision Theme**: Built on crates.io [`oxiview`](https://crates.io/crates/oxiview), `oxiview-macros`, and `oxiview-style`. Six precompiled `.oxi` modules (`shell`, `sidebar`, `status_screen`, `rules_screen`, `advanced_screen`, `settings_screen`) pair with `crates/dodo-ui/theme.toml` for compile-time `@role` verification, custom Bezier 30-second DL/UL throughput charts, live datapath pressure gauges, and an interactive `PathTrace` / `Ping` / `DNS` network toolbox ([UI design system](DESIGN.md)).
+- **Declarative `.oxi` Desktop Views & Linear Precision Theme**: Built on crates.io [`oxiview`](https://crates.io/crates/oxiview), `oxiview-macros`, and `oxiview-style`. Six precompiled `.oxi` modules (`shell`, `sidebar`, `status_screen`, `rules_screen`, `advanced_screen`, `settings_screen`) pair with `crates/dodo-ui/theme.toml` for compile-time `@role` verification, custom Bezier 30-second DL/UL throughput charts, live datapath pressure gauges, and an interactive `PathTrace` / `Ping` / `DNS` network toolbox ([Desktop UI design](DESIGN.md)).
+- **Native Android 16+ & HarmonyOS 7.0+ (DroiTong) Mobile Connect Client**: Built with Kotlin, Jetpack Compose, pure AOSP dependencies (zero Google Play Services), and in-process `crates/dodo-mobile` UniFFI (`arm64-v8a` & `x86_64` with 16 KB ELF/ZIP alignment). Features OpenVPN Connect-style multi-profile cards, `.dodo.yaml` file/share/clipboard import, Android Keystore AES-GCM credential vault (with software fallback for DroiTong), `VpnService` `RawL3` capture + `SocketProtector`, conflict-free `/30` in-TUN virtual DNS, per-app split tunneling, and Quick Settings Tile / Always-on VPN support ([Mobile UI design](DESIGN_APP.md) · [Android architecture](docs/android-client.md)).
 - **Zero-Prompt Daily Lifecycle**: On macOS, `DodoPlus.app` supervises its own `dodo-client` child process and installs `app.dodoplus.helper` and `app.dodoplus.dns-stub` once on first Connect; subsequent connects, disconnects, and app restarts require no administrator prompt ([macOS LaunchDaemon](docs/macos-launchdaemon.md) · [helper protocol](docs/helper-protocol.md)).
 - **Window-Free Headless Verification**: `dodo-plus --headless` and `dodo-plus --render <DIR>` mount the full reactive UI tree offline on `oxiview`'s `HeadlessPlatform` + `vello_cpu` software rasterizer to verify Dark/Light rendering and export PNG snapshots in CI without a display server.
 
@@ -53,7 +54,8 @@ cargo run --release -p dodo-ui -- --headless
 | `crates/dodo-transport` | Lib | Unified HTTP/3 (`quinn` + `h3` + `h3-datagram`) and HTTP/2 (`tokio-rustls` + patched [`vendor/h2`](vendor/h2/DODO-PATCH.md)) transport framing, connection pool, and liveness probes |
 | `crates/dodo-bridge` | Lib | JSON-line wire schemas (`ControlRequest`/`ControlResponse`, `HelperRequest`/`HelperResponse`) and single-instance `flock`/pidfile lifecycle locking |
 | `crates/dodo-server` | Lib + `dodo-server` | Multi-client QUIC/H3 and TLS-TCP/H2 tunnel server, session registry, admin Unix socket (`health`, `metrics`, `list`, `kick`), and `--issue-client-profile` CLI |
-| `crates/dodo-client` | Lib + `dodo-client` | Unprivileged userspace tunnel daemon, `utun` packet pump, flow classifier, `Holding` kill-switch, flight recorder, and `/tmp/dodo-plus-client.sock` control server |
+| `crates/dodo-client` | Lib + `dodo-client` | Unprivileged userspace tunnel daemon, `utun` / `RawL3` packet pump, flow classifier, cloud rules subscriber, `Holding` kill-switch, flight recorder, and control server |
+| `crates/dodo-mobile` | `cdylib` + `rlib` | UniFFI mobile bridge embedding `dodo-client` + `dodo-dns-stub` in-process for Android (`VpnService`, `SocketProtector`, route planning) and upcoming iOS (`NEPacketTunnelProvider`) |
 | `crates/dodo-helper` | Lib + `dodo-helper` | Privileged root helper for macOS `utun` / Linux `/dev/net/tun` creation, `SCM_RIGHTS` FD handoff, split-default routes, and system DNS hijack/restore |
 | `crates/dodo-dns-stub` | `dodo-dns-stub` | Local concurrent UDP DNS stub (`:53` LaunchDaemon or `:15353` dev), Fake-IP pool, and policy-aware upstream forwarding |
 | `crates/dodo-ui` | Lib + `dodo-plus` | Native desktop UI built with [`oxiview`](https://github.com/oxiview/oxiview) (`.oxi` + Linear Precision `theme.toml`), `dodo-client` supervisor, and `--headless` / `--render` modes |
@@ -267,16 +269,26 @@ The script generates Kotlin bindings, checks 16 KB ELF and APK ZIP alignment for
 
 When the GeoIP asset is absent, the script checks `$DODO_GEOIP_DB` then `~/.config/dodo-plus/GeoLite2-Country.mmdb`. Bundle only databases you may redistribute. Add `--require-geoip` to fail if the database is missing.
 
-## Platform Status
+## Platform Status & Roadmap
+
+### Connect Client Milestones
+
+- [x] ✅ **macOS Connect Client** — Native [`oxiview`](https://github.com/oxiview/oxiview) Metal GPU desktop app (`DodoPlus.app`), privileged LaunchDaemon helper, `:53` DNS stub, and universal DMG packaging
+- [x] ✅ **Android Connect Client** — Native Android 16+ (API 36) & HarmonyOS 7.0+ (via DroiTong / 卓易通) mobile app (`app.dodoplus`), Jetpack Compose + `dodo-mobile` UniFFI, 16 KB page-aligned APK
+- [ ] **Windows Connect Client** — Short-term roadmap: native [`oxiview`](https://github.com/oxiview/oxiview) Win32/D3D12 desktop app + Wintun privileged service helper
+- [ ] **iOS Connect Client** — Short-term roadmap: native SwiftUI mobile app following [`DESIGN_APP.md`](DESIGN_APP.md) + Network Extension (`NEPacketTunnelProvider`) + `dodo-mobile` UniFFI
+
+### Full Component Matrix
 
 | Component / Platform | Status | Stack & Coverage |
 | --- | --- | --- |
-| **macOS Desktop Client** (`aarch64` & `x86_64`) | **Complete** | Native [`oxiview`](https://github.com/oxiview/oxiview) Metal GPU UI (`DodoPlus.app`), `utun` + `SCM_RIGHTS` LaunchDaemon helper, `:53` DNS stub, universal DMG & notarization scripts |
-| **Android 16+ (API 36) and HarmonyOS 7.0+ via DroiTong (卓易通)** | **Client APK from source** | `arm64-v8a` and `x86_64`. DroiTong capture covers Android apps inside the container only. [Mobile design](DESIGN_APP.md) · [Client architecture](docs/android-client.md) |
+| ✅ **macOS Connect Client** (`aarch64` & `x86_64`) | **Complete** | Native [`oxiview`](https://github.com/oxiview/oxiview) Metal GPU UI (`DodoPlus.app`), `utun` + `SCM_RIGHTS` LaunchDaemon helper, `:53` DNS stub, universal DMG & notarization scripts |
+| ✅ **Android Connect Client** (`Android 16+` API 36 & `HarmonyOS 7.0+` via DroiTong / 卓易通) | **Complete (Source APK)** | `arm64-v8a` & `x86_64` 16 KB aligned APK, Kotlin + Jetpack Compose + `crates/dodo-mobile` UniFFI. DroiTong capture covers Android apps inside the container. [Mobile design](DESIGN_APP.md) · [Client architecture](docs/android-client.md) |
+| **Windows Connect Client** (`x86_64` & `arm64`) | **Planned (Next)** | Pure-domain client/UI compiles portably; native Win32/D3D12 `oxiview` desktop UI + Wintun privileged helper service |
+| **iOS Connect Client** (`arm64`) | **Planned (Next)** | Shared [`DESIGN_APP.md`](DESIGN_APP.md) mobile UX + SwiftUI shell + Network Extension (`NEPacketTunnelProvider`) backed by `crates/dodo-mobile` UniFFI |
+| **Linux Server** (`x86_64` & `arm64`) | **Production** | AlmaLinux 9 & Debian Bookworm+ `systemd` service, disconnect-safe `upgrade.sh --detach`, Docker Compose, per-socket Linux kernel TCP BBR, live `--apply-cloud-rules`, Unix admin socket & Prometheus metrics |
 | **Headless UI Verification** (macOS / Linux / Windows) | **Complete** | `oxiview` `HeadlessPlatform` + `vello_cpu` software rasterizer (`dodo-plus --headless` & `--render`) |
-| **Linux Server** (`x86_64` & `arm64`) | **Production** | AlmaLinux 9 & Debian Bookworm+ `systemd` service, Docker Compose, per-socket Linux kernel TCP BBR, Unix admin socket & Prometheus metrics |
 | **Linux Client Daemon** | **CLI / Daemon** | `dodo-client` + `dodo-helper` (`/dev/net/tun` & device-bound `DIRECT` sockets); native Wayland/X11 `oxiview` windowing tracks `oxiview` Linux port |
-| **Windows Desktop Client** | **Planned** | Pure-domain client/UI compiles portably; native Win32/D3D12 windowing tracks `oxiview` Windows port + Wintun helper backend |
 
 ## Development & Verification
 
@@ -300,6 +312,6 @@ cargo run -p dodo-ui -- --headless
 
 `verify-p0.sh` through `verify-p2-mock.sh` exercise unit tests, rule matching, live control-socket `connect`/`get_state`, `--mock-tun` `SCM_RIGHTS` handoff, and `dodo-ui --headless` rendering without `sudo`. `verify-prod-tls.sh` generates ephemeral local CA/leaf certificates under gitignored `fixtures/tls/` ([`scripts/gen-prod-tls-fixtures.sh`](scripts/gen-prod-tls-fixtures.sh)) and verifies Argon2 authentication and CA rejection. If an interrupted manual privileged test ever leaves an orphan `dodo-client`, `utun`, or dirty DNS setting, run [`./scripts/cleanup-dodo-plus.sh`](scripts/cleanup-dodo-plus.sh) ([ADR 0002](docs/adr/0002-residual-cleanup.md) · [manual acceptance](docs/manual-acceptance.md) · [session auth](docs/session-auth.md) · [one-click VPN](docs/one-click-vpn.md)).
 
-[Domain Context](CONTEXT.md) · [UI Design System](DESIGN.md) · [ADR Index](docs/decisions.md) · [Profiles & Auth](docs/profiles.md) · [Transport Protocol](docs/transport-protocol.md)
+[Domain Context](CONTEXT.md) · [Desktop UI Design](DESIGN.md) · [Mobile App UI Design](DESIGN_APP.md) · [ADR Index](docs/decisions.md) · [Profiles & Auth](docs/profiles.md) · [Transport Protocol](docs/transport-protocol.md)
 
 Licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) (includes a scoped MIT-licensed `h2` patch under [`vendor/h2`](vendor/h2/DODO-PATCH.md)). Copyright The dodo-plus Authors.
