@@ -99,21 +99,17 @@ impl DomainIndex {
     }
 }
 
-#[derive(Clone)]
-struct RuleIndex {
+#[derive(Clone, Default)]
+struct CidrIndex {
     v4: Vec<std::collections::HashMap<u32, usize>>,
     v6: Vec<std::collections::HashMap<u128, usize>>,
-    countries: std::collections::HashMap<String, usize>,
-    cn_direct: bool,
 }
 
-impl RuleIndex {
-    fn new(cidrs: &[(IpNet, String)], countries: &[(String, String)]) -> Self {
+impl CidrIndex {
+    fn new(cidrs: &[(IpNet, String)]) -> Self {
         let mut index = Self {
             v4: (0..33).map(|_| Default::default()).collect(),
             v6: (0..129).map(|_| Default::default()).collect(),
-            countries: Default::default(),
-            cn_direct: false,
         };
         for (i, (net, _)) in cidrs.iter().enumerate() {
             match net {
@@ -129,13 +125,13 @@ impl RuleIndex {
                 }
             }
         }
-        for (i, (code, outbound)) in countries.iter().enumerate() {
-            index.countries.entry(code.clone()).or_insert(i);
-            index.cn_direct |= code == "CN" && outbound.eq_ignore_ascii_case("DIRECT");
-        }
         index
     }
-    fn cidr(&self, ip: IpAddr) -> Option<usize> {
+
+    fn find(&self, ip: IpAddr) -> Option<usize> {
+        if self.v4.is_empty() {
+            return None;
+        }
         match ip {
             IpAddr::V4(ip) => self
                 .v4
@@ -156,6 +152,44 @@ impl RuleIndex {
                 })
                 .min(),
         }
+    }
+}
+
+#[derive(Clone)]
+struct RuleIndex {
+    cidrs: CidrIndex,
+    cloud_cidrs: CidrIndex,
+    countries: std::collections::HashMap<String, usize>,
+    cn_direct: bool,
+}
+
+impl RuleIndex {
+    fn new(
+        cidrs: &[(IpNet, String)],
+        cloud_cidrs: &[(IpNet, String)],
+        countries: &[(String, String)],
+    ) -> Self {
+        let mut index = Self {
+            cidrs: CidrIndex::new(cidrs),
+            cloud_cidrs: if cloud_cidrs.is_empty() {
+                CidrIndex::default()
+            } else {
+                CidrIndex::new(cloud_cidrs)
+            },
+            countries: Default::default(),
+            cn_direct: false,
+        };
+        for (i, (code, outbound)) in countries.iter().enumerate() {
+            index.countries.entry(code.clone()).or_insert(i);
+            index.cn_direct |= code == "CN" && outbound.eq_ignore_ascii_case("DIRECT");
+        }
+        index
+    }
+    fn cidr(&self, ip: IpAddr) -> Option<usize> {
+        self.cidrs.find(ip)
+    }
+    fn cloud_cidr(&self, ip: IpAddr) -> Option<usize> {
+        self.cloud_cidrs.find(ip)
     }
 }
 
@@ -225,7 +259,7 @@ pub struct RuleMatchExplain {
 enum Hit<'a> {
     Domain(&'a DomainRule, RuleSource),
     Regex(&'a str, &'a str),
-    Cidr(&'a IpNet, &'a str),
+    Cidr(&'a IpNet, &'a str, RuleSource),
     GeoIp(&'a str, &'a str),
 }
 
@@ -233,7 +267,8 @@ impl<'a> Hit<'a> {
     fn outbound(&self) -> &'a str {
         match self {
             Self::Domain(rule, _) => &rule.outbound,
-            Self::Regex(_, ob) | Self::Cidr(_, ob) | Self::GeoIp(_, ob) => ob,
+            Self::Cidr(_, ob, _) => ob,
+            Self::Regex(_, ob) | Self::GeoIp(_, ob) => ob,
         }
     }
 
@@ -244,6 +279,7 @@ impl<'a> Hit<'a> {
                     CloudRuleKind::Domain => "domain-exact",
                     CloudRuleKind::DomainSuffix => "domain",
                     CloudRuleKind::DomainKeyword => "domain-keyword",
+                    CloudRuleKind::IpCidr => "ip-cidr",
                 };
                 let text = if source == RuleSource::Cloud {
                     format!("{},{}", rule.kind.as_tag(), rule.payload)
@@ -257,7 +293,14 @@ impl<'a> Hit<'a> {
                 "domain-regex",
                 format!("domain-regex: {pattern}"),
             ),
-            Self::Cidr(net, _) => (RuleSource::Custom, "ip-cidr", format!("ip-cidr: {net}")),
+            Self::Cidr(net, _, source) => {
+                let text = if source == RuleSource::Cloud {
+                    format!("IP-CIDR,{net}")
+                } else {
+                    format!("ip-cidr: {net}")
+                };
+                (source, "ip-cidr", text)
+            }
             Self::GeoIp(code, _) => (RuleSource::Custom, "geoip", format!("geoip: {code}")),
         };
         RuleMatchExplain {
@@ -269,13 +312,14 @@ impl<'a> Hit<'a> {
     }
 }
 
-/// Local domains and CIDRs → cloud domains → local GeoIP → mode fallback.
+/// Local domains and CIDRs → cloud domains and CIDRs → local GeoIP → mode fallback.
 #[derive(Clone)]
 pub struct RuleEngine {
     index: RuleIndex,
     mode: Mode,
     default_outbound: String,
     cidrs: Vec<(IpNet, String)>,
+    cloud_cidrs: Vec<(IpNet, String)>,
     domains: DomainIndex,
     cloud: DomainIndex,
     domain_regexes: Vec<(String, String)>,
@@ -359,9 +403,23 @@ impl RuleEngine {
         }
 
         let mut cloud = DomainIndex::default();
+        let mut cloud_cidrs = Vec::new();
         if cfg.sync_cloud {
             for rule in cloud_rules {
-                cloud.insert(rule.kind, &rule.payload, rule.engine_outbound());
+                match rule.kind {
+                    CloudRuleKind::IpCidr => {
+                        let net: IpNet = rule
+                            .payload
+                            .parse()
+                            .map_err(|_| RuleError::InvalidCidr(rule.payload.clone()))?;
+                        cloud_cidrs.push((net.trunc(), rule.engine_outbound().into()));
+                    }
+                    CloudRuleKind::Domain
+                    | CloudRuleKind::DomainSuffix
+                    | CloudRuleKind::DomainKeyword => {
+                        cloud.insert(rule.kind, &rule.payload, rule.engine_outbound());
+                    }
+                }
             }
         }
         Ok(Self {
@@ -369,10 +427,11 @@ impl RuleEngine {
             regex_index: (!domain_regexes.is_empty())
                 .then(|| RegexIndex::build(&domain_regexes).map(std::sync::Arc::new))
                 .transpose()?,
-            index: RuleIndex::new(&cidrs, &geoip),
+            index: RuleIndex::new(&cidrs, &cloud_cidrs, &geoip),
             mode: cfg.mode,
             default_outbound,
             cidrs,
+            cloud_cidrs,
             domains,
             domain_regexes,
             geoip,
@@ -461,10 +520,14 @@ impl RuleEngine {
         }
         if let Some(i) = input.ip.and_then(|ip| self.index.cidr(ip)) {
             let (net, ob) = &self.cidrs[i];
-            return Some(Hit::Cidr(net, ob));
+            return Some(Hit::Cidr(net, ob, RuleSource::Custom));
         }
         if let Some(rule) = host.and_then(|domain| self.cloud.find(domain)) {
             return Some(Hit::Domain(rule, RuleSource::Cloud));
+        }
+        if let Some(i) = input.ip.and_then(|ip| self.index.cloud_cidr(ip)) {
+            let (net, ob) = &self.cloud_cidrs[i];
+            return Some(Hit::Cidr(net, ob, RuleSource::Cloud));
         }
         self.country_hit(input.country?)
     }

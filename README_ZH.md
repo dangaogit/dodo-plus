@@ -169,7 +169,7 @@ tls:
 auth:
   require_session: true
   users_file: /etc/dodo-plus/users.yaml
-# 可选：云端共享域名分流规则（客户端认证后拉取，修改文件后执行 `sudo dodo-server --profile /etc/dodo-plus/server.yaml --apply-cloud-rules` 离线校验并向所有在线客户端动态推送）
+# 可选：云端共享域名与 IP-CIDR 分流规则（客户端认证后拉取，修改文件后执行 `sudo dodo-server --profile /etc/dodo-plus/server.yaml --apply-cloud-rules` 离线校验并向所有在线客户端动态推送）
 # cloud_rules_file: /etc/dodo-plus/cloud-rules.yaml
 ```
 

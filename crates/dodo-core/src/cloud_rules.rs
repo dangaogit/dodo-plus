@@ -1,7 +1,12 @@
-//! Validated, ordered domain-only rules shared by a server and its clients.
-use std::{fmt::Write, net::IpAddr, path::Path};
+//! Validated, ordered domain and IP-CIDR rules shared by a server and its clients.
+use std::{
+    fmt::Write,
+    net::{IpAddr, Ipv4Addr},
+    path::Path,
+};
 
 use anyhow::ensure;
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -35,6 +40,8 @@ pub enum CloudRuleKind {
     DomainSuffix,
     #[serde(rename = "DOMAIN-KEYWORD")]
     DomainKeyword,
+    #[serde(rename = "IP-CIDR")]
+    IpCidr,
 }
 
 impl CloudRuleKind {
@@ -43,13 +50,19 @@ impl CloudRuleKind {
             Self::Domain => "DOMAIN",
             Self::DomainSuffix => "DOMAIN-SUFFIX",
             Self::DomainKeyword => "DOMAIN-KEYWORD",
+            Self::IpCidr => "IP-CIDR",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        [Self::Domain, Self::DomainSuffix, Self::DomainKeyword]
-            .into_iter()
-            .find(|kind| kind.as_tag().eq_ignore_ascii_case(raw.trim()))
+        [
+            Self::Domain,
+            Self::DomainSuffix,
+            Self::DomainKeyword,
+            Self::IpCidr,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_tag().eq_ignore_ascii_case(raw.trim()))
     }
 }
 
@@ -80,6 +93,32 @@ impl CloudDomainRule {
         payload: impl Into<String>,
         policy: &str,
     ) -> Result<Self, CloudRulesError> {
+        let policy = match policy.trim().to_ascii_lowercase().as_str() {
+            "direct" => "Direct",
+            "proxy" | "tunnel" | "vpn" => "Proxy",
+            "reject" | "block" => "Reject",
+            _ => {
+                return Err(CloudRulesError::Invalid(format!(
+                    "unknown policy {policy:?}"
+                )));
+            }
+        };
+        if kind == CloudRuleKind::IpCidr {
+            let raw = payload.into();
+            let net = raw
+                .trim()
+                .parse::<IpNet>()
+                .map_err(|_| {
+                    CloudRulesError::Invalid(format!("invalid IP-CIDR payload {raw:?}"))
+                })?
+                .trunc();
+            validate_cloud_cidr(net, policy)?;
+            return Ok(Self {
+                kind,
+                payload: net.to_string(),
+                policy: policy.into(),
+            });
+        }
         let payload = payload
             .into()
             .trim()
@@ -96,16 +135,6 @@ impl CloudDomainRule {
                 kind.as_tag()
             )));
         }
-        let policy = match policy.trim().to_ascii_lowercase().as_str() {
-            "direct" => "Direct",
-            "proxy" | "tunnel" | "vpn" => "Proxy",
-            "reject" | "block" => "Reject",
-            _ => {
-                return Err(CloudRulesError::Invalid(format!(
-                    "unknown policy {policy:?}"
-                )));
-            }
-        };
         Ok(Self {
             kind,
             payload,
@@ -129,23 +158,16 @@ impl CloudDomainRule {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
-            #[serde(default = "suffix")]
-            kind: String,
-            #[serde(alias = "domain")]
-            payload: String,
+            kind: Option<String>,
+            payload: Option<String>,
+            domain: Option<String>,
+            #[serde(rename = "ip-cidr", alias = "cidr")]
+            ip_cidr: Option<String>,
             #[serde(alias = "outbound")]
             policy: String,
         }
-        // Native `domain:` has always included subdomains.
-        fn suffix() -> String {
-            CloudRuleKind::DomainSuffix.as_tag().into()
-        }
 
-        let Fields {
-            kind,
-            payload,
-            policy,
-        } = if let serde_yaml::Value::String(csv) = row {
+        let (kind, payload, policy) = if let serde_yaml::Value::String(csv) = row {
             let mut parts = csv.split(',');
             let (Some(kind), Some(payload), Some(policy), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
@@ -154,13 +176,42 @@ impl CloudDomainRule {
                     "expected kind,payload,policy, got {csv:?}"
                 )));
             };
-            Fields {
-                kind: kind.into(),
-                payload: payload.into(),
-                policy: policy.into(),
-            }
+            (kind.to_string(), payload.to_string(), policy.to_string())
         } else if row.is_mapping() {
-            serde_yaml::from_value(row)?
+            let fields: Fields = serde_yaml::from_value(row)?;
+            match (fields.payload, fields.domain, fields.ip_cidr) {
+                (Some(payload), None, None) => (
+                    fields
+                        .kind
+                        .unwrap_or_else(|| CloudRuleKind::DomainSuffix.as_tag().into()),
+                    payload,
+                    fields.policy,
+                ),
+                (None, Some(domain), None) => (
+                    // Native `domain:` has always included subdomains.
+                    fields
+                        .kind
+                        .unwrap_or_else(|| CloudRuleKind::DomainSuffix.as_tag().into()),
+                    domain,
+                    fields.policy,
+                ),
+                (None, None, Some(cidr)) => {
+                    let kind = fields
+                        .kind
+                        .unwrap_or_else(|| CloudRuleKind::IpCidr.as_tag().into());
+                    if !kind.trim().eq_ignore_ascii_case(CloudRuleKind::IpCidr.as_tag()) {
+                        return Err(CloudRulesError::Invalid(format!(
+                            "ip-cidr field conflicts with directive {kind:?}"
+                        )));
+                    }
+                    (kind, cidr, fields.policy)
+                }
+                _ => {
+                    return Err(CloudRulesError::Invalid(
+                        "expected exactly one of payload, domain, or ip-cidr".into(),
+                    ));
+                }
+            }
         } else {
             return Err(CloudRulesError::Invalid(
                 "expected a CSV string or rule object".into(),
@@ -170,6 +221,55 @@ impl CloudDomainRule {
             .ok_or_else(|| CloudRulesError::Invalid(format!("unknown directive {kind:?}")))?;
         Self::new(kind, payload, &policy)
     }
+}
+
+fn ipv4_overlaps(a: Ipv4Net, b: Ipv4Net) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
+
+fn validate_cloud_cidr(net: IpNet, policy: &str) -> Result<(), CloudRulesError> {
+    match net {
+        IpNet::V4(v4) => {
+            if !(8..=32).contains(&v4.prefix_len())
+                || v4.network().is_unspecified()
+                || v4.network().is_multicast()
+                || v4.network().octets()[0] >= 240
+            {
+                return Err(CloudRulesError::Invalid(format!(
+                    "unsafe IP-CIDR {v4} (default, unspecified, multicast, or reserved range)"
+                )));
+            }
+            let fake_ip = Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 0), 15);
+            if ipv4_overlaps(v4, fake_ip) {
+                return Err(CloudRulesError::Invalid(format!(
+                    "IP-CIDR {v4} overlaps Fake-IP pool 198.18.0.0/15"
+                )));
+            }
+            if policy == "Direct" && v4.prefix_len() >= 16 {
+                let tun_candidates = [
+                    Ipv4Net::new_assert(Ipv4Addr::new(10, 8, 0, 0), 30),
+                    Ipv4Net::new_assert(Ipv4Addr::new(172, 31, 255, 0), 30),
+                    Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 255, 0), 30),
+                ];
+                if tun_candidates.into_iter().any(|tun| ipv4_overlaps(v4, tun)) {
+                    return Err(CloudRulesError::Invalid(format!(
+                        "Direct IP-CIDR {v4} overlaps TUN virtual subnet"
+                    )));
+                }
+            }
+        }
+        IpNet::V6(v6) => {
+            if !(7..=128).contains(&v6.prefix_len())
+                || v6.network().is_unspecified()
+                || v6.network().is_multicast()
+            {
+                return Err(CloudRulesError::Invalid(format!(
+                    "unsafe IPv6 IP-CIDR {v6} (default, unspecified, or multicast range)"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn valid_host(host: &str) -> bool {

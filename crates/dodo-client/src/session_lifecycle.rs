@@ -137,8 +137,8 @@ pub(super) async fn sync_global_routes(state: &SharedState) -> Result<()> {
             st.server
                 .and_then(|s| helper_client::server_ipv4_host(&s.to_string())),
             gateway,
-            st.config_doc.capture_direct_cidrs(),
-            st.config_doc.capture_exception_cidrs(),
+            st.config_doc.capture_direct_cidrs_with_cloud(&st.cloud_rules),
+            st.config_doc.capture_exception_cidrs_with_cloud(&st.cloud_rules),
             st.ipv6,
         )
     };
@@ -1197,21 +1197,32 @@ async fn subscribe_cloud_rules(
         let Some(state) = state.upgrade() else {
             return Ok(());
         };
-        let mut st = state.lock().await;
-        if st.session_gen != session_id || !st.connected {
-            return Ok(());
+        let is_platform = {
+            let mut st = state.lock().await;
+            if st.session_gen != session_id || !st.connected {
+                return Ok(());
+            }
+            let cfg = st.config_doc.clone();
+            st.cloud_rules = snap.rules;
+            st.rebuild_effective_rules(cfg)?;
+            st.cloud_rules_rev = snap.revision;
+            st.cloud_rules_endpoint = Some(st.transport_key.clone());
+            st.cloud_rules_synced = true;
+            info!(
+                rev = snap.revision,
+                count = st.cloud_rules.len(),
+                sync_cloud = st.config_doc.sync_cloud,
+                "cloud rules synced"
+            );
+            st.platform.is_some()
+        };
+        let route_sync = if is_platform {
+            embedded::sync_cloud_tun(&state, session_id).await
+        } else {
+            sync_global_routes(&state).await
+        };
+        if let Err(e) = route_sync {
+            warn!(error = %e, "failed to refresh capture routes after cloud rules sync");
         }
-        let cfg = st.config_doc.clone();
-        st.cloud_rules = snap.rules;
-        st.rebuild_effective_rules(cfg)?;
-        st.cloud_rules_rev = snap.revision;
-        st.cloud_rules_endpoint = Some(st.transport_key.clone());
-        st.cloud_rules_synced = true;
-        info!(
-            rev = snap.revision,
-            count = st.cloud_rules.len(),
-            sync_cloud = st.config_doc.sync_cloud,
-            "cloud rules synced"
-        );
     }
 }

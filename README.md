@@ -169,7 +169,7 @@ tls:
 auth:
   require_session: true
   users_file: /etc/dodo-plus/users.yaml
-# Optional: cloud-shared domain routing rules (pulled post-auth; edit on disk and run `sudo dodo-server --profile /etc/dodo-plus/server.yaml --apply-cloud-rules` to validate & live-broadcast)
+# Optional: cloud-shared domain & IP-CIDR routing rules (pulled post-auth; edit on disk and run `sudo dodo-server --profile /etc/dodo-plus/server.yaml --apply-cloud-rules` to validate & live-broadcast)
 # cloud_rules_file: /etc/dodo-plus/cloud-rules.yaml
 ```
 

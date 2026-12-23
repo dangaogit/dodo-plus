@@ -50,10 +50,15 @@ impl Platform {
             .as_ref()
             .map_or(Ipv4Addr::new(10, 8, 0, 2), |(_, dns)| dns.local)
     }
-    fn request(&self, cfg: &Config, ipv6: bool) -> TunRequest {
+    fn request(
+        &self,
+        cfg: &Config,
+        cloud: &[dodo_core::CloudDomainRule],
+        ipv6: bool,
+    ) -> TunRequest {
         TunRequest {
-            direct: cfg.capture_direct_cidrs(),
-            exceptions: cfg.capture_exception_cidrs(),
+            direct: cfg.capture_direct_cidrs_with_cloud(cloud),
+            exceptions: cfg.capture_exception_cidrs_with_cloud(cloud),
             mtu: self.mtu,
             capture_ipv6: ipv6,
             underlying: self.underlying.clone(),
@@ -450,7 +455,7 @@ pub(super) fn install(
         platform.parked = Some(streams);
         return Ok(());
     }
-    let spec = platform.request(&st.config_doc, st.ipv6.capture);
+    let spec = platform.request(&st.config_doc, &st.cloud_rules, st.ipv6.capture);
     if let Some((old, dns)) = &platform.active
         && *old == spec
         && let Some(session) = &st.pump_session
@@ -461,13 +466,34 @@ pub(super) fn install(
     }
     replace_tun(state, st, spec, Some(streams)).map(drop)
 }
+pub(super) async fn sync_cloud_tun(state: &SharedState, session_id: u64) -> Result<()> {
+    let lifecycle = state.lock().await.lifecycle.clone();
+    let _lock = lifecycle.lock().await;
+    let mut st = state.lock().await;
+    if st.session_gen != session_id || st.mode == Mode::Off || !(st.connected || st.holding()) {
+        return Ok(());
+    }
+    let Some(platform) = st.platform.as_ref() else {
+        return Ok(());
+    };
+    let spec = platform.request(&st.config_doc, &st.cloud_rules, st.ipv6.capture);
+    if platform.active.as_ref().is_some_and(|(old, _)| *old == spec) {
+        return Ok(());
+    }
+    let released = replace_tun(state, &mut st, spec, None)?;
+    drop(st);
+    if let Some(done) = released {
+        let _ = done.await;
+    }
+    Ok(())
+}
 pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> {
     RuleEngine::from_config(&cfg)?;
     let lifecycle = state.lock().await.lifecycle.clone();
     let _lock = lifecycle.lock().await;
     let mut st = state.lock().await;
     let platform = st.platform.as_ref().unwrap();
-    let spec = platform.request(&cfg, st.ipv6.capture);
+    let spec = platform.request(&cfg, &st.cloud_rules, st.ipv6.capture);
     let mut released = None;
     if cfg.mode == Mode::Off {
         if let Some(session) = &st.pump_session {

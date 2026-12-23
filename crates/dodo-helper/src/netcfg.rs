@@ -627,7 +627,8 @@ fn ipv4_netmask(prefix: u8) -> Ipv4Addr {
     Ipv4Addr::from(bits)
 }
 
-/// Normalize a client-supplied IPv4 CIDR. Rejects `/0`–`/7`, IPv6, and `0.0.0.0/n`.
+/// Normalize a client-supplied IPv4 CIDR. Rejects `/0`–`/7`, IPv6, `0.0.0.0/n`,
+/// loopback (`127.0.0.0/8`), multicast (`224.0.0.0/4`), and Class E (`240.0.0.0/4`).
 fn parse_safe_ipv4_cidr(raw: &str) -> Option<(Ipv4Addr, u8)> {
     let (addr_s, p) = match raw.split_once('/') {
         Some((a, p)) => (a, p.parse().ok()?),
@@ -639,7 +640,11 @@ fn parse_safe_ipv4_cidr(raw: &str) -> Option<(Ipv4Addr, u8)> {
     }
     let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
     let network = Ipv4Addr::from(u32::from(addr) & mask);
-    if network.is_unspecified() {
+    if network.is_unspecified()
+        || network.is_loopback()
+        || network.is_multicast()
+        || network.octets()[0] >= 240
+    {
         return None;
     }
     Some((network, p))

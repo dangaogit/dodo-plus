@@ -17,7 +17,7 @@ auth:
   require_session: true
   # Accounts live here. Add, remove, and enable/disable them without restarting.
   users_file: /etc/dodo-plus/users.yaml
-# Optional shared domain routing rules pushed to authenticated clients (`sync-cloud: true`).
+# Optional shared domain & IP-CIDR routing rules pushed to authenticated clients (`sync-cloud: true`).
 # Edit on disk, then validate & hot-broadcast with:
 #   sudo dodo-server --profile /etc/dodo-plus/server.yaml --apply-cloud-rules
 # cloud_rules_file: /etc/dodo-plus/cloud-rules.yaml

@@ -43,7 +43,23 @@ fn yaml_dialects_normalize_to_one_ordered_snapshot() {
 #[test]
 fn reject_bad_documents_rows_and_wire_payloads() {
     for row in [
-        "IP-CIDR,10.0.0.0/8,Direct",
+        "IP-CIDR,0.0.0.0/0,Direct",
+        "IP-CIDR,0.0.0.0/1,Direct",
+        "IP-CIDR,128.0.0.0/1,Direct",
+        "IP-CIDR,0.0.0.0/8,Direct",
+        "IP-CIDR,224.0.0.0/4,Direct",
+        "IP-CIDR,240.0.0.0/4,Direct",
+        "IP-CIDR,198.18.0.0/15,Direct",
+        "IP-CIDR,198.18.0.1/32,Proxy",
+        "IP-CIDR,198.19.255.0/30,Direct",
+        "IP-CIDR,10.8.0.0/30,Direct",
+        "IP-CIDR,10.8.0.1/32,Direct",
+        "IP-CIDR,172.31.255.0/30,Direct",
+        "IP-CIDR,100.64.255.0/30,Direct",
+        "IP-CIDR,::/0,Direct",
+        "IP-CIDR,ff00::/8,Direct",
+        "IP-CIDR,not-a-cidr,Direct",
+        "{kind: DOMAIN, ip-cidr: 10.0.0.0/8, policy: Direct}",
         "GEOIP,CN,Direct",
         "MATCH,Proxy",
         "BOGUS,x,Reject",
@@ -224,4 +240,114 @@ fn profile_checks_cloud_file_relative_to_base_dir() {
     profile.cloud_rules_file = Some("cloud_rules.rs".into());
     opts.strict_files = false;
     assert!(profile.verify(&opts).is_err());
+}
+
+#[test]
+fn cloud_ip_cidr_preserves_tunnel_routes_loopback_and_precedence() {
+    use dodo_core::vpn_routes::{allocate_tun_subnet, plan_android_routes};
+    use ipnet::Ipv4Net;
+
+    let cloud_yaml = "\
+rules:
+  - IP-CIDR,127.0.0.1/8,Direct
+  - {ip-cidr: 10.0.0.0/8, outbound: Direct}
+  - {cidr: 172.16.0.0/12, policy: Direct}
+  - IP-CIDR,192.168.0.0/16,Direct
+  - IP-CIDR,100.64.0.0/10,Direct
+  - IP-CIDR,169.254.0.0/16,Direct
+  - IP-CIDR,::1/128,Direct
+  - IP-CIDR,fc00::/7,Direct
+  - IP-CIDR,fe80::/10,Direct
+";
+    let cloud = CloudRulesFile::from_yaml_str(cloud_yaml).unwrap();
+    // Host bits in 127.0.0.1/8 normalize to 127.0.0.0/8.
+    assert_eq!(cloud.rules[0].display_rule(), "IP-CIDR,127.0.0.0/8");
+    let snap = CloudRulesWireSnapshot::from_file(2, &cloud);
+    let frame = snap.encode_frame().unwrap();
+    assert_eq!(
+        CloudRulesWireSnapshot::decode_frame_body(&frame[4..]).unwrap(),
+        snap
+    );
+
+    // Local custom rules contain no LAN CIDRs, plus one narrow tunnel exception inside 10/8.
+    let cfg = parse_config_yaml(
+        "mode: rule\nrules:\n  - IP-CIDR,10.20.0.0/16,Proxy\n  - GEOIP,CN,Direct\n  - MATCH,Proxy",
+    )
+    .unwrap();
+    let engine = RuleEngine::from_config_with_cloud(&cfg, &cloud.rules).unwrap();
+
+    // Precedence: local custom IP-CIDR > cloud IP-CIDR > local GeoIP > default.
+    let custom_hit = engine.match_route_explain(&MatchInput {
+        domain: None,
+        ip: Some("10.20.1.5".parse().unwrap()),
+        country: Some("CN"),
+    });
+    assert_eq!(custom_hit.source, RuleSource::Custom);
+    assert_eq!(custom_hit.outbound, "PROXY");
+
+    for ip in ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.1", "100.64.1.2", "169.254.1.1", "::1", "fd00::1", "fe80::1"] {
+        let hit = engine.match_route_explain(&MatchInput {
+            domain: None,
+            ip: Some(ip.parse().unwrap()),
+            country: Some("US"),
+        });
+        assert_eq!(hit.source, RuleSource::Cloud, "{ip}");
+        assert_eq!(hit.outbound, "DIRECT", "{ip}");
+        assert!(hit.rule.as_deref().unwrap().starts_with("IP-CIDR,"), "{ip}: {:?}", hit.rule);
+    }
+
+    // Kernel bypass routes MUST exclude loopback 127.0.0.0/8 (which would break lo0 / local DNS stub)
+    // and IPv6 CIDRs, while emitting RFC1918 + CGNAT + link-local and preserving the 10.20.0.0/16 tunnel exception.
+    let direct_cidrs = cfg.capture_direct_cidrs_with_cloud(&cloud.rules);
+    assert_eq!(
+        direct_cidrs,
+        vec![
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+        ]
+    );
+    let exception_cidrs = cfg.capture_exception_cidrs_with_cloud(&cloud.rules);
+    assert_eq!(exception_cidrs, vec!["10.20.0.0/16"]);
+
+    // Verify all 4 Android TUN subnet candidates and Fake-IP 198.18.0.0/15 remain captured inside TUN.
+    let direct_v4: Vec<Ipv4Net> = direct_cidrs.iter().map(|s| s.parse().unwrap()).collect();
+    let exc_v4: Vec<Ipv4Net> = exception_cidrs.iter().map(|s| s.parse().unwrap()).collect();
+    let fake_ip: Ipv4Net = "198.18.0.0/15".parse().unwrap();
+    for underlying in [
+        vec![],
+        vec!["10.8.0.0/16".parse().unwrap()],
+        vec!["10.8.0.0/16".parse().unwrap(), "172.31.0.0/16".parse().unwrap()],
+        vec![
+            "10.8.0.0/16".parse().unwrap(),
+            "172.31.0.0/16".parse().unwrap(),
+            "100.64.0.0/10".parse().unwrap(),
+        ],
+    ] {
+        let tun = allocate_tun_subnet(&underlying);
+        let plan = plan_android_routes(&direct_v4, &exc_v4, tun.subnet, Some(fake_ip));
+        assert!(plan.include_routes.contains(&tun.subnet));
+        assert!(plan.include_routes.contains(&fake_ip));
+        assert!(
+            plan.exclude_routes
+                .iter()
+                .all(|ex| !ex.contains(&tun.local_ip) && !ex.contains(&tun.peer_dns_ip)),
+            "TUN virtual DNS / local IP leaked into exclude_routes for {:?}",
+            tun.subnet
+        );
+        assert!(
+            plan.exclude_routes.iter().all(|ex| {
+                !ex.contains(&"198.18.0.1".parse::<std::net::Ipv4Addr>().unwrap())
+                    && !ex.contains(&"10.20.1.5".parse::<std::net::Ipv4Addr>().unwrap())
+            }),
+            "Fake-IP or tunnel exception leaked into exclude_routes"
+        );
+    }
+
+    // Disabling sync_cloud suppresses cloud CIDRs from both RuleEngine and kernel routes.
+    let mut off_cfg = cfg;
+    off_cfg.sync_cloud = false;
+    assert!(off_cfg.capture_direct_cidrs_with_cloud(&cloud.rules).is_empty());
 }

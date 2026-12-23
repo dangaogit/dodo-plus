@@ -184,30 +184,74 @@ impl Config {
     /// IPv4 `ip-cidr` rules whose outbound is DIRECT — kernel bypass candidates.
     ///
     /// Only these CIDRs are installed off-utun. GeoIP / domain stay on Capture.
-    /// Prefix must be `/8`..=`/32`; split-default (`/1`) and `0.0.0.0/0` are skipped.
+    /// Prefix must be `/8`..=`/32`; split-default (`/1`), `0.0.0.0/0`, loopback,
+    /// multicast/reserved, Fake-IP `198.18.0.0/15`, and the `10.8.0.0/30` TUN p2p
+    /// subnet are skipped so bypass routes can never break the tunnel itself.
     pub fn capture_direct_cidrs(&self) -> Vec<String> {
-        self.ip_cidr_rules()
-            .into_iter()
-            .filter(|(_, kind)| *kind == OutboundKind::Direct)
-            .filter_map(|(net, _)| format_safe_v4(net))
-            .collect()
+        self.capture_direct_cidrs_with_cloud(&[])
+    }
+
+    pub fn capture_direct_cidrs_with_cloud(
+        &self,
+        cloud: &[crate::cloud_rules::CloudDomainRule],
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for (net, kind) in self.effective_ip_cidr_rules(cloud) {
+            if kind == OutboundKind::Direct
+                && let Some(cidr) = format_safe_direct_v4(net)
+                && !out.contains(&cidr)
+            {
+                out.push(cidr);
+            }
+        }
+        out
     }
 
     /// TUNNEL / REJECT IPv4 CIDRs that overlap a DIRECT bypass and must stay on utun.
     pub fn capture_exception_cidrs(&self) -> Vec<String> {
-        let directs: Vec<Ipv4Net> = self
-            .ip_cidr_rules()
-            .into_iter()
+        self.capture_exception_cidrs_with_cloud(&[])
+    }
+
+    pub fn capture_exception_cidrs_with_cloud(
+        &self,
+        cloud: &[crate::cloud_rules::CloudDomainRule],
+    ) -> Vec<String> {
+        let all = self.effective_ip_cidr_rules(cloud);
+        let directs: Vec<Ipv4Net> = all
+            .iter()
             .filter(|(_, kind)| *kind == OutboundKind::Direct)
-            .filter_map(|(net, _)| as_safe_v4(net))
+            .filter_map(|(net, _)| as_safe_direct_v4(*net))
             .collect();
-        self.ip_cidr_rules()
-            .into_iter()
-            .filter(|(_, kind)| matches!(*kind, OutboundKind::Tunnel | OutboundKind::Reject))
-            .filter_map(|(net, _)| as_safe_v4(net))
-            .filter(|tun| directs.iter().any(|d| ipv4_nests(*d, *tun)))
-            .map(|n| n.to_string())
-            .collect()
+        let mut out = Vec::new();
+        for (net, kind) in all {
+            if matches!(kind, OutboundKind::Tunnel | OutboundKind::Reject)
+                && let Some(tun) = as_safe_v4(net)
+                && directs.iter().any(|d| ipv4_nests(*d, tun))
+            {
+                let s = tun.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    fn effective_ip_cidr_rules(
+        &self,
+        cloud: &[crate::cloud_rules::CloudDomainRule],
+    ) -> Vec<(IpNet, OutboundKind)> {
+        let mut rules = self.ip_cidr_rules();
+        if self.sync_cloud {
+            for r in cloud {
+                if r.kind == crate::cloud_rules::CloudRuleKind::IpCidr
+                    && let Ok(net) = r.payload.parse::<IpNet>()
+                {
+                    rules.push((net.trunc(), self.outbound_kind(r.engine_outbound())));
+                }
+            }
+        }
+        rules
     }
 
     fn ip_cidr_rules(&self) -> Vec<(IpNet, OutboundKind)> {
@@ -247,14 +291,26 @@ fn as_safe_v4(net: IpNet) -> Option<Ipv4Net> {
     if !(8..=32).contains(&p) {
         return None;
     }
-    if n.network().is_unspecified() {
+    let ip = n.network();
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.octets()[0] >= 240 {
         return None;
     }
-    Ipv4Net::new(n.network(), p).ok()
+    Ipv4Net::new(ip, p).ok()
 }
 
-fn format_safe_v4(net: IpNet) -> Option<String> {
-    as_safe_v4(net).map(|n| n.to_string())
+fn as_safe_direct_v4(net: IpNet) -> Option<Ipv4Net> {
+    let n = as_safe_v4(net)?;
+    let fake_ip = Ipv4Net::new_assert(std::net::Ipv4Addr::new(198, 18, 0, 0), 15);
+    let tun_p2p = Ipv4Net::new_assert(std::net::Ipv4Addr::new(10, 8, 0, 0), 30);
+    // Never install an off-TUN kernel route that lies inside Fake-IP or directly overrides utun p2p.
+    if fake_ip.contains(&n) || (n.prefix_len() >= 16 && ipv4_nests(n, tun_p2p)) {
+        return None;
+    }
+    Some(n)
+}
+
+fn format_safe_direct_v4(net: IpNet) -> Option<String> {
+    as_safe_direct_v4(net).map(|n| n.to_string())
 }
 
 fn ipv4_nests(a: Ipv4Net, b: Ipv4Net) -> bool {

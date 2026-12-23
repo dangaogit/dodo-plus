@@ -53,9 +53,24 @@ fn indexed_classification_has_no_steady_allocations() {
             outbound: "DIRECT".into(),
         },
     ]);
-    let engine = dodo_core::RuleEngine::from_config(&cfg).unwrap();
+    let cloud = [
+        dodo_core::CloudDomainRule::new(
+            dodo_core::CloudRuleKind::DomainSuffix,
+            "cloud.cn",
+            "Direct",
+        )
+        .unwrap(),
+        dodo_core::CloudDomainRule::new(
+            dodo_core::CloudRuleKind::IpCidr,
+            "100.64.0.0/10",
+            "Direct",
+        )
+        .unwrap(),
+    ];
+    let engine = dodo_core::RuleEngine::from_config_with_cloud(&cfg, &cloud).unwrap();
     let delivery = dodo_client::delivery::DeliveryHandle::from_parts(cfg, engine, None);
     let ip = "8.8.8.8".parse().unwrap();
+    let cgnat = "100.64.1.2".parse().unwrap();
     for measure in [false, true] {
         ALLOCATIONS.set(0);
         COUNTING.set(measure);
@@ -65,9 +80,11 @@ fn indexed_classification_has_no_steady_allocations() {
                 "ads123.invalid",
                 "miss.invalid",
                 "www.baidu.com",
+                "api.cloud.cn",
             ] {
                 std::hint::black_box(delivery.classify(ip, Some(host)));
             }
+            std::hint::black_box(delivery.classify(cgnat, None));
         }
         COUNTING.set(false);
     }

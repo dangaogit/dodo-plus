@@ -259,20 +259,27 @@ async fn authenticated_cloud_rules_live_reload() -> Result<()> {
     );
     trace("1.2.3.4", "DIRECT", "cloud")?;
 
-    fs::write(&cloud, "- IP-CIDR,10.0.0.0/8,Direct\n")?;
+    fs::write(&cloud, "- GEOIP,CN,Direct\n")?;
     let invalid = server_cmd().arg("--apply-cloud-rules").output()?;
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown directive"));
+    fs::write(&cloud, "- IP-CIDR,0.0.0.0/0,Direct\n")?;
+    let unsafe_cidr = server_cmd().arg("--apply-cloud-rules").output()?;
+    assert!(!unsafe_cidr.status.success());
     assert!(command(&admin, "reload-cloud-rules")?.starts_with("err "));
     assert!(command(&admin, "cloud-rules")?.starts_with("rev=1 count=1 "));
-    fs::write(&cloud, format!("{first}  - DOMAIN-SUFFIX,qq.com,Direct\n"))?;
+    fs::write(
+        &cloud,
+        format!("{first}  - DOMAIN-SUFFIX,qq.com,Direct\n  - IP-CIDR,100.64.0.0/10,Direct\n"),
+    )?;
     assert!(
         command(&admin, "reload-cloud-rules")?
-            .starts_with("ok reloaded cloud_rules rev=2 count=2 ")
+            .starts_with("ok reloaded cloud_rules rev=2 count=3 ")
     );
     assert_eq!(frame(&mut recv).await?.revision, 2);
-    assert_eq!(wait_revision(2)?["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(wait_revision(2)?["rules"].as_array().unwrap().len(), 3);
     trace("www.qq.com", "DIRECT", "cloud")?;
+    trace("100.64.1.2", "DIRECT", "cloud")?;
     let unchanged = server_cmd().arg("--apply-cloud-rules").output()?;
     assert!(unchanged.status.success());
     assert!(String::from_utf8_lossy(&unchanged.stdout).contains("ok: reloaded cloud_rules rev=2"));
