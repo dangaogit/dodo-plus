@@ -2,7 +2,7 @@
 name = "dodo-ui"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "Native desktop UI for Dodo Plus powered by oxiview (.oxi Linear Precision)"

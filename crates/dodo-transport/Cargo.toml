@@ -2,7 +2,7 @@
 name = "dodo-transport"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "Unified HTTP/3 (QUIC) and HTTP/2 (TLS-TCP) transport framing and connection pooling"

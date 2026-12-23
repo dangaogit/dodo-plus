@@ -34,8 +34,7 @@ dodo-plus/
 ├── CONTEXT.md                # Domain context & ubiquitous language
 ├── DESIGN.md                 # Desktop-only Linear Precision UI specification (oxiview)
 ├── DESIGN_APP.md             # Mobile-only App UI specification (Android / iOS / Stitch)
-├── LICENSE-APACHE            # Apache-2.0 license
-├── LICENSE-MIT               # MIT license
+├── LICENSE                   # MIT + NO CLAUDE License (MITNC-1.0)
 ├── docs/
 │   ├── decisions.md          # this file
 │   ├── android-client.md     # Android 16+ & HarmonyOS 7.0+ (DroiTong) client design

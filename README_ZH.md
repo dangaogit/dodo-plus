@@ -314,4 +314,6 @@ cargo run -p dodo-ui -- --headless
 
 [领域上下文](CONTEXT.md) · [桌面端 UI 规范](DESIGN.md) · [移动端 UI 规范](DESIGN_APP.md) · [ADR 索引](docs/decisions.md) · [Profile 与认证](docs/profiles.md) · [双传输协议](docs/transport-protocol.md)
 
-采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可证授权（含 [`vendor/h2`](vendor/h2/DODO-PATCH.md) 下采用 MIT 许可的 `h2` 局部补丁）。版权归 The dodo-plus Authors 所有。
+Dodo Plus 采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。版权所有 © 2026 The dodo-plus Authors。
+
+[含本地补丁的 h2](vendor/h2/DODO-PATCH.md) 保留原有的 [MIT 许可证](vendor/h2/LICENSE)。Gradle Wrapper 采用 [Apache-2.0 许可证](android/gradle/wrapper/LICENSE-APACHE)。

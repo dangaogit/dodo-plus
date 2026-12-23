@@ -314,4 +314,6 @@ cargo run -p dodo-ui -- --headless
 
 [Domain Context](CONTEXT.md) · [Desktop UI Design](DESIGN.md) · [Mobile App UI Design](DESIGN_APP.md) · [ADR Index](docs/decisions.md) · [Profiles & Auth](docs/profiles.md) · [Transport Protocol](docs/transport-protocol.md)
 
-Licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) (includes a scoped MIT-licensed `h2` patch under [`vendor/h2`](vendor/h2/DODO-PATCH.md)). Copyright The dodo-plus Authors.
+Dodo Plus is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Copyright © 2026 The dodo-plus Authors.
+
+The [patched h2 crate](vendor/h2/DODO-PATCH.md) retains its [MIT license](vendor/h2/LICENSE). The Gradle Wrapper is licensed under [Apache-2.0](android/gradle/wrapper/LICENSE-APACHE).
