@@ -107,6 +107,7 @@ mod tests {
 
     fn sample_cfg() -> Config {
         Config {
+            sync_cloud: true,
             mode: Mode::Rule,
             default_outbound: Some("DIRECT".into()),
             outbounds: vec![

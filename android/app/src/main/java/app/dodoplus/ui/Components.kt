@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.dodoplus.data.RuleSource
 import app.dodoplus.ui.theme.Tokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -126,6 +127,24 @@ internal fun Badge(label: String, accent: Color = colors.secondary, technical: B
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         if (dot) Box(Modifier.size(7.dp).background(accent, CircleShape))
         Text(label, style = if (technical) mono else type.labelMedium, color = fg)
+    }
+}
+
+@Composable
+internal fun RuleSourceBadge(source: RuleSource) {
+    val t = LocalLanguage.current
+    val cloud = source == RuleSource.Cloud
+    val label = when (source) {
+        RuleSource.Cloud -> t("云端", "Cloud")
+        RuleSource.Custom -> t("自定义", "Custom")
+        RuleSource.Default -> t("默认", "Default")
+    }
+    val accent = if (cloud) colors.primary else colors.onSurfaceVariant
+    Row(Modifier.background(if (cloud) colors.surfaceContainer else colors.background, CircleShape)
+        .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (cloud) Glyph(Mark.Cloud, accent, 14.dp)
+        Text(label, style = type.labelMedium, color = accent)
     }
 }
 

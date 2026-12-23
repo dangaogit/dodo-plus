@@ -175,6 +175,18 @@ fn format_dns_log_response(resp: &Result<ControlResponse, String>) -> String {
                 "total_entries={total}, showing={}, domain_rules={domain_rule_count}/{domain_rule_max} (soft={domain_rule_soft})",
                 total - start
             ));
+            let mut sources = std::collections::BTreeMap::new();
+            for source in entries[start..]
+                .iter()
+                .filter_map(|entry| entry.rule_source.as_deref())
+            {
+                if matches!(source, "custom" | "cloud" | "default") {
+                    *sources.entry(source).or_insert(0usize) += 1;
+                }
+            }
+            if !sources.is_empty() {
+                lines.push(format!("shown_rule_sources={}", serde_json::json!(sources)));
+            }
             for entry in &entries[start..] {
                 lines.push(
                     serde_json::to_string(entry).unwrap_or_else(|e| format!("{{\"err\":\"{e}\"}}")),
@@ -1053,7 +1065,11 @@ mod tests {
             }),
             netcfg: Some(Err("offline".into())),
             dns_log: Ok(ControlResponse::DnsLog {
-                entries: vec![],
+                entries: vec![serde_json::from_value(serde_json::json!({
+                    "name":"x.test", "suffix":"x.test", "ip":"1.2.3.4", "outbound":"DIRECT",
+                    "via_tunnel":false, "upstream":"local", "via":"system", "hits":1, "last_unix":1,
+                    "rule_source":"cloud", "matched_rule":"DOMAIN,x.test token=hiddensecret"
+                })).unwrap()],
                 domain_rule_count: 12,
                 domain_rule_soft: 2000,
                 domain_rule_max: 4000,
@@ -1065,6 +1081,9 @@ mod tests {
             extra_sections: &[],
         });
 
+        assert!(report.contains(r#"shown_rule_sources={"cloud":1}"#));
+        assert!(report.contains("DOMAIN,x.test"));
+        assert!(!report.contains("hiddensecret"));
         assert!(report.contains("control_sock: /tmp/test.sock"));
         assert!(report.contains("## netcfg\nerror: offline"));
         assert!(report.contains("## privileged_install_log"));

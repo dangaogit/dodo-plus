@@ -1,29 +1,106 @@
+mod regex_index;
+
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use regex::{Regex, RegexBuilder};
+use regex_index::RegexIndex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::Mode;
+use crate::{CloudDomainRule, CloudRuleKind, Config, Mode, RuleSource};
 
 const MAX_DOMAIN_REGEX_RULES: usize = 4096;
 const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
-thread_local! {
-    static REGEX_MATCHES: std::cell::RefCell<regex_automata::PatternSet> = std::cell::RefCell::new(regex_automata::PatternSet::new(0));
-}
-
 #[derive(Clone, Default)]
 struct DomainNode {
     children: std::collections::HashMap<String, usize>,
-    first: Option<usize>,
+    suffix: Option<usize>,
+    exact: Option<usize>,
+}
+
+#[derive(Clone)]
+struct DomainRule {
+    kind: CloudRuleKind,
+    payload: String,
+    outbound: String,
+}
+
+#[derive(Clone, Default)]
+struct DomainIndex {
+    nodes: Vec<DomainNode>,
+    keywords: Vec<usize>,
+    rules: Vec<DomainRule>,
+}
+
+impl DomainIndex {
+    fn insert(&mut self, kind: CloudRuleKind, payload: &str, outbound: &str) {
+        let i = self.rules.len();
+        self.rules.push(DomainRule {
+            kind,
+            payload: payload.trim_end_matches('.').to_ascii_lowercase(),
+            outbound: outbound.into(),
+        });
+        if kind == CloudRuleKind::DomainKeyword {
+            self.keywords.push(i);
+            return;
+        }
+        if self.nodes.is_empty() {
+            self.nodes.push(DomainNode::default());
+        }
+        let mut node = 0;
+        for label in self.rules[i].payload.rsplit('.') {
+            node = if let Some(child) = self.nodes[node].children.get(label) {
+                *child
+            } else {
+                let child = self.nodes.len();
+                self.nodes.push(DomainNode::default());
+                self.nodes[node].children.insert(label.into(), child);
+                child
+            };
+        }
+        if kind == CloudRuleKind::Domain {
+            self.nodes[node].exact.get_or_insert(i);
+        } else {
+            self.nodes[node].suffix.get_or_insert(i);
+        }
+    }
+
+    fn find(&self, domain: &str) -> Option<&DomainRule> {
+        let mut first = self.rules.len();
+        if !self.nodes.is_empty() {
+            let mut node = 0;
+            let mut labels = domain.rsplit('.').peekable();
+            while let Some(label) = labels.next() {
+                let Some(&child) = self.nodes[node].children.get(label) else {
+                    break;
+                };
+                node = child;
+                if let Some(i) = self.nodes[node].suffix {
+                    first = first.min(i);
+                }
+                if labels.peek().is_none()
+                    && let Some(i) = self.nodes[node].exact
+                {
+                    first = first.min(i);
+                }
+            }
+        }
+        // A keyword can only win if it precedes the first matching host rule.
+        for &i in &self.keywords {
+            if i >= first {
+                break;
+            }
+            if domain.contains(&self.rules[i].payload) {
+                return Some(&self.rules[i]);
+            }
+        }
+        self.rules.get(first)
+    }
 }
 
 #[derive(Clone)]
 struct RuleIndex {
-    domains: Vec<DomainNode>,
-    regexes: Option<regex_automata::meta::Regex>,
     v4: Vec<std::collections::HashMap<u32, usize>>,
     v6: Vec<std::collections::HashMap<u128, usize>>,
     countries: std::collections::HashMap<String, usize>,
@@ -31,42 +108,13 @@ struct RuleIndex {
 }
 
 impl RuleIndex {
-    fn new(
-        domains: &[(String, String)],
-        regexes: &[(Regex, String, String)],
-        cidrs: &[(IpNet, String)],
-        countries: &[(String, String)],
-    ) -> Self {
+    fn new(cidrs: &[(IpNet, String)], countries: &[(String, String)]) -> Self {
         let mut index = Self {
-            domains: vec![DomainNode::default()],
-            // Preserve valid legacy configurations if the combined automaton
-            // exceeds RegexSet's compilation budget; individual regexes remain.
-            regexes: regex_automata::meta::Regex::builder()
-                .configure(
-                    regex_automata::meta::Regex::config()
-                        .match_kind(regex_automata::MatchKind::All),
-                )
-                .build_many(&regexes.iter().map(|(_, _, p)| p).collect::<Vec<_>>())
-                .ok(),
             v4: (0..33).map(|_| Default::default()).collect(),
             v6: (0..129).map(|_| Default::default()).collect(),
             countries: Default::default(),
             cn_direct: false,
         };
-        for (i, (domain, _)) in domains.iter().enumerate() {
-            let mut node = 0;
-            for label in domain.rsplit('.') {
-                node = if let Some(child) = index.domains[node].children.get(label) {
-                    *child
-                } else {
-                    let child = index.domains.len();
-                    index.domains.push(DomainNode::default());
-                    index.domains[node].children.insert(label.into(), child);
-                    child
-                };
-            }
-            index.domains[node].first.get_or_insert(i);
-        }
         for (i, (net, _)) in cidrs.iter().enumerate() {
             match net {
                 IpNet::V4(n) => {
@@ -86,19 +134,6 @@ impl RuleIndex {
             index.cn_direct |= code == "CN" && outbound.eq_ignore_ascii_case("DIRECT");
         }
         index
-    }
-    fn domain(&self, domain: &str) -> Option<usize> {
-        let (mut node, mut first) = (0, None);
-        for label in domain.rsplit('.') {
-            let Some(child) = self.domains[node].children.get(label) else {
-                break;
-            };
-            node = *child;
-            if let Some(i) = self.domains[node].first {
-                first = Some(first.map_or(i, |old: usize| old.min(i)));
-            }
-        }
-        first
     }
     fn cidr(&self, ip: IpAddr) -> Option<usize> {
         match ip {
@@ -147,6 +182,11 @@ pub enum RuleSpec {
         domain: String,
         outbound: String,
     },
+    DomainExact {
+        #[serde(rename = "domain-exact")]
+        domain: String,
+        outbound: String,
+    },
     DomainRegex {
         #[serde(rename = "domain-regex")]
         pattern: String,
@@ -174,29 +214,89 @@ pub struct RuleOutcome {
 /// First-match explanation for the toolbox path trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleMatchExplain {
+    pub source: RuleSource,
     pub outbound: String,
-    /// `off` / `global` / `domain` / `domain-regex` / `ip-cidr` / `geoip` / `default`.
+    /// Matching rule directive or mode fallback.
     pub kind: String,
     pub rule: Option<String>,
 }
 
-/// First-match: domain suffix → domain-regex → CIDR → geoip equality → default.
+/// Borrow the winning rule on the hot path. Format it only for diagnostics.
+enum Hit<'a> {
+    Domain(&'a DomainRule, RuleSource),
+    Regex(&'a str, &'a str),
+    Cidr(&'a IpNet, &'a str),
+    GeoIp(&'a str, &'a str),
+}
+
+impl<'a> Hit<'a> {
+    fn outbound(&self) -> &'a str {
+        match self {
+            Self::Domain(rule, _) => &rule.outbound,
+            Self::Regex(_, ob) | Self::Cidr(_, ob) | Self::GeoIp(_, ob) => ob,
+        }
+    }
+
+    fn explain(self) -> RuleMatchExplain {
+        let (source, kind, rule) = match self {
+            Self::Domain(rule, source) => {
+                let kind = match rule.kind {
+                    CloudRuleKind::Domain => "domain-exact",
+                    CloudRuleKind::DomainSuffix => "domain",
+                    CloudRuleKind::DomainKeyword => "domain-keyword",
+                };
+                let text = if source == RuleSource::Cloud {
+                    format!("{},{}", rule.kind.as_tag(), rule.payload)
+                } else {
+                    format!("{kind}: {}", rule.payload)
+                };
+                (source, kind, text)
+            }
+            Self::Regex(pattern, _) => (
+                RuleSource::Custom,
+                "domain-regex",
+                format!("domain-regex: {pattern}"),
+            ),
+            Self::Cidr(net, _) => (RuleSource::Custom, "ip-cidr", format!("ip-cidr: {net}")),
+            Self::GeoIp(code, _) => (RuleSource::Custom, "geoip", format!("geoip: {code}")),
+        };
+        RuleMatchExplain {
+            source,
+            kind: kind.into(),
+            rule: Some(rule),
+            outbound: self.outbound().into(),
+        }
+    }
+}
+
+/// Local domains and CIDRs → cloud domains → local GeoIP → mode fallback.
 #[derive(Clone)]
 pub struct RuleEngine {
     index: RuleIndex,
     mode: Mode,
     default_outbound: String,
     cidrs: Vec<(IpNet, String)>,
-    domains: Vec<(String, String)>,
-    domain_regexes: Vec<(Regex, String, String)>,
+    domains: DomainIndex,
+    cloud: DomainIndex,
+    domain_regexes: Vec<(String, String)>,
+    regex_index: Option<std::sync::Arc<RegexIndex>>,
     geoip: Vec<(String, String)>,
 }
 
 impl RuleEngine {
     pub fn has_domain_rules(&self) -> bool {
-        !self.domains.is_empty() || !self.domain_regexes.is_empty()
+        !self.domains.rules.is_empty()
+            || !self.domain_regexes.is_empty()
+            || !self.cloud.rules.is_empty()
     }
-    pub fn from_config(cfg: &crate::config::Config) -> Result<Self, RuleError> {
+    pub fn from_config(cfg: &Config) -> Result<Self, RuleError> {
+        Self::from_config_with_cloud(cfg, &[])
+    }
+
+    pub fn from_config_with_cloud(
+        cfg: &Config,
+        cloud_rules: &[CloudDomainRule],
+    ) -> Result<Self, RuleError> {
         let default_outbound = cfg
             .default_outbound
             .clone()
@@ -218,7 +318,7 @@ impl RuleEngine {
         }
 
         let mut cidrs = Vec::new();
-        let mut domains = Vec::new();
+        let mut domains = DomainIndex::default();
         let mut domain_regexes = Vec::new();
         let mut geoip = Vec::new();
 
@@ -233,7 +333,11 @@ impl RuleEngine {
                 }
                 RuleSpec::Domain { domain, outbound } => {
                     check_ob(outbound)?;
-                    domains.push((domain.to_ascii_lowercase(), outbound.clone()));
+                    domains.insert(CloudRuleKind::DomainSuffix, domain, outbound);
+                }
+                RuleSpec::DomainExact { domain, outbound } => {
+                    check_ob(outbound)?;
+                    domains.insert(CloudRuleKind::Domain, domain, outbound);
                 }
                 RuleSpec::DomainRegex { pattern, outbound } => {
                     check_ob(outbound)?;
@@ -242,11 +346,7 @@ impl RuleEngine {
                             "too many domain-regex rules (max {MAX_DOMAIN_REGEX_RULES})"
                         )));
                     }
-                    let re = RegexBuilder::new(pattern)
-                        .size_limit(MAX_REGEX_SIZE_LIMIT)
-                        .build()
-                        .map_err(|e| RuleError::InvalidDomainRegex(format!("{pattern}: {e}")))?;
-                    domain_regexes.push((re, outbound.clone(), pattern.clone()));
+                    domain_regexes.push((pattern.clone(), outbound.clone()));
                 }
                 RuleSpec::GeoIp {
                     geoip: code,
@@ -258,8 +358,18 @@ impl RuleEngine {
             }
         }
 
+        let mut cloud = DomainIndex::default();
+        if cfg.sync_cloud {
+            for rule in cloud_rules {
+                cloud.insert(rule.kind, &rule.payload, rule.engine_outbound());
+            }
+        }
         Ok(Self {
-            index: RuleIndex::new(&domains, &domain_regexes, &cidrs, &geoip),
+            cloud,
+            regex_index: (!domain_regexes.is_empty())
+                .then(|| RegexIndex::build(&domain_regexes).map(std::sync::Arc::new))
+                .transpose()?,
+            index: RuleIndex::new(&cidrs, &geoip),
             mode: cfg.mode,
             default_outbound,
             cidrs,
@@ -304,9 +414,6 @@ impl RuleEngine {
 
     /// Borrow the winning outbound; explicit class and insertion order match explain.
     pub fn route_fast(&self, input: &MatchInput<'_>) -> &str {
-        if self.mode == Mode::Off {
-            return "DIRECT";
-        }
         self.match_fast(input).unwrap_or_else(|| self.fallback())
     }
     pub fn fallback(&self) -> &str {
@@ -317,11 +424,20 @@ impl RuleEngine {
         }
     }
     pub fn match_fast(&self, input: &MatchInput<'_>) -> Option<&str> {
+        self.match_explicit(input).map(|hit| hit.outbound())
+    }
+
+    fn match_explicit(&self, input: &MatchInput<'_>) -> Option<Hit<'_>> {
+        if self.mode == Mode::Off {
+            return None;
+        }
+        let mut stack = [0u8; 253];
+        let owned;
+        let mut host = None;
         if let Some(domain) = input.domain {
+            let domain = domain.trim_end_matches('.');
             // DNS names fit this stack buffer. Retain the legacy behavior for
             // arbitrary longer diagnostic strings through a rare owned fallback.
-            let mut stack = [0u8; 253];
-            let owned;
             let lower = if domain.len() <= stack.len() {
                 stack[..domain.len()].copy_from_slice(domain.as_bytes());
                 stack[..domain.len()].make_ascii_lowercase();
@@ -330,133 +446,67 @@ impl RuleEngine {
                 owned = domain.to_ascii_lowercase();
                 &owned
             };
-            if let Some(i) = self.index.domain(lower) {
-                return Some(&self.domains[i].1);
+            host = Some(lower);
+            if let Some(rule) = self.domains.find(lower) {
+                return Some(Hit::Domain(rule, RuleSource::Custom));
             }
-            let regex = if let Some(set) = &self.index.regexes {
-                REGEX_MATCHES.with(|scratch| {
-                    let mut matches = scratch.borrow_mut();
-                    if matches.capacity() < set.pattern_len() {
-                        *matches = regex_automata::PatternSet::new(set.pattern_len());
-                    }
-                    matches.clear();
-                    set.which_overlapping_matches(&regex_automata::Input::new(lower), &mut matches);
-                    matches.iter().map(|id| id.as_usize()).min()
-                })
-            } else {
-                self.domain_regexes
-                    .iter()
-                    .position(|(re, _, _)| re.is_match(lower))
-            };
-            if let Some(i) = regex {
-                return Some(&self.domain_regexes[i].1);
+            if let Some(i) = self
+                .regex_index
+                .as_ref()
+                .and_then(|index| index.find(lower))
+            {
+                let (pattern, ob) = &self.domain_regexes[i];
+                return Some(Hit::Regex(pattern, ob));
             }
         }
         if let Some(i) = input.ip.and_then(|ip| self.index.cidr(ip)) {
-            return Some(&self.cidrs[i].1);
+            let (net, ob) = &self.cidrs[i];
+            return Some(Hit::Cidr(net, ob));
         }
-        input
-            .country
-            .and_then(|country| self.match_country(country))
+        if let Some(rule) = host.and_then(|domain| self.cloud.find(domain)) {
+            return Some(Hit::Domain(rule, RuleSource::Cloud));
+        }
+        self.country_hit(input.country?)
     }
+
     pub fn match_country(&self, country: &str) -> Option<&str> {
-        let mut bytes = [0u8; 2];
-        let owned;
-        let country = if country.len() == 2 {
+        self.country_hit(country).map(|hit| hit.outbound())
+    }
+
+    fn country_hit(&self, country: &str) -> Option<Hit<'_>> {
+        let (code, ob) = if country.len() == 2 {
+            let mut bytes = [0u8; 2];
             bytes.copy_from_slice(country.as_bytes());
             bytes.make_ascii_uppercase();
-            std::str::from_utf8(&bytes).expect("ASCII case preserves UTF-8")
+            let code = std::str::from_utf8(&bytes).expect("ASCII case preserves UTF-8");
+            &self.geoip[*self.index.countries.get(code)?]
         } else {
-            owned = country.to_ascii_uppercase();
-            &owned
+            self.geoip
+                .iter()
+                .find(|(code, _)| code.eq_ignore_ascii_case(country))?
         };
-        self.index
-            .countries
-            .get(country)
-            .map(|i| self.geoip[*i].1.as_str())
+        Some(Hit::GeoIp(code, ob))
     }
 
     pub fn match_route_explain(&self, input: &MatchInput<'_>) -> RuleMatchExplain {
-        match self.mode {
-            Mode::Off => RuleMatchExplain {
-                outbound: "DIRECT".into(),
-                kind: "off".into(),
-                rule: Some("mode: off".into()),
-            },
-            Mode::Global => {
-                self.match_explicit_explain(input)
-                    .unwrap_or_else(|| RuleMatchExplain {
-                        outbound: "TUNNEL".into(),
-                        kind: "global".into(),
-                        rule: Some("mode: global".into()),
-                    })
-            }
-            Mode::Rule => self
-                .match_explicit_explain(input)
-                .unwrap_or_else(|| RuleMatchExplain {
-                    outbound: self.default_outbound.clone(),
-                    kind: "default".into(),
-                    rule: Some(format!("default_outbound: {}", self.default_outbound)),
-                }),
+        if let Some(hit) = self.match_explicit(input) {
+            return hit.explain();
+        }
+        let (kind, rule) = match self.mode {
+            Mode::Off => ("off", "mode: off".into()),
+            Mode::Global => ("global", "mode: global".into()),
+            Mode::Rule => (
+                "default",
+                format!("default_outbound: {}", self.default_outbound),
+            ),
+        };
+        RuleMatchExplain {
+            source: RuleSource::Default,
+            outbound: self.fallback().into(),
+            kind: kind.into(),
+            rule: Some(rule),
         }
     }
-
-    /// First matching domain / regex / CIDR / GeoIP — no Mode default.
-    fn match_explicit_explain(&self, input: &MatchInput<'_>) -> Option<RuleMatchExplain> {
-        // Legacy order: domain → domain-regex → CIDR → GeoIP → default.
-        if let Some(domain) = input.domain {
-            let d = domain.to_ascii_lowercase();
-            for (suffix, ob) in &self.domains {
-                if domain_matches(&d, suffix) {
-                    return Some(RuleMatchExplain {
-                        outbound: ob.clone(),
-                        kind: "domain".into(),
-                        rule: Some(format!("domain: {suffix}")),
-                    });
-                }
-            }
-            for (re, ob, pattern) in &self.domain_regexes {
-                if re.is_match(&d) {
-                    return Some(RuleMatchExplain {
-                        outbound: ob.clone(),
-                        kind: "domain-regex".into(),
-                        rule: Some(format!("domain-regex: {pattern}")),
-                    });
-                }
-            }
-        }
-
-        if let Some(ip) = input.ip {
-            for (net, ob) in &self.cidrs {
-                if net.contains(&ip) {
-                    return Some(RuleMatchExplain {
-                        outbound: ob.clone(),
-                        kind: "ip-cidr".into(),
-                        rule: Some(format!("ip-cidr: {net}")),
-                    });
-                }
-            }
-        }
-
-        if let Some(cc) = input.country {
-            let cc = cc.to_ascii_uppercase();
-            for (code, ob) in &self.geoip {
-                if *code == cc {
-                    return Some(RuleMatchExplain {
-                        outbound: ob.clone(),
-                        kind: "geoip".into(),
-                        rule: Some(format!("geoip: {code}")),
-                    });
-                }
-            }
-        }
-
-        None
-    }
-}
-
-fn domain_matches(host: &str, rule: &str) -> bool {
-    host == rule || host.ends_with(&format!(".{rule}"))
 }
 
 #[cfg(test)]
@@ -466,6 +516,7 @@ mod tests {
 
     fn engine() -> RuleEngine {
         let cfg = Config {
+            sync_cloud: true,
             mode: Mode::Rule,
             default_outbound: Some("DIRECT".into()),
             outbounds: vec![

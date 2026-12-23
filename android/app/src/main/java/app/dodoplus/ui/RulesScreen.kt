@@ -3,6 +3,8 @@ package app.dodoplus.ui
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +20,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -25,7 +29,6 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.dodoplus.data.*
-import app.dodoplus.ffi.MobileRuleItem
 import app.dodoplus.ui.theme.Tokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -72,10 +75,11 @@ private fun RuleList(repo: DodoVpnRepository, rules: RulesUiState, list: LazyLis
     val t = LocalLanguage.current
     var search by rememberSaveable { mutableStateOf("") }
     var applied by remember { mutableStateOf<Pair<Preset, String>?>(null) }
-    val matches = remember(search, rules.items) {
-        rules.items.withIndex().filter { (_, r) -> "${r.kind} ${r.payload} ${r.policy}".contains(search.trim(), true) }
-    }
+    var source by rememberSaveable { mutableStateOf<RuleSource?>(null) }
+    val matches = remember(search, rules) { rules.effectiveRules(search) }
+    val visible = remember(matches, source) { matches.filter { source == null || it.source == source } }
     LazyColumn(state = list, verticalArrangement = gap, contentPadding = PaddingValues(top = 16.dp, bottom = 88.dp)) {
+        item { CloudPanel(rules) { enabled -> submit { repo.setSyncCloud(enabled) } } }
         item {
             Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = gap) {
                 Preset.entries.forEach { preset ->
@@ -99,37 +103,103 @@ private fun RuleList(repo: DodoVpnRepository, rules: RulesUiState, list: LazyLis
             }
         }
         item { Search(search, t("搜索域名、IP-CIDR 或 GEOIP 规则", "Search domains, IP-CIDR or GEOIP")) { search = it } }
-        item { Text(t("自定义与生效规则", "Routing rules") + " · ${matches.size}", style = mono, color = colors.onSurfaceVariant) }
-        items(matches) { (originalIndex, rule) ->
-            RuleRow(rule) { submit { repo.deleteRule(originalIndex) } }
+        item {
+            val custom = matches.count { it.source == RuleSource.Custom }
+            val cloud = matches.size - custom
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
+                horizontalArrangement = tight) {
+                SourcePill(t("全部生效", "All") + " (${matches.size})", source == null) { source = null }
+                SourcePill(t("自定义", "Custom") + " ($custom)", source == RuleSource.Custom) {
+                    source = RuleSource.Custom
+                }
+                SourcePill(t("云端下发 ($cloud · 只读)", "Cloud ($cloud · Read-only)"),
+                    source == RuleSource.Cloud, cloud = true) { source = RuleSource.Cloud }
+            }
+        }
+        if (visible.isEmpty()) item {
+            Caption(if (source == RuleSource.Cloud && !rules.syncCloud)
+                t("已关闭云端配置继承", "Cloud sync is off")
+            else t("暂无匹配规则", "No matching rules"))
+        }
+        items(visible) { entry ->
+            RuleRow(entry) { index -> submit { repo.deleteRule(index) } }
+        }
+        item {
+            Caption(t("匹配优先级：本地自定义域名/IP 规则 > 云端共享域名规则 > GEOIP / MATCH 兜底",
+                "Priority · Local domain/IP rules > shared cloud domains > GEOIP / MATCH fallback"))
         }
     }
 }
 
 @Composable
-private fun RuleRow(rule: MobileRuleItem, delete: () -> Unit) {
+private fun CloudPanel(rules: RulesUiState, toggle: (Boolean) -> Unit) {
     val t = LocalLanguage.current
-    Panel(padding = 0.dp) {
-        Row(Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 2.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            BoxWithConstraints(Modifier.weight(1f)) {
-                val kind: @Composable () -> Unit = {
-                    Text(rule.kind, Modifier.background(colors.surfaceContainer, RoundedCornerShape(4.dp))
-                        .padding(horizontal = 6.dp, vertical = 3.dp), style = mono.copy(fontSize = 11.sp))
-                }
-                val payload: @Composable () -> Unit = {
-                    Text(rule.payload, style = monoBody, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                }
-                if (maxWidth < 195.dp) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    kind()
-                    payload()
-                } else Row(horizontalArrangement = tight, verticalAlignment = Alignment.CenterVertically) {
-                    kind()
-                    payload()
+    val title = t("继承云端配置", "Sync cloud rules")
+    Panel(spacing = 8.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = tight) {
+            Box(Modifier.size(36.dp).background(colors.surfaceContainer, fieldShape), contentAlignment = Alignment.Center) {
+                Glyph(Mark.Cloud, colors.primary)
+            }
+            FlowRow(Modifier.weight(1f), horizontalArrangement = tight, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, style = type.titleMedium)
+                when {
+                    !rules.syncCloud -> Badge(t("已关闭", "Off"), colors.outline, dot = false)
+                    rules.cloudAuthenticated -> Badge(t("已认证同步", "Synced"))
+                    else -> Badge(t("待认证拉取", "Await auth"), colors.tertiary)
                 }
             }
-            PolicyBadge(rule.policy)
-            ActionIcon(Mark.Trash, t("删除规则", "Delete rule"), delete)
+            Switch(rules.syncCloud, toggle, Modifier.heightIn(min = 48.dp).semantics { contentDescription = title })
+        }
+        Caption(t("从当前已认证端点拉取共享域名规则，支持服务端动态下发更新",
+            "Fetch shared domain rules from the authenticated endpoint and receive live updates."))
+        Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, fieldShape).padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val endpoint = rules.cloudEndpoint?.takeIf { it.isNotBlank() } ?: "—"
+            val count = rules.cloudItems.size
+            val detail = if (rules.cloudConnected) t("云端 $count 条", "Cloud $count") + " · rev #${rules.cloudRevision}"
+                else t("待连接", "Awaiting connection")
+            Text(t("端点", "Endpoint") + " $endpoint · $detail", style = mono, color = colors.onSurfaceVariant)
+            Text("sync-cloud: ${rules.syncCloud}", Modifier.background(colors.surfaceContainer, RoundedCornerShape(4.dp))
+                .padding(horizontal = 6.dp, vertical = 3.dp), style = mono, color = colors.onPrimaryContainer)
+        }
+    }
+}
+
+@Composable
+private fun SourcePill(label: String, selected: Boolean, cloud: Boolean = false, select: () -> Unit) {
+    val fg = if (selected) colors.onPrimary else colors.onSurfaceVariant
+    Row(Modifier.heightIn(min = 48.dp).clip(CircleShape)
+        .background(if (selected) colors.primary else colors.surface)
+        .border(1.dp, if (selected) colors.primary else colors.outlineVariant, CircleShape)
+        .selectable(selected, role = Role.Tab, onClick = select).padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (cloud) Glyph(Mark.Cloud, fg, 16.dp)
+        Text(label, style = type.labelMedium, color = fg)
+    }
+}
+
+@Composable
+private fun RuleRow(entry: RuleEntry, delete: (Int) -> Unit) {
+    val t = LocalLanguage.current
+    val rule = entry.rule
+    val index = entry.customIndex
+    Panel(fill = if (index == null) colors.surfaceContainerLow else colors.surface, padding = 12.dp, spacing = 6.dp) {
+        FlowRow(horizontalArrangement = tight, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(rule.kind, Modifier.background(colors.surfaceContainer, RoundedCornerShape(4.dp))
+                .padding(horizontal = 6.dp, vertical = 3.dp), style = mono.copy(fontSize = 11.sp))
+            Text(rule.payload, style = monoBody, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = tight) {
+            FlowRow(Modifier.weight(1f), horizontalArrangement = tight) {
+                RuleSourceBadge(entry.source)
+                PolicyBadge(rule.policy)
+            }
+            if (index != null) {
+                ActionIcon(Mark.Trash, t("删除规则", "Delete rule") + " ${rule.payload}") { delete(index) }
+            } else {
+                Glyph(Mark.Lock, colors.onSurfaceVariant, 16.dp)
+                Caption(t("只读", "Read-only"))
+            }
         }
     }
 }
@@ -141,6 +211,8 @@ private fun RuleEditor(repo: DodoVpnRepository, source: String, close: () -> Uni
     var text by remember { mutableStateOf(source) }
     val lines = remember(text) { (1..(text.count { it == '\n' } + 1)).joinToString("\n") }
     Sheet(t("YAML 源码编辑", "Edit YAML"), close) {
+        Caption(t("sync-cloud: true 开启继承，false 关闭。省略时默认开启。云端规则只读。",
+            "Set sync-cloud to true (default) or false. Shared rules are read-only."))
         BoxWithConstraints(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, fieldShape)
             .heightIn(max = 360.dp).verticalScroll(rememberScrollState()).padding(12.dp)) {
             val width = maxWidth

@@ -10,6 +10,7 @@ pub mod capacity;
 pub mod capsule;
 pub mod clash_compat;
 pub mod classify;
+pub mod cloud_rules;
 pub mod config;
 pub mod dns_ident;
 pub mod dns_route;
@@ -47,15 +48,22 @@ pub use camouflage::{
     CamouflageStrategy, ChromeQuicV1Camouflage, FingerprintSummary, HttpLookalikeCamouflage,
     NoOpCamouflage, SniHintCamouflage, from_env as camouflage_from_env, parse as camouflage_parse,
 };
-pub use clash_compat::{config_from_clash_yaml, config_to_clash_rules, parse_config_yaml};
+pub use clash_compat::{
+    config_from_clash_yaml, config_to_clash_rules, config_to_clash_yaml, parse_config_yaml,
+};
 pub use classify::{
     ClassifyExplain, Delivery, classify, classify_explain, classify_geo, classify_geo_explain,
     ipv4_l3_dest,
 };
+pub use cloud_rules::{
+    CloudDomainRule, CloudRuleKind, CloudRulesError, CloudRulesFile, CloudRulesWireSnapshot,
+    MAX_CLOUD_RULES, MAX_CLOUD_WIRE_BYTES, RuleSource,
+};
 pub use config::{Config, ConfigError, DnsConfig, DnsUpstream, Mode, Outbound, OutboundKind};
 pub use dns_ident::DnsIdent;
 pub use dns_route::{
-    DnsRoute, likely_cn_domain, normalize_dns_server, resolve_dns_route, resolve_dns_route_with,
+    DnsRoute, explain_domain_match, likely_cn_domain, normalize_dns_server, resolve_dns_route,
+    resolve_dns_route_with,
 };
 pub use egress::{EgressPolicy, ServerEgressSpec};
 pub use fd_pressure::{FdSnapshot, process_fd_snapshot, prometheus_fd_metrics};

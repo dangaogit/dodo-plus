@@ -349,6 +349,7 @@ pub async fn handle_session_with_preauth(
                 capabilities
                     .features
                     .push(dodo_transport::PATH_PROBE_FEATURE.into());
+                capabilities.features.push(dodo_transport::CLOUD_RULES_FEATURE.into());
                 capabilities.features.push("tcp_connect".into());
                 if mode == DatapathMode::Udp {
                     capabilities.features.push("udp_datagram".into());
@@ -451,6 +452,7 @@ pub async fn handle_session_with_preauth(
     let local_streams = std::sync::Arc::new(tokio::sync::Semaphore::new(
         runtime.limits.capabilities.max_bidi_streams as usize,
     ));
+    let cloud_slot = Arc::new(tokio::sync::Semaphore::new(1));
     let udp_lane = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     loop {
         let accepted = tokio::select! {
@@ -467,6 +469,39 @@ pub async fn handle_session_with_preauth(
                     } else if let Ok((mut reply, _request)) = pending.respond(200, None).await {
                         let _ = reply.finish();
                     }
+                    continue;
+                }
+                if kind == StreamKind::CloudRules {
+                    // A bare dev PING and an attached data member never own a registration.
+                    if member.is_some() || _registration.is_none() {
+                        let _ = pending.respond(403, None).await;
+                        continue;
+                    }
+                    let Ok(permit) = cloud_slot.clone().try_acquire_owned() else {
+                        let _ = pending.respond(429, None).await;
+                        continue;
+                    };
+                    let mut rx = runtime.cloud_rules.subscribe();
+                    let owner = conn.clone();
+                    streams.spawn(async move {
+                        let _permit = permit;
+                        let Ok((mut send, _request)) = pending.respond(200, None).await else {
+                            return;
+                        };
+                        loop {
+                            let snapshot = rx.borrow_and_update().clone();
+                            let Ok(frame) = snapshot.encode_frame() else {
+                                return;
+                            };
+                            if send.write_all(&frame).await.is_err() {
+                                return;
+                            }
+                            tokio::select! {
+                                changed = rx.changed() => if changed.is_err() { return },
+                                _ = owner.closed() => return,
+                            }
+                        }
+                    });
                     continue;
                 }
                 if kind == StreamKind::UdpLane {
@@ -921,6 +956,11 @@ mod tests {
         for proto in [Proto::H3, Proto::Quic] {
             let c = test_session(proto, DatapathMode::Echo, addr).await;
             ping(&c, "dual-protocol").await;
+            if c.protocol() == "h3" {
+                // The loopback dev server accepts IP streams after PING only.
+                let error = c.open_stream(StreamKind::CloudRules).await.unwrap_err();
+                assert!(error.to_string().contains("403"), "{error}");
+            }
             c.close(0u32.into(), b"done");
         }
     }

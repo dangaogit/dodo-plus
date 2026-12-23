@@ -95,7 +95,7 @@ pub fn classify(cfg: &Config, engine: &RuleEngine, input: &ClassifyInput<'_>) ->
     fast_delivery(
         cfg,
         engine,
-        engine.route_fast(&MatchInput {
+        engine.match_fast(&MatchInput {
             ip: Some(input.dest),
             domain: input.domain,
             country: input.country,
@@ -107,17 +107,16 @@ pub fn classify(cfg: &Config, engine: &RuleEngine, input: &ClassifyInput<'_>) ->
 fn fast_delivery(
     cfg: &Config,
     engine: &RuleEngine,
-    outbound: &str,
+    explicit: Option<&str>,
     domain: Option<&str>,
 ) -> Delivery {
-    if engine.mode() == Mode::Rule
-        && engine.has_geoip_outbound("CN", "DIRECT")
-        && outbound.eq_ignore_ascii_case(engine.default_outbound())
-        && domain.is_some_and(crate::dns_route::likely_cn_domain)
-        && !outbound.eq_ignore_ascii_case("REJECT")
-    {
-        return delivery_from_outbound(cfg, "DIRECT");
-    }
+    let outbound = explicit.unwrap_or_else(|| {
+        if domain.is_some_and(|d| crate::dns_route::use_cn_fallback(engine, d)) {
+            "DIRECT"
+        } else {
+            engine.fallback()
+        }
+    });
     delivery_from_outbound(cfg, outbound)
 }
 
@@ -141,15 +140,13 @@ pub fn classify_geo(
         domain,
         country: None,
     });
-    let outbound = explicit
-        .or_else(|| {
-            if !engine.has_geoip_rules() {
-                return None;
-            }
-            let code = geo?.country_code(dest)?;
-            engine.match_country(std::str::from_utf8(&code).ok()?)
-        })
-        .unwrap_or_else(|| engine.fallback());
+    let outbound = explicit.or_else(|| {
+        if !engine.has_geoip_rules() {
+            return None;
+        }
+        let code = geo?.country_code(dest)?;
+        engine.match_country(std::str::from_utf8(&code).ok()?)
+    });
     fast_delivery(cfg, engine, outbound, domain)
 }
 
@@ -160,6 +157,7 @@ pub struct ClassifyExplain {
     pub country: Option<String>,
     pub reserved: bool,
     pub reserved_why: Option<String>,
+    pub rule_source: crate::RuleSource,
     pub rule_kind: String,
     pub rule: Option<String>,
     pub likely_cn_override: bool,
@@ -202,6 +200,7 @@ pub fn classify_explain(
             country: input.country.map(str::to_ascii_uppercase),
             reserved: true,
             reserved_why: Some(why.into()),
+            rule_source: crate::RuleSource::Default,
             rule_kind: "reserved".into(),
             rule: Some(format!("reserved: {why}")),
             likely_cn_override: false,
@@ -213,18 +212,12 @@ pub fn classify_explain(
         country: input.country,
     });
     let mut outbound = hit.outbound;
-    let mut likely_cn_override = false;
-    // DNS identity can name a CN site whose A is foreign (polluted) or whose
-    // GeoIP country is missing. If rules want CN → DIRECT and no explicit
-    // domain/cidr matched (still on the default), keep the site off the tunnel.
-    if engine.mode() == Mode::Rule
-        && engine.has_geoip_outbound("CN", "DIRECT")
-        && outbound.eq_ignore_ascii_case(engine.default_outbound())
-        && input.domain.is_some_and(crate::dns_route::likely_cn_domain)
-        && !outbound.eq_ignore_ascii_case("REJECT")
-    {
+    let likely_cn_override = hit.source == crate::RuleSource::Default
+        && input
+            .domain
+            .is_some_and(|d| crate::dns_route::use_cn_fallback(engine, d));
+    if likely_cn_override {
         outbound = "DIRECT".into();
-        likely_cn_override = true;
     }
     ClassifyExplain {
         delivery: delivery_from_outbound(cfg, &outbound),
@@ -232,6 +225,7 @@ pub fn classify_explain(
         country: input.country.map(str::to_ascii_uppercase),
         reserved: false,
         reserved_why: None,
+        rule_source: hit.source,
         rule_kind: if likely_cn_override {
             "likely_cn".into()
         } else {

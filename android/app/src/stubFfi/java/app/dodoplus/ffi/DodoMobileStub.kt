@@ -16,20 +16,35 @@ data class MobileCapacityPrefs(
     val connectionWindowMib: UInt?,
 )
 
+data class MobileCloudRulesSnapshot(
+    var syncCloud: Boolean,
+    var connected: Boolean,
+    var authenticated: Boolean,
+    var serverEndpoint: String?,
+    var revision: ULong,
+    var rules: List<MobileRuleItem>,
+) {
+    companion object
+}
+
 data class MobileDnsHit(
-    val name: String,
-    val suffix: String,
-    val ip: String,
-    val country: String?,
-    val outbound: String,
-    val viaTunnel: Boolean,
-    val upstream: String,
-    val via: String,
-    val hits: UInt,
-    val lastUnix: ULong,
-    val pinnedSuffix: String?,
-    val pinnedOutbound: String?,
-)
+    var name: String,
+    var suffix: String,
+    var ip: String,
+    var country: String?,
+    var outbound: String,
+    var viaTunnel: Boolean,
+    var upstream: String,
+    var via: String,
+    var hits: UInt,
+    var lastUnix: ULong,
+    var pinnedSuffix: String?,
+    var pinnedOutbound: String?,
+    var ruleSource: String?,
+    var matchedRule: String?,
+) {
+    companion object
+}
 
 data class MobileDnsLogSnapshot(
     val entries: List<MobileDnsHit>,
@@ -59,19 +74,22 @@ data class MobileNetworkUpdate(
 )
 
 data class MobilePathTrace(
-    val target: String,
-    val kind: String,
-    val delivery: String,
-    val outbound: String,
-    val ip: String?,
-    val country: String?,
-    val ruleKind: String?,
-    val rule: String?,
-    val dnsVia: String?,
-    val dnsViaTunnel: Boolean?,
-    val elapsedMs: ULong,
-    val error: String?,
-)
+    var target: String,
+    var kind: String,
+    var delivery: String,
+    var outbound: String,
+    var ip: String?,
+    var country: String?,
+    var ruleKind: String?,
+    var rule: String?,
+    var ruleSource: String?,
+    var dnsVia: String?,
+    var dnsViaTunnel: Boolean?,
+    var elapsedMs: ULong,
+    var error: String?,
+) {
+    companion object
+}
 
 data class MobileProbeResult(
     val target: String,
@@ -124,6 +142,7 @@ interface MobileEngineInterface {
     fun disconnect(): MobileStatusSnapshot
     fun exportDiagnosticBundle(extraUiLogs: List<String>): String
     fun getCapacityPrefs(): MobileCapacityPrefs
+    fun getCloudRules(): MobileCloudRulesSnapshot
     fun getDnsLog(): MobileDnsLogSnapshot
     fun getRules(): List<MobileRuleItem>
     fun getRulesYaml(): String
@@ -136,12 +155,15 @@ interface MobileEngineInterface {
     fun resolveDns(host: String): MobileProbeResult
     fun setCredentials(username: String, password: String)
     fun setRoutingMode(mode: MobileRoutingMode): MobileStatusSnapshot
+    fun setSyncCloud(enabled: Boolean): MobileCloudRulesSnapshot
     fun shutdown()
     fun tracePath(target: String): MobilePathTrace
     fun tunnelPing(target: String): MobileProbeResult
     fun updateCapacityPrefs(prefs: MobileCapacityPrefs)
     fun updateTransportPrefs(mode: MobileTransportMode, tcpChannels: UInt?)
     fun validateProfileYaml(yaml: String): String
+
+    companion object
 }
 
 interface MobileSocketProtector {

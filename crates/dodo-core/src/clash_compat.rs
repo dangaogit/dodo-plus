@@ -8,23 +8,31 @@ use crate::rule::RuleSpec;
 
 /// Parse either native structured rules YAML or Clash-style `rules:` CSV lines.
 pub fn parse_config_yaml(s: &str) -> Result<Config, ConfigError> {
-    if looks_like_clash_rules(s) {
-        Ok(config_from_clash_yaml(s)?)
+    let doc: serde_yaml::Value = serde_yaml::from_str(s)?;
+    if doc
+        .get("rules")
+        .and_then(|r| r.as_sequence())
+        .is_some_and(|rows| rows.iter().any(|row| row.is_string()))
+    {
+        from_clash_document(doc)
     } else {
-        Config::from_yaml_str(s)
+        Ok(serde_yaml::from_value(doc)?)
     }
 }
 
-fn looks_like_clash_rules(s: &str) -> bool {
-    s.lines().any(|line| {
-        let t = line.trim();
-        t.starts_with("- DOMAIN")
-            || t.starts_with("- IP-CIDR")
-            || t.starts_with("- GEOIP")
-            || t.starts_with("- MATCH")
-            || t.starts_with("- DOMAIN-SUFFIX")
-            || t.starts_with("- DOMAIN-KEYWORD")
-    })
+#[derive(serde::Deserialize)]
+struct SyncSetting {
+    #[serde(
+        default = "crate::config::default_sync_cloud",
+        rename = "sync-cloud",
+        alias = "sync_cloud"
+    )]
+    enabled: bool,
+}
+
+/// Read only the shared top-level setting, even for an unfinished editor draft.
+pub fn parse_sync_cloud_yaml(s: &str) -> Result<bool, ConfigError> {
+    Ok(serde_yaml::from_str::<Option<SyncSetting>>(s)?.is_none_or(|setting| setting.enabled))
 }
 
 fn default_outbounds() -> Vec<Outbound> {
@@ -75,40 +83,27 @@ fn map_policy(raw: &str) -> String {
 
 /// Build a [`Config`] from Clash-ish YAML (only `mode` / `rules` list matter).
 pub fn config_from_clash_yaml(s: &str) -> Result<Config, ConfigError> {
-    let mut mode = Mode::Rule;
+    from_clash_document(serde_yaml::from_str(s)?)
+}
+
+fn from_clash_document(doc: serde_yaml::Value) -> Result<Config, ConfigError> {
+    #[derive(serde::Deserialize)]
+    struct Clash {
+        #[serde(default)]
+        mode: String,
+        #[serde(flatten)]
+        sync: SyncSetting,
+        rules: Option<Vec<String>>,
+    }
+    let clash: Clash = serde_yaml::from_value(doc)?;
+    let mode = match clash.mode.trim().to_ascii_lowercase().as_str() {
+        "global" => Mode::Global,
+        "off" | "direct" => Mode::Off,
+        _ => Mode::Rule,
+    };
     let mut default_outbound = Some("DIRECT".into());
     let mut rules: Vec<RuleSpec> = Vec::new();
-    let mut in_rules = false;
-
-    for line in s.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !in_rules {
-            if let Some(rest) = trimmed.strip_prefix("mode:") {
-                let m = rest.trim().to_ascii_lowercase();
-                mode = match m.as_str() {
-                    "global" => Mode::Global,
-                    "off" | "direct" => Mode::Off,
-                    _ => Mode::Rule,
-                };
-                continue;
-            }
-            if trimmed == "rules:" || trimmed.starts_with("rules:") {
-                in_rules = true;
-                continue;
-            }
-            continue;
-        }
-        if !trimmed.starts_with('-') {
-            // next top-level key
-            if trimmed.contains(':') && !trimmed.starts_with('-') {
-                in_rules = false;
-            }
-            continue;
-        }
-        let body = trimmed.trim_start_matches('-').trim();
+    for body in clash.rules.unwrap_or_default() {
         let parts: Vec<&str> = body.splitn(3, ',').map(|p| p.trim()).collect();
         if parts.is_empty() {
             continue;
@@ -123,16 +118,19 @@ pub fn config_from_clash_yaml(s: &str) -> Result<Config, ConfigError> {
                 if parts.len() < 3 {
                     continue;
                 }
-                rules.push(RuleSpec::Domain {
-                    domain: parts[1].to_string(),
-                    outbound: map_policy(policy_token(parts[2])),
+                let domain = parts[1].to_string();
+                let outbound = map_policy(policy_token(parts[2]));
+                rules.push(if kind == "DOMAIN" {
+                    RuleSpec::DomainExact { domain, outbound }
+                } else {
+                    RuleSpec::Domain { domain, outbound }
                 });
             }
             "DOMAIN-KEYWORD" => {
                 if parts.len() < 3 {
                     continue;
                 }
-                let kw = regex::escape(parts[1]);
+                let kw = regex::escape(&parts[1].to_ascii_lowercase());
                 rules.push(RuleSpec::DomainRegex {
                     pattern: format!(".*{kw}.*"),
                     outbound: map_policy(policy_token(parts[2])),
@@ -161,6 +159,7 @@ pub fn config_from_clash_yaml(s: &str) -> Result<Config, ConfigError> {
     }
 
     Ok(Config {
+        sync_cloud: clash.sync.enabled,
         mode,
         default_outbound,
         outbounds: default_outbounds(),
@@ -174,6 +173,9 @@ pub fn config_to_clash_rules(cfg: &Config) -> Vec<String> {
     let mut out = Vec::new();
     for r in &cfg.rules {
         let line = match r {
+            RuleSpec::DomainExact { domain, outbound } => {
+                format!("DOMAIN,{},{}", domain, policy_for_ui(outbound))
+            }
             RuleSpec::Domain { domain, outbound } => {
                 format!("DOMAIN-SUFFIX,{},{}", domain, policy_for_ui(outbound))
             }
@@ -199,6 +201,25 @@ pub fn config_to_clash_rules(cfg: &Config) -> Vec<String> {
         out.push(format!("MATCH,{}", policy_for_ui(def)));
     }
     out
+}
+
+pub fn config_to_clash_yaml(cfg: &Config) -> String {
+    let mode = match cfg.mode {
+        Mode::Rule => "rule",
+        Mode::Global => "global",
+        Mode::Off => "off",
+    };
+    let mut yaml = format!("mode: {mode}\nsync-cloud: {}\nrules:", cfg.sync_cloud);
+    let lines = config_to_clash_rules(cfg);
+    if lines.is_empty() {
+        yaml.push_str(" []");
+    }
+    for line in lines {
+        yaml.push_str("\n  - ");
+        yaml.push_str(&line);
+    }
+    yaml.push('\n');
+    yaml
 }
 
 fn policy_for_ui(outbound: &str) -> &'static str {

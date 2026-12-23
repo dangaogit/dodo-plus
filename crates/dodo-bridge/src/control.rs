@@ -58,6 +58,10 @@ pub enum ControlRequest {
     ReloadConfig,
     /// Export current rules document as YAML text.
     GetConfigYaml,
+    GetCloudRules,
+    SetSyncCloud {
+        enabled: bool,
+    },
     /// Resolve A: `system=true` → OS getaddrinfo; else local `--dns-stub` (may be fake-ip).
     ResolveDns {
         name: String,
@@ -178,6 +182,16 @@ pub enum ControlResponse {
     /// Reply to `get_config_yaml`.
     ConfigYaml {
         yaml: String,
+    },
+    CloudRules {
+        sync_cloud: bool,
+        connected: bool,
+        authenticated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
+        revision: u64,
+        #[serde(default)]
+        rules: Vec<CloudRuleInfo>,
     },
     /// Reply to `resolve_dns`.
     DnsResult {
@@ -301,6 +315,8 @@ pub enum ControlResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule_kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<String>,
         #[serde(default)]
         likely_cn: bool,
@@ -408,8 +424,19 @@ pub struct DatapathHealth {
     pub main_queued: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudRuleInfo {
+    pub kind: String,
+    pub payload: String,
+    pub policy: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsLogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule: Option<String>,
     pub name: String,
     pub suffix: String,
     pub ip: String,

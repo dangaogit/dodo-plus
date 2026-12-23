@@ -1,5 +1,6 @@
 package app.dodoplus.data.core
 
+import app.dodoplus.data.clashYaml
 import app.dodoplus.data.emptyCapacity
 import app.dodoplus.ffi.*
 
@@ -13,7 +14,9 @@ class PreviewFakeMobileCoreClient(
         null, 0u, null, null, false, 0u, 0u, false, null, null, "preview", "{}",
     )
     private var capacity = emptyCapacity()
-    private var rules = "mode: rule\nrules:\n  - MATCH,Direct\n"
+    private var syncCloud = true
+    private val syncLine = Regex("""(?m)^sync[-_]cloud[ \t]*:([^\r\n]*)""")
+    private var rules = "mode: rule\nsync-cloud: true\nrules:\n  - MATCH,Direct\n"
     private fun unavailable(): Nothing = error("此版本尚未集成 dodo-mobile")
     override fun validateProfileYaml(yaml: String): String {
         require(!Regex("""mode\s*:\s*["']?files""").containsMatchIn(yaml)) { "请使用 tls.mode=inline" }
@@ -23,6 +26,9 @@ class PreviewFakeMobileCoreClient(
     override fun applyProfile(yaml: String, username: String?, password: String?) {
         status = status.copy(phase = MobileConnPhase.DISCONNECTED, serverEndpoint = validateProfileYaml(yaml),
             username = username, hasPassword = !password.isNullOrEmpty())
+        val embedded = yaml.lineSequence().dropWhile { it.trimEnd() != "rules:" }.drop(1)
+            .takeWhile { it.isBlank() || it.startsWith(" ") }.joinToString("\n").trimIndent()
+        applyRulesYaml(embedded.ifBlank { "mode: rule\nrules:\n  - MATCH,Direct\n" })
     }
     override fun setCredentials(username: String, password: String) {
         status = status.copy(username = username, hasPassword = password.isNotEmpty())
@@ -64,9 +70,29 @@ class PreviewFakeMobileCoreClient(
         .map { it.drop(2).split(",") }.filter { it.size >= 2 }
         .map { MobileRuleItem(it.first(), if (it.size == 2) "*" else it[1], it.last()) }.toList()
     override fun getRulesYaml() = rules
-    override fun applyRulesYaml(yaml: String) { rules = yaml }
+    override fun getCloudRules() = MobileCloudRulesSnapshot(
+        syncCloud, status.phase == MobileConnPhase.CONNECTED, false, status.serverEndpoint, 0u, emptyList(),
+    )
+    override fun setSyncCloud(enabled: Boolean): MobileCloudRulesSnapshot {
+        syncCloud = enabled
+        rules = syncLine.replace(rules, "sync-cloud: $enabled")
+        return getCloudRules()
+    }
+    override fun applyRulesYaml(yaml: String) {
+        val flags = syncLine.findAll(yaml).toList()
+        require(flags.size <= 1) { "Duplicate sync-cloud" }
+        val value = flags.singleOrNull()?.groupValues?.get(1)?.substringBefore('#')?.trim() ?: "true"
+        syncCloud = requireNotNull(value.toBooleanStrictOrNull()) { "sync-cloud must be true or false" }
+        rules = if (flags.isEmpty()) "sync-cloud: true\n$yaml" else syncLine.replace(yaml, "sync-cloud: $syncCloud")
+    }
     override fun applyRulesPreset(bypassDomestic: Boolean): String {
-        rules = "mode: rule\nrules:\n" + (if (bypassDomestic) "  - GEOIP,CN,Direct\n" else "") + "  - MATCH,Proxy\n"
+        val domains = if (bypassDomestic) listOf("bing.com", "github.com")
+            else listOf("netflix.com", "youtube.com", "google.com")
+        rules = clashYaml(status.routingMode, buildList {
+            domains.forEach { add(MobileRuleItem("DOMAIN-SUFFIX", it, "Proxy")) }
+            if (bypassDomestic) add(MobileRuleItem("GEOIP", "CN", "Direct"))
+            add(MobileRuleItem("MATCH", "*", "Proxy"))
+        }, syncCloud)
         return rules
     }
     override fun updateTransportPrefs(mode: MobileTransportMode, tcpChannels: UInt?) {

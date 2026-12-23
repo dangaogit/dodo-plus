@@ -169,6 +169,8 @@ tls:
 auth:
   require_session: true
   users_file: /etc/dodo-plus/users.yaml
+# Optional: cloud-shared domain routing rules (pulled post-auth; edit on disk and run `sudo dodo-server --profile /etc/dodo-plus/server.yaml --apply-cloud-rules` to validate & live-broadcast)
+# cloud_rules_file: /etc/dodo-plus/cloud-rules.yaml
 ```
 
 Open **`443/udp`** (and **`8443/tcp`** if `tls_tcp` is enabled) in both your cloud provider's security group and host firewall (`ufw` / `firewalld`). Full systemd, Docker Compose, and Linux kernel BBR details are in [`docs/deploy-server.md`](docs/deploy-server.md) and [`docs/production-server.md`](docs/production-server.md).

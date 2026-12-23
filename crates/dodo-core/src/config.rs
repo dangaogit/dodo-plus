@@ -58,8 +58,14 @@ pub struct DnsConfig {
     pub default: DnsUpstream,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(
+        default = "default_sync_cloud",
+        rename = "sync-cloud",
+        alias = "sync_cloud"
+    )]
+    pub sync_cloud: bool,
     pub mode: Mode,
     #[serde(default)]
     pub default_outbound: Option<String>,
@@ -79,10 +85,28 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
 }
 
+pub(crate) fn default_sync_cloud() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: Mode::default(),
+            sync_cloud: default_sync_cloud(),
+            default_outbound: None,
+            outbounds: Vec::new(),
+            rules: Vec::new(),
+            dns: DnsConfig::default(),
+        }
+    }
+}
+
 impl Config {
     pub fn example() -> Self {
         Self {
             mode: Mode::Rule,
+            sync_cloud: true,
             default_outbound: Some("TUNNEL".into()),
             outbounds: vec![
                 Outbound {

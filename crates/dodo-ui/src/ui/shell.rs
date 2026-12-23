@@ -72,6 +72,8 @@ fn header_left(model: &AppModel) -> View {
     let proto_s = model.protocol_label;
     let tun_s = model.tun_name;
     let rules_s = model.rules;
+    let sync = model.sync_cloud;
+    let cloud_rules = model.cloud_rules;
     let subtitle = dlabel(TypeRole::BodySm, roles::SECONDARY, move || {
         let loc = loc_s.get()?;
         let text = match tab_s.get()? {
@@ -85,11 +87,20 @@ fn header_left(model: &AppModel) -> View {
                 }
             }
             MainTab::Rules => {
-                let n = rules_s.get()?.len();
-                if loc == Locale::Zh {
-                    format!("活动规则：{n} · 按从上到下的顺序匹配请求")
+                let custom = rules_s.with(Vec::len)?;
+                let cloud = if sync.get()? {
+                    cloud_rules.with(Vec::len)?
                 } else {
-                    format!("Active rules: {n} · Evaluated top-to-bottom")
+                    0
+                };
+                let total = custom + cloud;
+                match (loc, cloud) {
+                    (Locale::Zh, 0) => format!("生效规则：{custom}（自定义）· 按优先级自上而下匹配"),
+                    (Locale::Zh, _) => {
+                        format!("生效规则：{total}（自定义 {custom} · 云端 {cloud}）· 按优先级自上而下匹配")
+                    }
+                    (Locale::En, 0) => format!("Effective rules: {custom} (Custom)"),
+                    (Locale::En, _) => format!("Effective rules: {total} (Custom {custom} · Cloud {cloud})"),
                 }
             }
             MainTab::Advanced => loc

@@ -1,17 +1,15 @@
 //! S3/S4 Routing Rules screen: visual rule table + composer and YAML editor + compile feedback.
 
-use crate::rules::{RuleKind, RulePolicy, UiRule};
+use crate::rules::{RuleKind, RulePolicy, RuleRow, RuleSourceFilter, visible_rules};
 use crate::state::{AppModel, RulesSubTab};
 use crate::ui::{
-    LayoutExt, ViewThemeExt, action_chip, card_patch, dlabel, hdivider, keyed_for, label,
-    label_ellipsis, localized_control, primary_action, px, roles, secondary_action,
-    seg_option_fill, seg_track_full, show, tlabel, tlabel_ellipsis, typeface,
+    LayoutExt, ViewThemeExt, action_chip, card_patch, dlabel, filter_track, hdivider, label, label_ellipsis,
+    localized_control, primary_action, px, roles, secondary_action, seg_option_fill, seg_track_full, show,
+    source_badge, tlabel, tlabel_ellipsis, typeface, virtual_rows, wrapping_row,
 };
 use oxiview::style::linear::TypeRole;
-use oxiview::style::{
-    Alignment, ContentAlignment, Edges, LayoutPatch, Length, Overflow, StylePatch,
-};
-use oxiview::{Select, SelectOption, TextArea, TextField, View, node};
+use oxiview::style::{Alignment, ContentAlignment, Edges, LayoutPatch, Length, Overflow, StylePatch};
+use oxiview::{Select, SelectOption, TextArea, TextField, Toggle, ToggleKind, View, node};
 
 mod oxi {
     oxiview::oxi_module!("src/ui/rules_screen.oxi", "theme.toml");
@@ -29,52 +27,224 @@ pub(crate) fn visual_branch(model: &AppModel) -> View {
         move || Ok(sub.get()? == RulesSubTab::Visual),
         move || {
             Ok(node()
-                .style_patch(StylePatch::layout(
-                    LayoutPatch::row(px(16.0))
-                        .width(Length::Percent(1.0))
-                        .align_items(Alignment::Start),
-                ))
+                .style_patch(StylePatch::layout(wrapping_row(16.0)))
                 .child(rules_table_col(&m))
                 .child(rules_composer_col(&m)))
         },
     )
 }
 
+fn cloud_card(model: &AppModel) -> View {
+    let loc = model.locale;
+    let sync = model.sync_cloud;
+    let auth = model.cloud_authenticated;
+    let server = model.cloud_server;
+    let revision = model.cloud_revision;
+    let cloud = model.cloud_rules;
+    let m = model.clone();
+    let toggle = Toggle::default();
+    let switch = toggle
+        .view(
+            "",
+            typeface(TypeRole::BodySm),
+            ToggleKind::Switch,
+            sync.get().unwrap_or(true),
+            move |enabled| m.set_sync_cloud(enabled),
+        )
+        .on_binding(move |id, sender| {
+            oxiview::effect(move || {
+                let enabled = sync.get()?;
+                let title = loc.get()?.pick("继承云端配置", "Inherit Cloud Rules");
+                let toggle = toggle.clone();
+                sender
+                    .update(id, move |tree| {
+                        toggle.set_checked(tree, ToggleKind::Switch, enabled)?;
+                        if let Some(mut semantics) = tree.semantics(id)?.cloned() {
+                            semantics.label = title.into();
+                            tree.set_semantics(id, Some(semantics))?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| oxiview::ReactiveError::User(e.to_string()))
+            })
+            .map_err(|e| oxiview::UiError::Reactive(e.to_string()))?;
+            Ok(())
+        });
+    let status = node()
+        .bind_theme_role(roles::NEUTRAL_BADGE, move || {
+            Ok(if sync.get()? && auth.get()? {
+                roles::OK_BADGE
+            } else {
+                roles::NEUTRAL_BADGE
+            })
+        })
+        .style_patch(StylePatch::layout(
+            LayoutPatch::row(px(0.0))
+                .height(px(22.0))
+                .align_items(Alignment::Center)
+                .padding(Edges::horizontal(px(6.0)))
+                .border_width(Edges::all(1.0)),
+        ))
+        .child(
+            dlabel(TypeRole::CaptionXs, roles::SECONDARY, move || {
+                let l = loc.get()?;
+                Ok(if !sync.get()? {
+                    l.pick("已关闭", "Off")
+                } else if auth.get()? {
+                    l.pick("● 已认证动态同步", "● Authenticated · Live")
+                } else {
+                    l.pick("○ 待连接认证后拉取", "○ Awaiting sign-in")
+                }
+                .into())
+            })
+            .bind_theme_role(roles::SECONDARY, move || {
+                Ok(if sync.get()? && auth.get()? {
+                    roles::OK_TEXT
+                } else {
+                    roles::SECONDARY
+                })
+            }),
+        );
+    let info = dlabel(TypeRole::BodySm, roles::SECONDARY, move || {
+        let l = loc.get()?;
+        if !sync.get()? {
+            return Ok(l
+                .pick(
+                    "云端继承已关闭，仅使用自定义规则。",
+                    "Cloud inheritance is off. Only custom rules apply.",
+                )
+                .into());
+        }
+        if !auth.get()? {
+            return Ok(l
+                .pick(
+                    "连接并通过认证后自动从端点拉取并监听动态下发",
+                    "After connection and authentication, rules and updates load automatically.",
+                )
+                .into());
+        }
+        let server = server.get()?.unwrap_or_else(|| "—".into());
+        let n = cloud.with(Vec::len)?;
+        let rev = revision.get()?;
+        Ok(format!(
+            "{server} · {} {n} · rev #{rev}",
+            l.pick("云端域名规则", "Cloud domain rules")
+        ))
+    });
+    let m = model.clone();
+    let labels = node()
+        .style_patch(StylePatch {
+            layout: LayoutPatch::row(px(8.0)).align_items(Alignment::Center).fill(),
+            cursor: Some(Some(oxiview::base::PointerCursor::Hand)),
+            ..Default::default()
+        })
+        .on_pointer(move |event, _, _| {
+            if event.kind == oxiview::input::PointerEventKind::Up {
+                m.set_sync_cloud(!sync.get().unwrap_or(true));
+            }
+        })
+        .child(tlabel(
+            loc,
+            "继承云端配置",
+            "Inherit Cloud Rules",
+            TypeRole::TitleSm,
+            roles::INK,
+        ))
+        .child(status)
+        .child(
+            node()
+                .theme_type(roles::INSET)
+                .style_patch(card_patch(0.0, 3.0))
+                .child(dlabel(TypeRole::CodeSm, roles::SECONDARY, move || {
+                    Ok(format!("sync-cloud: {}", sync.get()?))
+                })),
+        );
+    node()
+        .theme_type(roles::CARD)
+        .style_patch(card_patch(4.0, 12.0))
+        .child(
+            node()
+                .style_patch(StylePatch::layout(
+                    LayoutPatch::row(px(8.0)).align_items(Alignment::Center),
+                ))
+                .child(labels)
+                .child(switch),
+        )
+        .child(info)
+}
+
 fn rules_table_col(model: &AppModel) -> View {
     let loc = model.locale;
     let search_sig = model.rule_search;
     let rules_sig = model.rules;
+    let sync = model.sync_cloud;
+    let cloud = model.cloud_rules;
+    let source = model.rule_source_filter;
+    use RuleSourceFilter::{All, Cloud, Custom};
+    let filters = filter_track(
+        source,
+        [
+            (All, "全部", "All"),
+            (Custom, "自定义", "Custom"),
+            (Cloud, "云端只读", "Cloud read-only"),
+        ]
+        .map(|(value, zh, en)| {
+            let caption = dlabel(TypeRole::CaptionXs, roles::INK, move || {
+                let custom = rules_sig.with(Vec::len)?;
+                let shared = if sync.get()? { cloud.with(Vec::len)? } else { 0 };
+                let n = match value {
+                    All => custom + shared,
+                    Custom => custom,
+                    Cloud => shared,
+                };
+                Ok(format!("{} ({n})", loc.get()?.pick(zh, en)))
+            });
+            (
+                value,
+                en,
+                if value == Cloud {
+                    crate::ui::cloud_label(model.dark, caption)
+                } else {
+                    caption
+                },
+            )
+        }),
+    );
 
     let search = node()
         .style_patch(StylePatch::layout(
-            LayoutPatch::row(px(0.0)).height(px(34.0)).fixed(),
+            LayoutPatch::row(px(0.0)).height(px(32.0)).fill(),
         ))
         .child(localized_control(loc, move |l| {
             TextField::new("")
-                .with_placeholder(l.pick(
-                    "按域名、类型或策略搜索规则…",
-                    "Filter rules by domain, type, or policy…",
-                ))
+                .with_placeholder(l.pick("搜索域名、类型、来源或策略…", "Domain, type, source or policy…"))
                 .bound_view("Filter rules", typeface(TypeRole::BodyMd), search_sig)
         }));
 
     let header = node()
         .theme_type(roles::TABLE_HEADER)
         .style_patch(StylePatch::layout(
-            LayoutPatch::row(px(8.0))
+            LayoutPatch::row(px(4.0))
                 .height(px(32.0))
                 .align_items(Alignment::Center)
-                .padding(Edges::horizontal(px(12.0)))
+                .padding(Edges {
+                    right: px(24.0),
+                    ..Edges::horizontal(px(8.0))
+                })
                 .border_width(Edges::bottom(1.0))
                 .fixed(),
         ))
         .child(col_cell(
             tlabel_ellipsis(loc, "序号", "#", TypeRole::LabelSm, roles::SECONDARY),
-            36.0,
+            34.0,
+        ))
+        .child(col_cell(
+            tlabel_ellipsis(loc, "来源", "Source", TypeRole::LabelSm, roles::SECONDARY),
+            68.0,
         ))
         .child(col_cell(
             tlabel_ellipsis(loc, "规则类型", "Type", TypeRole::LabelSm, roles::SECONDARY),
-            124.0,
+            118.0,
         ))
         .child(
             node()
@@ -93,32 +263,27 @@ fn rules_table_col(model: &AppModel) -> View {
         )
         .child(col_cell(
             tlabel_ellipsis(loc, "策略", "Policy", TypeRole::LabelSm, roles::SECONDARY),
-            76.0,
+            72.0,
         ))
         .child(col_cell(
-            tlabel_ellipsis(loc, "删除", "Del", TypeRole::LabelSm, roles::SECONDARY),
-            44.0,
+            tlabel_ellipsis(loc, "操作", "Action", TypeRole::LabelSm, roles::SECONDARY),
+            48.0,
         ));
 
     let m_row = model.clone();
-    let rows = keyed_for(
+    let rows = virtual_rows(
+        "Routing rules",
+        12,
         move || {
-            let q = search_sig.get()?.trim().to_ascii_lowercase();
-            let list = rules_sig.get()?;
-            let filtered: Vec<(usize, UiRule)> = list
-                .into_iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    q.is_empty()
-                        || r.payload.to_ascii_lowercase().contains(&q)
-                        || r.kind.as_tag().to_ascii_lowercase().contains(&q)
-                        || r.policy.as_clash().to_ascii_lowercase().contains(&q)
-                })
-                .collect();
-            Ok(filtered)
+            Ok(visible_rules(
+                rules_sig.get()?,
+                cloud.get()?,
+                sync.get()?,
+                source.get()?,
+                &search_sig.get()?,
+            ))
         },
-        |(idx, r)| format!("{}:{}", idx, r.id),
-        move |(idx, r)| Ok(rule_row(&m_row, idx + 1, r)),
+        move |(idx, r)| rule_row(&m_row, idx + 1, r),
     );
 
     let table_card = node()
@@ -129,27 +294,31 @@ fn rules_table_col(model: &AppModel) -> View {
             ..Default::default()
         })
         .child(header)
-        .child(
-            node()
-                .style_patch(StylePatch::layout(LayoutPatch::column(px(0.0))))
-                .child(rows),
-        );
+        .child(rows);
 
     node()
         .style_patch(StylePatch::layout(
             LayoutPatch::column(px(12.0))
                 .flex_grow(8.0)
                 .flex_basis(px(0.0))
-                .min_width(px(0.0)),
+                .min_width(px(524.0)),
         ))
-        .child(search)
+        .child(cloud_card(model))
+        .child(
+            node()
+                .style_patch(StylePatch::layout(
+                    LayoutPatch::row(px(8.0)).align_items(Alignment::Center),
+                ))
+                .child(search)
+                .child(filters),
+        )
         .child(table_card)
 }
 
-fn rule_row(model: &AppModel, index: usize, rule: UiRule) -> View {
+fn rule_row(model: &AppModel, index: usize, rule: RuleRow) -> View {
     let loc = model.locale;
     let m_del = model.clone();
-    let id = rule.id.clone();
+    let source = rule.source();
 
     let (badge_role, txt_role, zh, en) = match rule.policy {
         RulePolicy::Proxy => (roles::ACCENT_BADGE, roles::INK, "代理", "Proxy"),
@@ -169,32 +338,41 @@ fn rule_row(model: &AppModel, index: usize, rule: UiRule) -> View {
         ))
         .child(tlabel(loc, zh, en, TypeRole::CaptionXs, txt_role));
 
-    let del_btn = action_chip(
-        format!("Delete rule {}", rule.payload),
-        label("×", TypeRole::LabelSm, roles::ERR_TEXT),
-        roles::CHIP_BTN,
-        24.0,
-        8.0,
-        move || m_del.delete_rule(&id),
-    );
+    let action = if let Some(id) = rule.local_id {
+        action_chip(
+            format!("Delete rule {}", rule.payload),
+            label("×", TypeRole::LabelSm, roles::ERR_TEXT),
+            roles::CHIP_BTN,
+            24.0,
+            8.0,
+            move || m_del.delete_rule(&id),
+        )
+    } else {
+        let mut style = crate::ui::typeface_single_line(TypeRole::CaptionXs);
+        style.tracking = -0.25;
+        oxiview::text("", style)
+            .theme_type(roles::MUTED)
+            .bind_text(move || Ok(loc.get()?.pick("只读", "Read-only").into()))
+    };
 
     node()
         .theme_type(roles::TABLE_ROW)
         .style_patch(StylePatch::layout(
-            LayoutPatch::row(px(8.0))
-                .height(px(34.0))
+            LayoutPatch::row(px(4.0))
+                .height(px(32.0))
                 .align_items(Alignment::Center)
-                .padding(Edges::horizontal(px(12.0)))
+                .padding(Edges::horizontal(px(8.0)))
                 .border_width(Edges::bottom(1.0))
                 .fixed(),
         ))
         .child(col_cell(
             label(&index.to_string(), TypeRole::TabularSm, roles::MUTED),
-            36.0,
+            34.0,
         ))
+        .child(col_cell(source_badge(model, source), 68.0))
         .child(col_cell(
-            label_ellipsis(rule.kind.as_tag(), TypeRole::CodeSm, roles::SECONDARY),
-            124.0,
+            label_ellipsis(&rule.kind, TypeRole::CodeSm, roles::SECONDARY),
+            118.0,
         ))
         .child(
             node()
@@ -205,8 +383,8 @@ fn rule_row(model: &AppModel, index: usize, rule: UiRule) -> View {
                 })
                 .child(label_ellipsis(&rule.payload, TypeRole::CodeSm, roles::INK)),
         )
-        .child(col_cell(policy_pill, 76.0))
-        .child(col_cell(del_btn, 44.0))
+        .child(col_cell(policy_pill, 72.0))
+        .child(col_cell(action, 48.0))
 }
 
 fn rules_composer_col(model: &AppModel) -> View {
@@ -317,8 +495,8 @@ fn rules_composer_col(model: &AppModel) -> View {
         .child(tlabel(loc, "Dodo 引擎建议", "Dodo Engine Note", TypeRole::LabelSm, roles::INK))
         .child(tlabel(
             loc,
-            "连上后 rule / global 都会把 IPv4 抓进 utun。规则按从上到下顺序匹配，先匹配具体域名，再 CIDR / GeoIP，最后 MATCH 兜底。",
-            "Connected rule/global modes capture IPv4 into utun. Evaluate specific domains first, then CIDR/GeoIP, then MATCH.",
+            "本地自定义域名/IP 规则 > 云端共享域名规则（sync-cloud: true） > 本地 GEOIP 与 MATCH 兜底。未完成会话认证前不会拉取云端规则。",
+            "Custom domain/IP rules > shared cloud domains (sync-cloud: true) > local GEOIP and MATCH fallbacks. Cloud rules load only after session authentication.",
             TypeRole::BodySm,
             roles::SECONDARY,
         ));
@@ -328,7 +506,7 @@ fn rules_composer_col(model: &AppModel) -> View {
             LayoutPatch::column(px(12.0))
                 .flex_grow(4.0)
                 .flex_basis(px(0.0))
-                .min_width(px(0.0)),
+                .min_width(px(264.0)),
         ))
         .child(form_card)
         .child(advice)
@@ -341,11 +519,7 @@ pub(crate) fn yaml_branch(model: &AppModel) -> View {
         move || Ok(sub.get()? == RulesSubTab::Yaml),
         move || {
             Ok(node()
-                .style_patch(StylePatch::layout(
-                    LayoutPatch::row(px(16.0))
-                        .width(Length::Percent(1.0))
-                        .align_items(Alignment::Start),
-                ))
+                .style_patch(StylePatch::layout(wrapping_row(16.0)))
                 .child(yaml_editor_col(&m))
                 .child(yaml_sidebar_col(&m)))
         },
@@ -447,7 +621,7 @@ fn yaml_editor_col(model: &AppModel) -> View {
                 .border_width(Edges::all(1.0))
                 .flex_grow(8.0)
                 .flex_basis(px(0.0))
-                .min_width(px(0.0)),
+                .min_width(px(524.0)),
             overflow: Some(Overflow::Clip),
             ..Default::default()
         })
@@ -519,8 +693,22 @@ fn yaml_sidebar_col(model: &AppModel) -> View {
         .child(fb_text);
 
     let tags = [
-        ("DOMAIN-SUFFIX", "匹配域名后缀（如 netflix.com）", "Domain suffix (e.g. netflix.com)"),
-        ("DOMAIN-KEYWORD", "关键词匹配（如 doubleclick）", "Keyword match (e.g. doubleclick)"),
+        (
+            "sync-cloud",
+            "true | false，默认 true，认证后拉取并动态同步云端域名规则",
+            "true | false, default true. Fetch and sync cloud domains after authentication.",
+        ),
+        ("DOMAIN", "精确域名匹配", "Exact domain match"),
+        (
+            "DOMAIN-SUFFIX",
+            "匹配域名后缀（如 netflix.com）",
+            "Domain suffix (e.g. netflix.com)",
+        ),
+        (
+            "DOMAIN-KEYWORD",
+            "关键词匹配（如 doubleclick）",
+            "Keyword match (e.g. doubleclick)",
+        ),
         ("IP-CIDR", "按子网路由", "Subnet routing (CIDR)"),
         ("GEOIP", "按国家/地区（如 CN、US）", "GeoIP country code (CN, US)"),
         ("MATCH", "默认兜底规则", "Fallback catch-all rule"),
@@ -530,7 +718,7 @@ fn yaml_sidebar_col(model: &AppModel) -> View {
     for (tag, zh, en) in tags {
         tag_col = tag_col.child(
             node()
-                .style_patch(StylePatch::layout(LayoutPatch::row(px(6.0))))
+                .style_patch(StylePatch::layout(LayoutPatch::column(px(2.0))))
                 .child(label(tag, TypeRole::CodeSm, roles::ACCENT_TEXT))
                 .child(tlabel(loc, zh, en, TypeRole::BodySm, roles::SECONDARY)),
         );
@@ -544,7 +732,7 @@ fn yaml_sidebar_col(model: &AppModel) -> View {
                 .border_width(Edges::all(1.0))
                 .flex_grow(4.0)
                 .flex_basis(px(0.0))
-                .min_width(px(0.0)),
+                .min_width(px(264.0)),
         ))
         .child(tlabel(loc, "代理编译状态", "Compiler Status", TypeRole::TitleSm, roles::INK))
         .child(fb_box)

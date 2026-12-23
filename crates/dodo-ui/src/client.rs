@@ -31,6 +31,10 @@ pub enum RequestTag {
     InitialProfile,
     InitialConfig,
     InitialPrefs,
+    InitialCloudRules,
+    PollCloudRules,
+    SetSyncCloud { enabled: bool },
+    ApplyYaml { yaml: String },
     PollStatus,
     PollDnsLog,
     Connect,
@@ -157,6 +161,19 @@ impl ClientBridge {
             sock_path: PathBuf::from(DEFAULT_CONTROL_SOCK),
             enabled: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording() -> (Self, mpsc::Receiver<WorkerCommand>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                tx,
+                enabled: true,
+                ..Self::offline()
+            },
+            rx,
+        )
     }
 
     pub fn is_live(&self) -> bool {

@@ -2,12 +2,13 @@
 
 use crate::client::{ClientBridge, PrefSaveKind, RequestTag, WorkerEvent};
 use crate::i18n::{Locale, format_bytes, format_speed};
+pub use crate::rules::{DnsOutboundFilter, RuleSourceFilter};
 use crate::rules::{
-    RuleKind, RulePolicy, UiRule, draft_bypass_domestic, draft_global_proxy,
-    remote_from_profile_yaml, rules_from_config_yaml, rules_to_clash_yaml,
-    username_from_profile_yaml,
+    RuleKind, RulePolicy, RuleSource, UiRule, draft_bypass_domestic, draft_global_proxy,
+    remote_from_profile_yaml, rules_from_config_yaml, rules_to_clash_yaml_with_sync,
+    sync_cloud_from_config_yaml, username_from_profile_yaml, validate_sync_cloud_yaml,
 };
-use dodo_bridge::control::{ControlRequest, ControlResponse, DatapathHealth, DnsLogEntry};
+use dodo_bridge::control::{CloudRuleInfo, ControlRequest, ControlResponse, DatapathHealth, DnsLogEntry};
 use dodo_core::Mode;
 use dodo_core::capacity::ClientCapacity;
 use dodo_core::profile::TransportMode;
@@ -135,6 +136,7 @@ pub struct PathTraceView {
     pub ip: Option<String>,
     pub country: Option<String>,
     pub rule: Option<String>,
+    pub rule_source: Option<String>,
     pub dns_via: Option<String>,
     pub elapsed_ms: u64,
     pub error: Option<String>,
@@ -153,6 +155,7 @@ pub enum PlatformIntent {
 pub struct YamlFeedback {
     pub ok: bool,
     pub message: String,
+    compiled: bool,
 }
 
 /// Complete reactive model owned by the window thread.
@@ -188,6 +191,13 @@ pub struct AppModel {
     // Rules
     pub rules_subtab: Signal<RulesSubTab>,
     pub rules: Signal<Vec<UiRule>>,
+    pub sync_cloud: Signal<bool>,
+    pub cloud_authenticated: Signal<bool>,
+    pub cloud_server: Signal<Option<String>>,
+    pub cloud_revision: Signal<u64>,
+    pub cloud_rules: Signal<Vec<CloudRuleInfo>>,
+    pub rule_source_filter: Signal<RuleSourceFilter>,
+    pub dns_outbound_filter: Signal<DnsOutboundFilter>,
     pub rule_search: Signal<String>,
     pub new_rule_kind: Signal<RuleKind>,
     pub new_rule_payload: Signal<String>,
@@ -287,11 +297,18 @@ impl AppModel {
 
             rules_subtab: signal(RulesSubTab::Visual)?,
             rules: signal(Vec::new())?,
+            sync_cloud: signal(true)?,
+            cloud_authenticated: signal(false)?,
+            cloud_server: signal(None)?,
+            cloud_revision: signal(0)?,
+            cloud_rules: signal(Vec::new())?,
+            rule_source_filter: signal(RuleSourceFilter::All)?,
+            dns_outbound_filter: signal(DnsOutboundFilter::All)?,
             rule_search: signal(String::new())?,
             new_rule_kind: signal(RuleKind::DomainSuffix)?,
             new_rule_payload: signal(String::new())?,
             new_rule_policy: signal(RulePolicy::Proxy)?,
-            yaml_text: signal(String::from("mode: rule\nrules:\n  - MATCH,Direct\n"))?,
+            yaml_text: signal(rules_to_clash_yaml_with_sync(&[], Mode::Rule, true))?,
             yaml_feedback: signal(None)?,
 
             dns_entries: signal(Vec::new())?,
@@ -351,9 +368,10 @@ impl AppModel {
 
     /// Populates realistic representative runtime state for headless rendering/tests.
     pub fn seed_headless_snapshot(&self) {
-        let _ = self
-            .client_version
-            .set(format!("v{}", dodo_core::PKG_VERSION));
+        if self.bridge.is_live() {
+            return;
+        }
+        let _ = self.client_version.set(format!("v{}", dodo_core::PKG_VERSION));
         let _ = self.conn_state.set(ConnState::Connected);
         let _ = self.routing_mode.set(Mode::Rule);
         let _ = self.endpoint.set(Some("hk.dodo.plus:4433".into()));
@@ -387,16 +405,30 @@ impl AppModel {
             ..Default::default()
         }));
 
-        let rules = draft_bypass_domestic();
-        let yaml = rules_to_clash_yaml(&rules, Mode::Rule);
+        let mut rules = draft_bypass_domestic();
+        rules[0].payload = "cursor.sh".into();
+        let _ = self.cloud_server.set(self.endpoint.get().unwrap_or_default());
+        let _ = self.cloud_authenticated.set(true);
+        let _ = self.cloud_revision.set(12);
+        let _ = self.cloud_rules.set(
+            ["baidu.com", "qq.com"]
+                .into_iter()
+                .map(|domain| CloudRuleInfo {
+                    kind: "DOMAIN-SUFFIX".into(),
+                    payload: domain.into(),
+                    policy: "Direct".into(),
+                })
+                .collect(),
+        );
+        let _ = self
+            .yaml_text
+            .set(rules_to_clash_yaml_with_sync(&rules, Mode::Rule, true));
         let _ = self.rules.set(rules);
-        let _ = self.yaml_text.set(yaml);
-        let _ = self.yaml_feedback.set(Some(YamlFeedback {
-            ok: true,
-            message: "编译成功！已加载 4 条规则。".into(),
-        }));
+        self.compile_feedback();
         let _ = self.dns_entries.set(vec![
             DnsLogEntry {
+                rule_source: Some("custom".into()),
+                matched_rule: Some("DOMAIN-SUFFIX,cursor.sh".into()),
                 name: "api2.cursor.sh".into(),
                 suffix: "cursor.sh".into(),
                 ip: "18.233.55.148".into(),
@@ -411,6 +443,8 @@ impl AppModel {
                 pinned_outbound: None,
             },
             DnsLogEntry {
+                rule_source: Some("cloud".into()),
+                matched_rule: Some("DOMAIN-SUFFIX,baidu.com".into()),
                 name: "www.baidu.com".into(),
                 suffix: "baidu.com".into(),
                 ip: "180.101.50.188".into(),
@@ -432,7 +466,8 @@ impl AppModel {
             outbound: "TUNNEL".into(),
             ip: Some("18.233.55.148".into()),
             country: Some("US".into()),
-            rule: Some("DOMAIN-SUFFIX (cursor.sh)".into()),
+            rule: Some("DOMAIN-SUFFIX,cursor.sh".into()),
+            rule_source: Some("custom".into()),
             dns_via: Some("capture:8.8.8.8:53".into()),
             elapsed_ms: 14,
             error: None,
@@ -474,11 +509,18 @@ impl AppModel {
     }
 
     pub fn request_initial_sync(&self) {
-        self.bridge.send(RequestTag::InitialStatus, ControlRequest::GetStatus);
-        self.bridge.send(RequestTag::InitialProfile, ControlRequest::GetProfile);
-        self.bridge.send(RequestTag::InitialConfig, ControlRequest::GetConfigYaml);
-        self.bridge.send(RequestTag::InitialPrefs, ControlRequest::GetPrefs);
-        self.bridge.send(RequestTag::PollDnsLog, ControlRequest::GetDnsLog);
+        self.bridge
+            .send(RequestTag::InitialStatus, ControlRequest::GetStatus);
+        self.bridge
+            .send(RequestTag::InitialProfile, ControlRequest::GetProfile);
+        self.bridge
+            .send(RequestTag::InitialConfig, ControlRequest::GetConfigYaml);
+        self.bridge
+            .send(RequestTag::InitialCloudRules, ControlRequest::GetCloudRules);
+        self.bridge
+            .send(RequestTag::InitialPrefs, ControlRequest::GetPrefs);
+        self.bridge
+            .send(RequestTag::PollDnsLog, ControlRequest::GetDnsLog);
     }
 
     pub fn poll_tick(&self, poll_dns: bool) {
@@ -486,7 +528,10 @@ impl AppModel {
             let next = self.uptime_secs.get().unwrap_or(0).saturating_add(1);
             let _ = self.uptime_secs.set(next);
         }
-        self.bridge.send(RequestTag::PollStatus, ControlRequest::GetStatus);
+        self.bridge
+            .send(RequestTag::PollStatus, ControlRequest::GetStatus);
+        self.bridge
+            .send(RequestTag::PollCloudRules, ControlRequest::GetCloudRules);
         if poll_dns && self.tab.get().unwrap_or(MainTab::Status) == MainTab::Advanced {
             self.bridge.send(RequestTag::PollDnsLog, ControlRequest::GetDnsLog);
         }
@@ -560,7 +605,15 @@ impl AppModel {
         }
 
         let item = UiRule {
-            id: format!("r-custom-{}", current.len() + 1),
+            id: format!(
+                "r-custom-{}",
+                current
+                    .iter()
+                    .filter_map(|r| r.id.strip_prefix("r-custom-")?.parse::<usize>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            ),
             kind,
             payload: payload.clone(),
             policy,
@@ -571,7 +624,8 @@ impl AppModel {
             current.push(item);
         }
         let mode = self.routing_mode.get().unwrap_or(Mode::Rule);
-        let yaml = rules_to_clash_yaml(&current, mode);
+        let yaml = rules_to_clash_yaml_with_sync(&current, mode, self.sync_cloud.get().unwrap_or(true));
+        let _ = self.yaml_feedback.set(None);
         let _ = self.rules.set(current);
         let _ = self.yaml_text.set(yaml.clone());
         let _ = self.new_rule_payload.set(String::new());
@@ -585,22 +639,97 @@ impl AppModel {
 
     pub fn delete_rule(&self, id: &str) {
         let mut current = self.rules.get().unwrap_or_default();
-        current.retain(|r| r.id != id);
+        let Some(index) = current.iter().position(|r| r.id == id) else {
+            return;
+        };
+        current.remove(index);
         let mode = self.routing_mode.get().unwrap_or(Mode::Rule);
-        let yaml = rules_to_clash_yaml(&current, mode);
+        let yaml = rules_to_clash_yaml_with_sync(&current, mode, self.sync_cloud.get().unwrap_or(true));
+        let _ = self.yaml_feedback.set(None);
         let _ = self.rules.set(current);
         let _ = self.yaml_text.set(yaml.clone());
         self.bridge.send(RequestTag::PutConfigYaml, ControlRequest::PutConfigYaml { yaml });
         self.push_log(LogLevel::Info, LogModule::Rule, format!("Removed rule {id}"));
     }
 
+    fn update_sync_cloud(&self, enabled: bool) {
+        if !self.sync_cloud.set_if_changed(enabled).unwrap_or(false) {
+            return;
+        }
+        // Keep unsaved editor changes and comments when a switch or remote update arrives.
+        let yaml = self.yaml_text.get().unwrap_or_default();
+        let mut updated = String::new();
+        let mut found = false;
+        for line in yaml.split_inclusive('\n') {
+            if let Some((key, value)) = line.split_once(':')
+                && matches!(key.trim_end(), "sync-cloud" | "sync_cloud")
+            {
+                updated.push_str(&format!("sync-cloud: {enabled}"));
+                if let Some((_, comment)) = value.split_once('#') {
+                    updated.push_str(" #");
+                    updated.push_str(comment);
+                } else if line.ends_with('\n') {
+                    updated.push('\n');
+                }
+                found = true;
+            } else {
+                updated.push_str(line);
+            }
+        }
+        if !found {
+            let start = if yaml.starts_with("---\n") { 4 } else { 0 };
+            updated.insert_str(start, &format!("sync-cloud: {enabled}\n"));
+        }
+        let _ = self.yaml_text.set_if_changed(updated);
+    }
+
+    pub fn set_sync_cloud(&self, enabled: bool) {
+        self.update_sync_cloud(enabled);
+        let _ = self.yaml_feedback.set(None);
+        self.bridge.send(
+            RequestTag::SetSyncCloud { enabled },
+            ControlRequest::SetSyncCloud { enabled },
+        );
+        let loc = self.locale.get().unwrap_or_default();
+        self.push_log(
+            LogLevel::Info,
+            LogModule::Rule,
+            format!("{} sync-cloud: {enabled}", loc.pick("请求设置", "Requested")),
+        );
+    }
+
+    fn compile_feedback(&self) {
+        let count = self.rules.with(Vec::len).unwrap_or_default();
+        let cloud = self.cloud_rules.with(Vec::len).unwrap_or_default();
+        let rev = self.cloud_revision.get().unwrap_or_default();
+        let zh = self.locale.get().unwrap_or_default() == Locale::Zh;
+        let mut message = if zh {
+            format!("编译成功！已加载 {count} 条自定义规则。")
+        } else {
+            format!("Compiled {count} custom rules.")
+        };
+        if self.sync_cloud.get().unwrap_or(true) && cloud > 0 {
+            message.push_str(&if zh {
+                format!("已合并 {cloud} 条云端域名规则（rev #{rev}）。")
+            } else {
+                format!(" Merged {cloud} cloud domain rules (rev #{rev}).")
+            });
+        }
+        let _ = self.yaml_feedback.set_if_changed(Some(YamlFeedback {
+            ok: true,
+            compiled: true,
+            message,
+        }));
+    }
+
     pub fn sync_visual_to_yaml(&self) {
         let current = self.rules.get().unwrap_or_default();
         let mode = self.routing_mode.get().unwrap_or(Mode::Rule);
-        let yaml = rules_to_clash_yaml(&current, mode);
+        let yaml = rules_to_clash_yaml_with_sync(&current, mode, self.sync_cloud.get().unwrap_or(true));
         let _ = self.yaml_text.set(yaml);
         let loc = self.locale.get().unwrap_or(Locale::Zh);
         let _ = self.yaml_feedback.set(Some(YamlFeedback {
+            compiled: false,
             ok: true,
             message: loc
                 .pick("已从可视化表同步 YAML 配置。", "Synced YAML from visual rule table.")
@@ -611,8 +740,22 @@ impl AppModel {
     pub fn apply_yaml_rules(&self) {
         let yaml = self.yaml_text.get().unwrap_or_default();
         let loc = self.locale.get().unwrap_or(Locale::Zh);
+        let Ok(enabled) = validate_sync_cloud_yaml(&yaml) else {
+            let _ = self.yaml_feedback.set(Some(YamlFeedback {
+                compiled: false,
+                ok: false,
+                message: loc
+                    .pick(
+                        "YAML 无效，请检查语法并将 sync-cloud 设为 true 或 false。",
+                        "Invalid YAML. Check syntax and set sync-cloud to true or false.",
+                    )
+                    .into(),
+            }));
+            return;
+        };
         if !yaml.lines().any(|l| l.trim() == "rules:") {
             let _ = self.yaml_feedback.set(Some(YamlFeedback {
+                compiled: false,
                 ok: false,
                 message: loc
                     .pick("语法错误：缺少必填根节点 rules:。", "Syntax error: missing required 'rules:' block.")
@@ -623,6 +766,7 @@ impl AppModel {
         let parsed = rules_from_config_yaml(&yaml);
         if parsed.is_empty() {
             let _ = self.yaml_feedback.set(Some(YamlFeedback {
+                compiled: false,
                 ok: false,
                 message: loc
                     .pick("未解析到任何规则。", "No rules parsed from YAML.")
@@ -630,18 +774,17 @@ impl AppModel {
             }));
             return;
         }
-        let count = parsed.len();
-        let _ = self.rules.set(parsed);
-        self.bridge
-            .send(RequestTag::PutConfigYaml, ControlRequest::PutConfigYaml { yaml });
-        let _ = self.yaml_feedback.set(Some(YamlFeedback {
-            ok: true,
-            message: if loc == Locale::Zh {
-                format!("编译成功！已加载 {count} 条规则。")
-            } else {
-                format!("Compiled successfully! Loaded {count} rules.")
-            },
-        }));
+        if self.bridge.is_live() {
+            let _ = self.yaml_feedback.set(None);
+            self.bridge.send(
+                RequestTag::ApplyYaml { yaml: yaml.clone() },
+                ControlRequest::PutConfigYaml { yaml },
+            );
+        } else {
+            let _ = self.rules.set(parsed);
+            let _ = self.sync_cloud.set(enabled);
+            self.compile_feedback();
+        }
     }
 
     pub fn load_draft_rules(&self, global: bool) {
@@ -651,8 +794,8 @@ impl AppModel {
             draft_bypass_domestic()
         };
         let mode = self.routing_mode.get().unwrap_or(Mode::Rule);
-        let yaml = rules_to_clash_yaml(&draft, mode);
-        let _ = self.rules.set(draft);
+        let yaml = rules_to_clash_yaml_with_sync(&draft, mode, self.sync_cloud.get().unwrap_or(true));
+        let _ = self.yaml_feedback.set(None);
         let _ = self.yaml_text.set(yaml);
         self.push_log(
             LogLevel::Info,
@@ -964,9 +1107,36 @@ impl AppModel {
 
     fn handle_response(&self, tag: RequestTag, elapsed_ms: u64, res: Result<ControlResponse, String>) {
         let loc = self.locale.get().unwrap_or(Locale::Zh);
-        if matches!(tag, RequestTag::PollStatus)
-            && !matches!(res, Ok(ControlResponse::Status { .. }))
-        {
+        if matches!(
+            tag,
+            RequestTag::Connect
+                | RequestTag::Reconnect
+                | RequestTag::Disconnect
+                | RequestTag::PutConfigYaml
+                | RequestTag::ApplyYaml { .. }
+                | RequestTag::SetSyncCloud { .. }
+        ) {
+            self.bridge
+                .send(RequestTag::PollCloudRules, ControlRequest::GetCloudRules);
+        }
+        if let Err(message) | Ok(ControlResponse::Error { message, .. }) = &res {
+            match tag {
+                RequestTag::ApplyYaml { .. } => {
+                    let _ = self.yaml_feedback.set(Some(YamlFeedback {
+                        ok: false,
+                        compiled: false,
+                        message: message.clone(),
+                    }));
+                }
+                RequestTag::PutConfigYaml => self
+                    .bridge
+                    .send(RequestTag::GetConfigYaml, ControlRequest::GetConfigYaml),
+                RequestTag::SetSyncCloud { enabled } => self.update_sync_cloud(!enabled),
+                RequestTag::PollCloudRules => return,
+                _ => {}
+            }
+        }
+        if matches!(tag, RequestTag::PollStatus) && !matches!(res, Ok(ControlResponse::Status { .. })) {
             let failures = self.poll_failures.get();
             self.poll_failures.set(failures.saturating_add(1));
             if failures == 2 {
@@ -1222,11 +1392,51 @@ impl AppModel {
                     let _ = self.profile_yaml.set(yaml);
                 }
             }
+            Ok(ControlResponse::CloudRules {
+                sync_cloud,
+                connected,
+                authenticated,
+                server,
+                revision,
+                rules,
+            }) => {
+                if let RequestTag::SetSyncCloud { enabled } = tag
+                    && enabled != sync_cloud
+                {
+                    self.push_log(
+                        LogLevel::Warning,
+                        LogModule::Rule,
+                        loc.pick(
+                            "客户端未应用 sync-cloud 设置。",
+                            "Client did not apply sync-cloud.",
+                        ),
+                    );
+                }
+                self.update_sync_cloud(sync_cloud);
+                let _ = self
+                    .cloud_authenticated
+                    .set_if_changed(connected && authenticated);
+                let _ = self.cloud_server.set_if_changed(server);
+                let _ = self.cloud_revision.set_if_changed(revision);
+                let _ = self.cloud_rules.set_if_changed(rules);
+                if self
+                    .yaml_feedback
+                    .get()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|fb| fb.compiled)
+                {
+                    self.compile_feedback();
+                }
+            }
             Ok(ControlResponse::ConfigYaml { yaml }) => {
                 if !yaml.trim().is_empty() {
                     let parsed = rules_from_config_yaml(&yaml);
                     let mode = self.routing_mode.get().unwrap_or(Mode::Rule);
-                    let normalized = rules_to_clash_yaml(&parsed, mode);
+                    let enabled = sync_cloud_from_config_yaml(&yaml);
+                    let _ = self.sync_cloud.set_if_changed(enabled);
+                    let normalized = rules_to_clash_yaml_with_sync(&parsed, mode, enabled);
+                    let _ = self.yaml_feedback.set(None);
                     let _ = self.rules.set(parsed);
                     let _ = self.yaml_text.set(normalized);
                 }
@@ -1324,6 +1534,7 @@ impl AppModel {
                 ip,
                 country,
                 rule_kind,
+                rule_source,
                 rule,
                 dns_via,
                 elapsed_ms: ms,
@@ -1332,7 +1543,11 @@ impl AppModel {
             }) => {
                 let _ = self.diag_running.set(false);
                 let rule_desc = match (rule_kind, rule) {
-                    (Some(k), Some(r)) => Some(format!("{k} ({r})")),
+                    // Engine explanations may already include the directive or native kind.
+                    (Some(k), Some(r)) if !r.contains(',') && !r.starts_with(&format!("{k}:")) => {
+                        Some(format!("{k},{r}"))
+                    }
+                    (Some(_), Some(r)) => Some(r),
                     (None, Some(r)) => Some(r),
                     (Some(k), None) => Some(k),
                     _ => None,
@@ -1341,7 +1556,11 @@ impl AppModel {
                     format!("PATH TRACE {target} -> {delivery} ({outbound})"),
                     format!("  IP: {}  GeoIP: {}", ip.as_deref().unwrap_or("—"), country.as_deref().unwrap_or("—")),
                     format!("  DNS: {}", dns_via.as_deref().unwrap_or("—")),
-                    format!("  Rule: {}", rule_desc.as_deref().unwrap_or("—")),
+                    format!(
+                        "  Rule: [{}] {}",
+                        RuleSource::from_rpc(rule_source.as_deref(), false).label(Locale::En),
+                        rule_desc.as_deref().unwrap_or("—")
+                    ),
                     format!("  Elapsed: {ms} ms"),
                 ];
                 let _ = self.diag_output.set(lines);
@@ -1352,6 +1571,7 @@ impl AppModel {
                     ip,
                     country,
                     rule: rule_desc,
+                    rule_source,
                     dns_via,
                     elapsed_ms: ms,
                     error,
@@ -1395,6 +1615,11 @@ impl AppModel {
                 _ => {}
             },
             Ok(ControlResponse::Ok) => match tag {
+                RequestTag::ApplyYaml { yaml } => {
+                    let _ = self.rules.set(rules_from_config_yaml(&yaml));
+                    let _ = self.sync_cloud.set_if_changed(sync_cloud_from_config_yaml(&yaml));
+                    self.compile_feedback();
+                }
                 RequestTag::ImportProfile => {
                     let _ = self.profile_msg.set(Some(
                         loc.pick("配置已导入。", "Profile imported.").into(),
@@ -1614,5 +1839,214 @@ mod tests {
             );
             assert_eq!(model.latency.get().unwrap(), Some(result));
         }
+    }
+}
+
+#[cfg(test)]
+mod cloud_tests {
+    use super::*;
+    use crate::client::WorkerCommand;
+    use crate::rules::visible_rules;
+
+    #[test]
+    fn priority_and_source_filter_preserve_custom_deletion_ids() {
+        use RuleSourceFilter::*;
+        let _tree = oxiview::UiTree::new().unwrap();
+        let model = AppModel::new(ClientBridge::offline(), false).unwrap();
+        model.seed_headless_snapshot();
+        model.new_rule_kind.set(RuleKind::IpCidr).unwrap();
+        model.new_rule_payload.set("192.0.2.0/24".into()).unwrap();
+        model.add_rule_from_form();
+        let rows = |filter, query| {
+            visible_rules(
+                model.rules.get().unwrap(),
+                model.cloud_rules.get().unwrap(),
+                model.sync_cloud.get().unwrap(),
+                filter,
+                query,
+            )
+        };
+        let all = rows(All, "");
+        assert_eq!(
+            all.iter().map(|(_, r)| r.payload.as_str()).collect::<Vec<_>>(),
+            [
+                "cursor.sh",
+                "github.com",
+                "192.0.2.0/24",
+                "baidu.com",
+                "qq.com",
+                "CN",
+                "*"
+            ]
+        );
+        assert!(all[3].1.local_id.is_none());
+        assert_eq!(rows(Cloud, "direct").len(), 2);
+        assert_eq!(rows(All, "云端").len(), 2);
+        assert!(rows(Custom, "cloud").is_empty());
+        let geo = rows(Custom, "geoip");
+        assert_eq!(geo[0].0, 5);
+        model.delete_rule(geo[0].1.local_id.as_deref().unwrap());
+        assert!(rows(All, "geoip").is_empty());
+        assert_eq!(rows(All, "match").len(), 1);
+        assert_eq!(rows(Cloud, "").len(), 2);
+        model.new_rule_payload.set("198.51.100.0/24".into()).unwrap();
+        model.add_rule_from_form();
+        model.delete_rule(all[2].1.local_id.as_deref().unwrap());
+        assert_eq!(rows(Custom, "ip-cidr")[0].1.payload, "198.51.100.0/24");
+        assert!(!model.yaml_text.get().unwrap().contains("baidu.com"));
+        model.set_sync_cloud(false);
+        assert!(rows(Cloud, "").is_empty());
+        assert_eq!(rows(All, "").len(), model.rules.get().unwrap().len());
+    }
+
+    #[test]
+    fn yaml_boolean_validation_defaults_and_drafts() {
+        let _tree = oxiview::UiTree::new().unwrap();
+        let model = AppModel::new(ClientBridge::offline(), false).unwrap();
+        model.seed_headless_snapshot();
+        model.set_sync_cloud(false);
+        let initial = model.rules.get().unwrap();
+        for global in [false, true] {
+            model.load_draft_rules(global);
+            assert!(model.yaml_text.get().unwrap().contains("sync-cloud: false"));
+            assert_eq!(model.rules.get().unwrap(), initial);
+        }
+        model.sync_visual_to_yaml();
+        assert!(model.yaml_text.get().unwrap().contains("sync-cloud: false"));
+        for value in ["yes", "1", "\"true\""] {
+            model
+                .yaml_text
+                .set(format!("sync-cloud: {value}\nrules:\n  - MATCH,Proxy\n"))
+                .unwrap();
+            model.apply_yaml_rules();
+            let fb = model.yaml_feedback.get().unwrap().unwrap();
+            assert!(!fb.ok && fb.message.contains("sync-cloud"));
+            assert!(!model.sync_cloud.get().unwrap());
+            assert_eq!(model.rules.get().unwrap(), initial);
+        }
+        model.yaml_text.set("rules:\n  - MATCH,Proxy\n".into()).unwrap();
+        model.apply_yaml_rules();
+        assert!(model.sync_cloud.get().unwrap());
+        let fb = model.yaml_feedback.get().unwrap().unwrap();
+        assert!(
+            fb.ok
+                && fb.message.contains("1 条自定义")
+                && fb.message.contains("2 条云端")
+                && fb.message.contains("rev #12")
+        );
+        model
+            .yaml_text
+            .set("sync-cloud: false\nrules:\n  - MATCH,Direct\n".into())
+            .unwrap();
+        model.apply_yaml_rules();
+        assert!(!model.sync_cloud.get().unwrap());
+        assert!(
+            !model
+                .yaml_feedback
+                .get()
+                .unwrap()
+                .unwrap()
+                .message
+                .contains("rev #")
+        );
+    }
+
+    #[test]
+    fn path_trace_preserves_complete_cloud_directive_and_source() {
+        let _tree = oxiview::UiTree::new().unwrap();
+        let model = AppModel::new(ClientBridge::offline(), false).unwrap();
+        let trace = serde_json::from_value(serde_json::json!({
+            "op":"path_trace", "target":"www.baidu.com", "kind":"domain", "mode":"rule",
+            "connected":true, "delivery":"DIRECT", "outbound":"DIRECT",
+            "rule_kind":"domain", "rule_source":"cloud", "rule":"DOMAIN-SUFFIX,baidu.com"
+        }))
+        .unwrap();
+        model.handle_response(RequestTag::DiagPath, 1, Ok(trace));
+        let view = model.path_trace.get().unwrap().unwrap();
+        assert_eq!(view.rule.as_deref(), Some("DOMAIN-SUFFIX,baidu.com"));
+        assert_eq!(view.rule_source.as_deref(), Some("cloud"));
+        assert!(
+            model
+                .diag_output
+                .get()
+                .unwrap()
+                .join("\n")
+                .contains("[Cloud] DOMAIN-SUFFIX,baidu.com")
+        );
+    }
+
+    #[test]
+    fn cloud_rpc_round_trip_preserves_drafts_and_tracks_real_replies() {
+        let _tree = oxiview::UiTree::new().unwrap();
+        let (bridge, rx) = ClientBridge::recording();
+        let model = AppModel::new(bridge, false).unwrap();
+        model.request_initial_sync();
+        assert!(rx.try_iter().any(|cmd| matches!(
+            cmd,
+            WorkerCommand::Request {
+                tag: RequestTag::InitialCloudRules,
+                request: ControlRequest::GetCloudRules
+            }
+        )));
+        model.tab.set(MainTab::Rules).unwrap();
+        model.poll_tick(false);
+        assert!(rx.try_iter().any(|cmd| matches!(
+            cmd,
+            WorkerCommand::Request {
+                tag: RequestTag::PollCloudRules,
+                request: ControlRequest::GetCloudRules
+            }
+        )));
+        let draft = "sync-cloud: true # test\nrules:\n  - DOMAIN,test.com,Direct\n";
+        model.yaml_text.set(draft.into()).unwrap();
+        model.set_sync_cloud(false);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerCommand::Request {
+                tag: RequestTag::SetSyncCloud { enabled: false },
+                request: ControlRequest::SetSyncCloud { enabled: false },
+            }
+        ));
+        assert_eq!(model.yaml_text.get().unwrap(), draft.replace("true", "false"));
+        model.handle_response(
+            RequestTag::SetSyncCloud { enabled: false },
+            1,
+            Ok(ControlResponse::CloudRules {
+                connected: true,
+                authenticated: true,
+                sync_cloud: true,
+                server: Some("edge:443".into()),
+                revision: 21,
+                rules: vec![CloudRuleInfo {
+                    kind: "DOMAIN".into(),
+                    payload: "remote.test".into(),
+                    policy: "Direct".into(),
+                }],
+            }),
+        );
+        assert_eq!(model.cloud_revision.get().unwrap(), 21);
+        assert_eq!(model.cloud_server.get().unwrap().as_deref(), Some("edge:443"));
+        assert!(model.cloud_authenticated.get().unwrap());
+        assert_eq!(model.yaml_text.get().unwrap(), draft);
+        model.apply_yaml_rules();
+        assert!(rx.try_iter().any(|cmd| matches!(cmd, WorkerCommand::Request {
+            request: ControlRequest::PutConfigYaml { yaml }, ..
+        } if yaml == draft)));
+        assert!(model.rules.get().unwrap().is_empty());
+        model.handle_response(
+            RequestTag::ApplyYaml { yaml: draft.into() },
+            1,
+            Ok(ControlResponse::Ok),
+        );
+        assert_eq!(model.rules.get().unwrap()[0].payload, "test.com");
+        assert!(
+            model
+                .yaml_feedback
+                .get()
+                .unwrap()
+                .unwrap()
+                .message
+                .contains("rev #21")
+        );
     }
 }

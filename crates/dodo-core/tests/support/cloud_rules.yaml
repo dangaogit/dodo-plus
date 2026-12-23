@@ -1,0 +1,4 @@
+rules:
+  - domain-suffix, BAIDU.com.,direct
+  - DOMAIN,ip.cn,VPN
+  - DOMAIN-KEYWORD,AliCDN,block

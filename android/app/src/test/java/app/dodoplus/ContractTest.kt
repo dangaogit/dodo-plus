@@ -77,11 +77,80 @@ class ContractTest {
 
     @Test fun serializesClashRuleRowsAndRejectsInjectedLines() {
         val rule = MobileRuleItem("DOMAIN-SUFFIX", "example.org", "Direct")
-        assertEquals("mode: rule\nrules:\n  - DOMAIN-SUFFIX,example.org,Direct\n  - MATCH,Proxy\n",
+        assertEquals("mode: rule\nsync-cloud: true\nrules:\n  - DOMAIN-SUFFIX,example.org,Direct\n  - MATCH,Proxy\n",
             clashYaml(RoutingMode.RULE, listOf(rule, MobileRuleItem("MATCH", "*", "Proxy"))))
         assertThrows(IllegalArgumentException::class.java) {
             clashYaml(RoutingMode.GLOBAL, listOf(rule.copy(payload = "example.org\n  - MATCH,Direct")))
         }
+    }
+
+    @Test fun syncCloudRoundTripsAcrossYamlPresetsAndLocalEdits() {
+        val core: MobileCoreClient = PreviewFakeMobileCoreClient()
+        assertTrue(core.getCloudRules().syncCloud)
+        assertFalse(core.setSyncCloud(false).syncCloud)
+        assertTrue(core.getRulesYaml().contains("sync-cloud: false"))
+        for (domestic in listOf(true, false)) {
+            assertTrue(core.applyRulesPreset(domestic).contains("sync-cloud: false"))
+            val before = core.getRules()
+            fun current() = RulesUiState(items = core.getRules()).withCloud(core.getCloudRules(), null)
+            val local = MobileRuleItem("DOMAIN", "edit.test", "Direct")
+            core.applyRulesYaml(current().addRuleYaml(RoutingMode.RULE, local))
+            assertFalse(core.getCloudRules().syncCloud)
+            val index = current().effectiveRules("edit.test").single().customIndex!!
+            core.applyRulesYaml(current().deleteRuleYaml(RoutingMode.RULE, index))
+            assertEquals(before, core.getRules())
+            assertTrue(core.getRulesYaml().contains("sync-cloud: false"))
+        }
+        val yaml = "mode: rule\nrules:\n  - MATCH,Direct\n"
+        assertThrows(IllegalArgumentException::class.java) { core.applyRulesYaml("sync-cloud: invalid\n$yaml") }
+        assertFalse(core.getCloudRules().syncCloud)
+        core.applyRulesYaml(yaml)
+        assertTrue(core.getCloudRules().syncCloud)
+        core.applyRulesYaml("sync-cloud: false\n$yaml")
+        assertFalse(core.getCloudRules().syncCloud)
+        assertTrue(core.setSyncCloud(true).syncCloud)
+    }
+
+    @Test fun cloudRulesAreReadOnlyAndCannotShiftDeletionIntoAnotherLocalRow() {
+        val local = listOf(MobileRuleItem("GEOIP", "CN", "Direct"),
+            MobileRuleItem("DOMAIN", "local.test", "Proxy"), MobileRuleItem("MATCH", "*", "Direct"))
+        val cloud = MobileRuleItem("DOMAIN-SUFFIX", "cloud.test", "Direct")
+        val snapshot = MobileCloudRulesSnapshot(true, true, true, "server:443", 7u, listOf(cloud))
+        val state = RulesUiState(items = local).withCloud(snapshot, "profile:443")
+        assertEquals("server:443", state.cloudEndpoint)
+        assertTrue(state.cloudAuthenticated)
+        assertEquals(7uL, state.cloudRevision)
+        assertEquals(listOf(1, null, 0, 2), state.effectiveRules("").map { it.customIndex })
+        assertEquals(RuleSource.Cloud, state.effectiveRules("CLOUD").single().source)
+        val index = state.effectiveRules("GEOIP").single().customIndex!!
+        val yaml = state.deleteRuleYaml(RoutingMode.RULE, index)
+        assertTrue(yaml.contains("local.test"))
+        assertFalse(yaml.contains("GEOIP") || yaml.contains("cloud.test"))
+        assertEquals(3, state.copy(syncCloud = false).effectiveRules("").size)
+        val offline = state.withCloud(snapshot.copy(connected = false, authenticated = false,
+            revision = 0u, rules = emptyList()), "profile:443")
+        assertEquals("profile:443", offline.cloudEndpoint)
+        assertTrue(offline.cloudItems.isEmpty())
+    }
+
+    @Test fun dnsSegmentsIntersectSearchAndPinnedRulesOverrideCloudSource() {
+        val hit = MobileDnsHit("api.example", "example", "192.0.2.1", null, "PROXY", true,
+            "", "", 1u, 0u, null, null, "cloud", "DOMAIN-SUFFIX,example")
+        val tunnel = hit.copy(outbound = "TUNNEL", ruleSource = "custom")
+        val direct = hit.copy(outbound = "direct", viaTunnel = false, pinnedOutbound = "DIRECT")
+        val other = hit.copy(outbound = "REJECT", ruleSource = null)
+        val entries = listOf(hit, tunnel, direct, other, hit.copy(name = "unrelated.test", ip = "192.0.2.2"))
+        val filtered = DnsMatches(entries, " EXAMPLE ")
+        assertEquals(4, filtered[DnsFilter.All].size)
+        assertEquals(listOf(hit, tunnel), filtered[DnsFilter.Tunnel])
+        assertEquals(listOf(direct), filtered[DnsFilter.Direct])
+        assertEquals(1, DnsMatches(entries, "192.0.2.2")[DnsFilter.All].size)
+        assertEquals("DOMAIN-SUFFIX,example", hit.matchedRule)
+        assertEquals(RuleSource.Cloud, ruleSource(hit.ruleSource, hit.pinnedOutbound))
+        assertEquals(RuleSource.Custom, ruleSource(tunnel.ruleSource))
+        assertEquals(RuleSource.Custom, ruleSource(direct.ruleSource, direct.pinnedOutbound))
+        assertEquals(RuleSource.Default, ruleSource(other.ruleSource))
+        assertEquals(RuleSource.Default, ruleSource("default"))
     }
 
     private val profile = """

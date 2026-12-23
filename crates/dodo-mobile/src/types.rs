@@ -127,6 +127,15 @@ pub struct MobileRuleItem {
     pub policy: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileCloudRulesSnapshot {
+    pub sync_cloud: bool,
+    pub connected: bool,
+    pub authenticated: bool,
+    pub server_endpoint: Option<String>,
+    pub revision: u64,
+    pub rules: Vec<MobileRuleItem>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MobileDnsHit {
     pub name: String,
     pub suffix: String,
@@ -140,6 +149,8 @@ pub struct MobileDnsHit {
     pub last_unix: u64,
     pub pinned_suffix: Option<String>,
     pub pinned_outbound: Option<String>,
+    pub rule_source: Option<String>,
+    pub matched_rule: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MobileDnsLogSnapshot {
@@ -158,6 +169,7 @@ pub struct MobilePathTrace {
     pub country: Option<String>,
     pub rule_kind: Option<String>,
     pub rule: Option<String>,
+    pub rule_source: Option<String>,
     pub dns_via: Option<String>,
     pub dns_via_tunnel: Option<bool>,
     pub elapsed_ms: u64,
@@ -225,6 +237,8 @@ impl From<dodo_bridge::control::DnsLogEntry> for MobileDnsHit {
             last_unix: value.last_unix,
             pinned_suffix: value.pinned_suffix,
             pinned_outbound: value.pinned_outbound,
+            rule_source: value.rule_source,
+            matched_rule: value.matched_rule,
         }
     }
 }

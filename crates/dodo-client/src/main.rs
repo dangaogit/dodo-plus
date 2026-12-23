@@ -344,7 +344,12 @@ async fn main() -> Result<()> {
             match persist::load_disk_rules() {
                 Ok(Some(cfg)) => {
                     info!(path = %rules_path.display(), "loaded persisted rules");
-                    initial_config = persist::prefer_rules(Some(initial_config), Some(cfg));
+                    // The built-in example must not override a saved sync-cloud choice.
+                    initial_config = if loaded_profile.is_some() {
+                        persist::prefer_rules(Some(initial_config), Some(cfg))
+                    } else {
+                        cfg
+                    };
                     initial_config_path = Some(rules_path);
                 }
                 Ok(None) => {}

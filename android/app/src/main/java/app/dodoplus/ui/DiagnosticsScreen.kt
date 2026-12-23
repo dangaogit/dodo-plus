@@ -49,9 +49,9 @@ internal fun DiagnosticsScreen(repo: DodoVpnRepository, submit: Submit, tab: Int
     val clock = remember { SimpleDateFormat("HH:mm:ss", Locale.ROOT) }
     fun line(log: UiLogEntry) = "${clock.format(Date(log.time))}  ${log.message}"
     val matches = remember(visible, keyword) { visible.map(::line).filter { it.contains(keyword.trim(), true) } }
-    val hits = remember(dns.entries, domain) {
-        dns.entries.filter { it.name.contains(domain.trim(), true) || it.ip.contains(domain.trim()) }
-    }
+    var outbound by rememberSaveable { mutableStateOf(DnsFilter.All) }
+    val counts = remember(dns.entries, domain) { DnsMatches(dns.entries, domain) }
+    val hits = counts[outbound]
     val session = remember { ProbeSession() }
     val probe = rememberForm()
     Column {
@@ -109,6 +109,13 @@ internal fun DiagnosticsScreen(repo: DodoVpnRepository, submit: Submit, tab: Int
                                 Search(domain, t("搜索域名或 IP", "Domain or IP"), Modifier.weight(1f)) { domain = it }
                                 TextButton({ submit { repo.clearDnsHits() } }, enabled = dns.entries.isNotEmpty()) { Text(t.clear) }
                             }
+                        }
+                        item {
+                            Segments(listOf(
+                                t("全部", "All") + " (${counts[DnsFilter.All].size})",
+                                t("仅隧道", "Tunnel") + " (${counts[DnsFilter.Tunnel].size})",
+                                t("仅直连", "Direct") + " (${counts[DnsFilter.Direct].size})",
+                            ), outbound.ordinal) { outbound = DnsFilter.entries[it] }
                         }
                         if (hits.isEmpty()) item { Caption(t("暂无 DNS 命中", "No DNS hits")) }
                         items(hits) { hit -> DnsCard(hit, repo, submit) }
@@ -188,8 +195,12 @@ private fun Toolbox(repo: DodoVpnRepository, session: ProbeSession, probe: Form)
                 (trace?.country?.let { " · $it" } ?: ""), style = mono)
             if (trace != null) {
                 Text(listOfNotNull(trace.delivery, trace.dnsVia).joinToString(" · "), style = mono)
-                Text(t("命中规则  ", "Rule  ") + listOfNotNull(trace.ruleKind, trace.rule).joinToString(" · ").ifBlank { "—" },
-                    style = mono, color = colors.onPrimaryContainer)
+                FlowRow(horizontalArrangement = tight, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(t("命中规则", "Matched rule"), style = type.labelMedium)
+                    RuleSourceBadge(ruleSource(trace.ruleSource))
+                    Text(listOfNotNull(trace.ruleKind, trace.rule).joinToString(" · ").ifBlank { "—" },
+                        style = mono, color = colors.onPrimaryContainer)
+                }
                 Problem(trace.error)
             }
             if (result != null) Text(result.detail, style = mono, color = if (result.ok) colors.onSurface else colors.error)
@@ -200,13 +211,24 @@ private fun Toolbox(repo: DodoVpnRepository, session: ProbeSession, probe: Form)
 @Composable
 private fun DnsCard(hit: MobileDnsHit, repo: DodoVpnRepository, submit: Submit) {
     val t = LocalLanguage.current
+    val source = ruleSource(hit.ruleSource, hit.pinnedOutbound)
     Panel(spacing = 8.dp) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = tight) {
             Text(hit.name, Modifier.weight(1f), style = monoBody)
+            RuleSourceBadge(source)
             PolicyBadge(hit.outbound)
         }
         Text(listOfNotNull(hit.ip, hit.country, hit.via, hit.upstream, t("${hit.hits} 次", "${hit.hits} hits"))
             .filter { it.isNotBlank() }.joinToString(" · "), style = mono, color = colors.onSurfaceVariant)
+        hit.matchedRule?.takeIf { it.isNotBlank() }?.let { expression ->
+            val origin = when (source) {
+                RuleSource.Cloud -> t("云端共享", "Shared cloud")
+                RuleSource.Custom -> t("自定义", "Custom")
+                RuleSource.Default -> t("默认", "Default")
+            }
+            Text(t("命中规则: ", "Matched rule: ") + "$origin · $expression", style = mono,
+                color = if (source == RuleSource.Cloud) colors.primary else colors.onSurface)
+        }
         Text(t("固定后缀  ", "Pin suffix  ") + hit.suffix, style = mono, color = colors.onSurfaceVariant)
         Row(horizontalArrangement = tight) {
             listOf("DIRECT", "TUNNEL").forEach { outbound ->
@@ -225,6 +247,9 @@ private fun DnsCard(hit: MobileDnsHit, repo: DodoVpnRepository, submit: Submit) 
                     Text(if (direct) t("固定直连", "Pin direct") else t("固定隧道", "Pin tunnel"), style = type.labelMedium)
                 }
             }
+        }
+        if (source == RuleSource.Cloud) {
+            Caption(t("本地固定将覆盖云端共享规则", "A local pin overrides this shared cloud rule."))
         }
     }
 }

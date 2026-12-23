@@ -53,6 +53,10 @@ fn kotlin_contract() {
         .join(" ");
     assert!(normalized.contains("fun reestablishTun(): MobileStatusSnapshot"));
     assert!(normalized.contains("override fun reestablishTun(): MobileStatusSnapshot"));
+    assert!(normalized.contains("fun getCloudRules(): MobileCloudRulesSnapshot"));
+    assert!(
+        normalized.contains("fun setSyncCloud(enabled: kotlin.Boolean): MobileCloudRulesSnapshot")
+    );
     for fragment in [
         "package app.dodoplus.ffi",
         "class MobileEngine",
@@ -206,6 +210,53 @@ fn query(tun: &UnixDatagram, kind: u8, name: &str) -> Vec<u8> {
     assert_eq!(&udp.payload[..2], &payload[..2]);
     udp.payload.to_vec()
 }
+
+#[test]
+fn mobile_cloud_rules_contract() {
+    let dir = scratch();
+    let host = Arc::new(Host::default());
+    let engine = MobileEngine::new(
+        dir.path().display().to_string(),
+        None,
+        Box::new(Callback(host.clone())),
+        Box::new(Callback(host)),
+    )
+    .unwrap();
+    let initial = engine.get_cloud_rules();
+    assert!(initial.sync_cloud);
+    assert!(!initial.connected && !initial.authenticated && initial.rules.is_empty());
+    let yaml = "mode: rule\nrules:\n  - DOMAIN-SUFFIX,example.org,Direct\n  - MATCH,Proxy\n";
+    engine.apply_rules_yaml(yaml.into()).unwrap();
+    let before = engine.get_rules_yaml().unwrap();
+    let disabled = engine.set_sync_cloud(false).unwrap();
+    assert!(!disabled.sync_cloud);
+    assert_eq!(disabled, engine.get_cloud_rules());
+    assert_eq!(
+        engine.get_rules_yaml().unwrap(),
+        before.replace("sync-cloud: true", "sync-cloud: false")
+    );
+    for domestic in [false, true] {
+        let preset = engine.apply_rules_preset(domestic).unwrap();
+        assert!(preset.contains("sync-cloud: false"));
+        assert!(!engine.get_cloud_rules().sync_cloud);
+    }
+    for invalid in ["maybe", "1", "'false'", "null"] {
+        let result = engine.apply_rules_yaml(format!("sync-cloud: {invalid}\n{yaml}"));
+        assert!(
+            matches!(result, Err(MobileError::InvalidRules {message}) if message.contains("sync-cloud"))
+        );
+        assert!(!engine.get_cloud_rules().sync_cloud);
+    }
+    assert!(engine.set_sync_cloud(true).unwrap().sync_cloud);
+    engine
+        .apply_rules_yaml(format!("sync-cloud: false\n{yaml}"))
+        .unwrap();
+    assert!(!engine.get_cloud_rules().sync_cloud);
+    engine.apply_rules_yaml(yaml.into()).unwrap();
+    assert!(engine.get_cloud_rules().sync_cloud);
+    engine.shutdown();
+}
+
 #[test]
 fn mobile_loopback() {
     let dir = scratch();

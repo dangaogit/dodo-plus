@@ -1,7 +1,7 @@
 //! Resolve which DNS upstream to use for a domain (legacy dodo outbound DNS).
 
 use crate::config::{Config, Mode, Outbound, OutboundKind};
-use crate::rule::{MatchInput, RuleEngine};
+use crate::rule::{MatchInput, RuleEngine, RuleMatchExplain};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsRoute {
@@ -29,26 +29,21 @@ pub fn resolve_dns_route_with(
     domain: &str,
     system_dns: Option<&str>,
 ) -> DnsRoute {
-    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let mut outbound_name = engine
-        .match_route(&MatchInput {
-            ip: None,
-            domain: Some(&domain),
-            country: None,
+    let domain = domain.trim().trim_end_matches('.');
+    let explicit = engine.match_fast(&MatchInput {
+        ip: None,
+        domain: Some(domain),
+        country: None,
+    });
+    let outbound_name = explicit
+        .unwrap_or_else(|| {
+            if use_cn_fallback(engine, domain) {
+                "DIRECT"
+            } else {
+                engine.fallback()
+            }
         })
-        .outbound;
-
-    // DNS has no dest IP yet, so `geoip: CN` never matches. When the config
-    // clearly wants CN → DIRECT, send likely-CN names to DIRECT upstreams
-    // (otherwise baidu/qq go to 8.8.8.8 via the tunnel and pollute classify).
-    if engine.mode() == Mode::Rule
-        && engine.has_geoip_outbound("CN", "DIRECT")
-        && likely_cn_domain(&domain)
-        && !outbound_name.eq_ignore_ascii_case("DIRECT")
-        && !outbound_name.eq_ignore_ascii_case("REJECT")
-    {
-        outbound_name = "DIRECT".into();
-    }
+        .to_string();
 
     let ob = cfg
         .outbounds
@@ -67,7 +62,7 @@ pub fn resolve_dns_route_with(
         };
     }
 
-    let via_tunnel = matches!(kind, OutboundKind::Tunnel) || engine.mode() == Mode::Global;
+    let via_tunnel = matches!(kind, OutboundKind::Tunnel);
     let server = pick_upstream(cfg, ob, &outbound_name, system_dns);
     DnsRoute {
         server,
@@ -75,6 +70,30 @@ pub fn resolve_dns_route_with(
         via_tunnel,
         reject: false,
     }
+}
+
+/// DNS has no destination IP for GeoIP lookup. Only unmatched names may use
+/// the CN heuristic, even when an explicit policy equals the mode fallback.
+pub(crate) fn use_cn_fallback(engine: &RuleEngine, domain: &str) -> bool {
+    engine.mode() == Mode::Rule
+        && engine.has_geoip_outbound("CN", "DIRECT")
+        && !engine.fallback().eq_ignore_ascii_case("REJECT")
+        && likely_cn_domain(domain)
+}
+
+pub fn explain_domain_match(engine: &RuleEngine, domain: &str) -> RuleMatchExplain {
+    let domain = domain.trim().trim_end_matches('.');
+    let mut hit = engine.match_route_explain(&MatchInput {
+        ip: None,
+        domain: Some(domain),
+        country: None,
+    });
+    if hit.source == crate::RuleSource::Default && use_cn_fallback(engine, domain) {
+        hit.outbound = "DIRECT".into();
+        hit.kind = "likely_cn".into();
+        hit.rule = Some("likely_cn_domain → DIRECT".into());
+    }
+    hit
 }
 
 fn infer_kind(name: &str) -> OutboundKind {
@@ -252,6 +271,7 @@ mod tests {
 
     fn sample_cfg() -> Config {
         Config {
+            sync_cloud: true,
             mode: Mode::Rule,
             default_outbound: Some("DIRECT".into()),
             outbounds: vec![
@@ -309,6 +329,7 @@ mod tests {
 
     fn cn_split_cfg() -> Config {
         Config {
+            sync_cloud: true,
             mode: Mode::Rule,
             default_outbound: Some("TUNNEL".into()),
             outbounds: vec![

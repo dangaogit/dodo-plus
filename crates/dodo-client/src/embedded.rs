@@ -190,9 +190,7 @@ impl EmbeddedClient {
         );
         st.dns_log.clear();
         st.delivery = DeliveryHandle::from_parts(cfg.clone(), rules.clone(), st.delivery.geo());
-        st.mode = cfg.mode;
-        st.config_doc = cfg;
-        st.rules = rules;
+        st.rebuild_effective_rules(cfg)?;
         st.last_error = None;
         Ok(())
     }
@@ -464,7 +462,7 @@ pub(super) fn install(
     replace_tun(state, st, spec, Some(streams)).map(drop)
 }
 pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> {
-    let rules = RuleEngine::from_config(&cfg)?;
+    RuleEngine::from_config(&cfg)?;
     let lifecycle = state.lock().await.lifecycle.clone();
     let _lock = lifecycle.lock().await;
     let mut st = state.lock().await;
@@ -486,13 +484,7 @@ pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> 
         released = replace_tun(state, &mut st, spec, None)?;
     }
     let persisted = crate::persist::write_rules_yaml(&serde_yaml::to_string(&cfg)?);
-    st.mode = cfg.mode;
-    st.delivery.replace(cfg.clone(), rules.clone());
-    st.config_doc = cfg;
-    st.rules = rules;
-    st.dns_epoch.send_modify(|e| *e = e.wrapping_add(1));
-    st.dns_cache.clear();
-    st.dns_neg.clear();
+    st.rebuild_effective_rules(cfg)?;
     drop(st);
     if let Some(done) = released {
         let _ = done.await;

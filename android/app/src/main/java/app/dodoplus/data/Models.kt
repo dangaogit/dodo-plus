@@ -74,8 +74,59 @@ data class NetworkAdvisory(val message: String)
 data class RulesUiState(
     val items: List<MobileRuleItem> = emptyList(),
     val yaml: String = "",
+    val syncCloud: Boolean = true,
+    val cloudConnected: Boolean = false,
+    val cloudAuthenticated: Boolean = false,
+    val cloudEndpoint: String? = null,
+    val cloudRevision: ULong = 0u,
+    val cloudItems: List<MobileRuleItem> = emptyList(),
     val error: String? = null,
 )
+
+internal fun RulesUiState.withCloud(snapshot: MobileCloudRulesSnapshot, profileEndpoint: String?) = copy(
+    syncCloud = snapshot.syncCloud,
+    cloudConnected = snapshot.connected,
+    cloudAuthenticated = snapshot.authenticated,
+    cloudEndpoint = if (snapshot.connected) snapshot.serverEndpoint ?: profileEndpoint
+        else profileEndpoint ?: snapshot.serverEndpoint,
+    cloudRevision = snapshot.revision,
+    cloudItems = snapshot.rules,
+)
+
+internal enum class RuleSource { Custom, Cloud, Default }
+
+internal fun ruleSource(source: String?, pinnedOutbound: String? = null) = when {
+    pinnedOutbound != null || source == "custom" -> RuleSource.Custom
+    source == "cloud" -> RuleSource.Cloud
+    else -> RuleSource.Default
+}
+
+internal data class RuleEntry(val rule: MobileRuleItem, val customIndex: Int?) {
+    val source get() = if (customIndex == null) RuleSource.Cloud else RuleSource.Custom
+}
+
+internal fun RulesUiState.effectiveRules(search: String): List<RuleEntry> {
+    val query = search.trim()
+    // Capture local indices before reordering or filtering. Cloud entries never have an index.
+    val (local, fallback) = items.mapIndexed { index, rule -> RuleEntry(rule, index) }
+        .partition { it.rule.kind != "GEOIP" && it.rule.kind != "MATCH" }
+    return buildList {
+        addAll(local)
+        if (syncCloud) cloudItems.mapTo(this) { RuleEntry(it, null) }
+        addAll(fallback)
+    }.filter { (r) -> "${r.kind} ${r.payload} ${r.policy}".contains(query, true) }
+}
+
+internal fun RulesUiState.addRuleYaml(mode: RoutingMode, rule: MobileRuleItem): String {
+    val rows = items.toMutableList()
+    val index = rows.indexOfFirst { it.kind == "MATCH" }.takeIf { it >= 0 } ?: rows.size
+    rows.add(index, rule)
+    return clashYaml(mode, rows, syncCloud)
+}
+
+internal fun RulesUiState.deleteRuleYaml(mode: RoutingMode, customIndex: Int): String =
+    clashYaml(mode, items.toMutableList().apply { removeAt(customIndex) }, syncCloud)
+
 enum class Preset { BypassDomestic, GlobalProxy }
 enum class AppMode { AllApps, BypassSelected, OnlySelected }
 data class PerAppPolicy(val mode: AppMode = AppMode.AllApps, val packages: Set<String> = emptySet()) {
@@ -94,12 +145,29 @@ data class DnsHitListState(
     val pinned: UInt = 0u,
     val limit: UInt = 100u,
 )
+
+internal enum class DnsFilter { All, Tunnel, Direct }
+
+internal class DnsMatches(entries: List<MobileDnsHit>, search: String) {
+    private val query = search.trim()
+    private val all = entries.filter { it.name.contains(query, true) || it.ip.contains(query) }
+    private val tunnel = all.filter { it.outbound.equals("TUNNEL", true) || it.outbound.equals("PROXY", true) }
+    private val direct = all.filter { it.outbound.equals("DIRECT", true) }
+
+    operator fun get(filter: DnsFilter) = when (filter) {
+        DnsFilter.All -> all
+        DnsFilter.Tunnel -> tunnel
+        DnsFilter.Direct -> direct
+    }
+}
+
 data class UiLogEntry(val time: Long, val message: String)
 
 fun emptyCapacity() = MobileCapacityPrefs(null, null, null, null, null, null, null, null)
 
-fun clashYaml(mode: RoutingMode, rows: List<MobileRuleItem>): String = buildString {
+fun clashYaml(mode: RoutingMode, rows: List<MobileRuleItem>, syncCloud: Boolean = true): String = buildString {
     appendLine("mode: ${mode.name.lowercase()}")
+    appendLine("sync-cloud: $syncCloud")
     appendLine("rules:")
     rows.forEach {
         require(it.kind in setOf("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "GEOIP", "IP-CIDR", "MATCH"))

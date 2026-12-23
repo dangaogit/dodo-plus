@@ -144,9 +144,9 @@ Extracted directly from Stitch Design System `assets/9ce5e46ef61d4d38b0c796cfec3
 
 ---
 
-## 6. Six Canonical Mobile Screens & Stitch Reference Index
+## 6. Eight Canonical Mobile Screens & Stitch Reference Index
 
-All 6 canonical screens are hosted in Stitch project **`projects/13699528872484726557`** sharing Design System **`assets/9ce5e46ef61d4d38b0c796cfec3897ae`**:
+All 8 canonical screens are hosted in Stitch project **`projects/13699528872484726557`** sharing Design System **`assets/9ce5e46ef61d4d38b0c796cfec3897ae`**:
 
 | # | Screen Name | Stitch `screenId` | `DodoVpnRepository` State & Action Bindings | Key UI Anatomy & Real-Feature Rules |
 | --- | --- | --- | --- | --- |
@@ -156,12 +156,25 @@ All 6 canonical screens are hosted in Stitch project **`projects/136995288724847
 | **M4** | **分流规则与分应用代理** (`Split-Routing Rules & Per-App Proxy`) | `67c7528e695445758b237d95e3a56213` | `rulesState`, `perAppPolicy`, `applyPreset`, `addRule`, `deleteRule`, `applyRulesYaml`, `updatePerAppPolicy` | Top `</> YAML 源码编辑` chip; `分流规则` \| `分应用代理 (Per-App)` switcher; 2 preset cards (`绕过国内 · CN/局域网直连`, `全局隧道`); search bar; single-column rule cards (`DOMAIN-SUFFIX`, `GEOIP`, `IP-CIDR`) with swipe/tap delete; Per-App policy (`全部应用`/`绕过选中应用`/`仅代理选中应用`) + app checklist; `+ 新增规则` FAB. |
 | **M5** | **诊断、网络工具箱与脱敏导出** (`Diagnostics & Network Toolbox`) | `6596d9f29cb740d4b4e95a17703f5d57` | `logs`, `dnsHits`, `runPathTrace`, `runTunnelPing`, `runDnsLookup`, `pinDomain`, `clearDnsHits`, `exportDiagnosticBundle` | `核心日志` \| `网络工具箱` \| `DNS 命中 (48/100)` tabs; Network Toolbox (`PathTrace 路由追踪`/`隧道 Ping`/`DNS 解析` + target input + structured result card with verdict/protocol/RTT/IP/GeoIP/matched rule); single-column DNS hit cards with 1-tap `固定直连`/`固定隧道`; live log preview; sticky bottom `导出 / 分享脱敏诊断包 (.md)` button invoking OS Share Sheet / File Saver. |
 | **M6** | **移动端分组设置页** (`Grouped Mobile Settings`) | `7c4fbbb9b3c24daf9ca712d40cace0e1` | `updateTransportPrefs`, `updateCapacityPrefs`, `importGeoIpDatabase`, `resetAllData` | Single-column grouped cards (**NO `启动时清理系统 DNS 缓存` toggle**): 1) **传输协议** (`QUIC (HTTP/3 默认)` vs `TCP 兼容 (HTTP/2 多通道, 当前 4 通道)`), 2) **安全与常驻** (`Holding 断线防泄漏开关`, `系统「始终开启的 VPN」设置引导`, `下拉快捷磁贴 / 控制中心开关`), 3) **高级容量与缓冲** (collapsed `自动协商 · 1 GiB 移动包络上限 · 1008 流槽`, expandable manual overrides), 4) **分流数据库** (`内置 GeoLite2-Country.mmdb 已就绪` + `导入更新 .mmdb`), 5) **通用与危险区** (`界面语言`, `版本与构建架构`, red `重置全部节点与凭据数据`). |
+| **M7** | **分流规则 · 继承云端配置** (Sync cloud rules) | `95b8781699b8473ca7f910d2d6a75e8d` | `rulesState`, `setSyncCloud`, `applyRulesYaml`, `applyPreset`, `addRule`, `deleteRule` | Extends M4. Cloud panel above presets, search and source pills, ordered local and locked shared rule cards, priority caption. |
+| **M8** | **DNS 命中 · 出站筛选与规则溯源** (DNS hits and rule sources) | `1d3680b2ce4d42769b560753e2079938` | `dnsHits`, `clearDnsHits`, `pinDomain`, `runPathTrace` | Extends M5. Three outbound segments below search and clear, source and policy badges, matching expression and local override hint. |
+
+### 6.1 M7 · 继承云端配置
+
+- Use the cloud icon in a `surfaceContainer` well and a 48dp switch. Pair `已关闭`, `待认证拉取` or emerald `● 已认证同步` with the current endpoint, rule count and `rev #N` in a monospaced 8dp inset. Show the selected profile endpoint and `待连接` offline. Refresh the authenticated snapshot during the session.
+- The switch and YAML editor share the top-level boolean `sync-cloud: true|false`. Omission enables sync. Reject invalid values before applying. Preserve the setting through presets, local edits and profile reload. Shared rules stay out of editable YAML.
+- Below search, provide 48dp source pills `全部生效 (N)`, `自定义 (N)` and `☁ 云端下发 (N · 只读)`. Count matching enabled rows. Show local domain/IP-CIDR rules first, enabled shared domains next, then local GEOIP / MATCH fallbacks. Repeat this priority beneath the list. Only local rows expose delete, using their original local index. Shared rows pair an indigo cloud badge with a muted lock and `只读`.
+
+### 6.2 M8 · DNS 命中
+
+- Filter by domain or IP before counting `全部 (N)`, `仅隧道 (T)` and `仅直连 (D)`. Include TUNNEL and PROXY in the tunnel segment, DIRECT in direct and every outbound in all.
+- Pair the domain with a source badge (`☁ 云端`, `自定义` or `默认`) and policy badge. A local pin takes precedence. Show the matched expression when supplied and place `本地固定将覆盖云端共享规则` below pin actions on cloud hits. Use the same source badge before the matched rule in PathTrace.
 
 ---
 
 ## 7. Cross-Mobile Platform Adaptation Matrix (Android / iOS / HarmonyOS)
 
-While all mobile clients share the exact visual hierarchy, color tokens, typography, and 6-screen information architecture above, platform-specific OS capabilities adapt cleanly at well-defined seams:
+While all mobile clients share the exact visual hierarchy, color tokens, typography, and 8-screen reference set above, platform-specific OS capabilities adapt cleanly at well-defined seams:
 
 | Capability Seam | Android 16+ (Jetpack Compose) | HarmonyOS 7.0+ (DroiTong Container) | iOS / iPadOS (SwiftUI + NetworkExtension) |
 | --- | --- | --- | --- |

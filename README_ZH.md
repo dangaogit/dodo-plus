@@ -169,6 +169,8 @@ tls:
 auth:
   require_session: true
   users_file: /etc/dodo-plus/users.yaml
+# 可选：云端共享域名分流规则（客户端认证后拉取，修改文件后执行 `sudo dodo-server --profile /etc/dodo-plus/server.yaml --apply-cloud-rules` 离线校验并向所有在线客户端动态推送）
+# cloud_rules_file: /etc/dodo-plus/cloud-rules.yaml
 ```
 
 随后在云厂商安全组与服务器系统防火墙（`ufw` 或 `firewalld`）中放行 **`443/udp`**（若启用了 `tls_tcp`，同时放行 **`8443/tcp`**）。更多容器部署与 Linux 内核 BBR 调优说明见 [`docs/deploy-server.md`](docs/deploy-server.md) 与 [`docs/production-server.md`](docs/production-server.md)。

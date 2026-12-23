@@ -495,3 +495,217 @@ impl ScreenProps {
         Self { model }
     }
 }
+
+/// Wrap entire panes instead of shrinking dense tables beyond their column budget.
+pub(crate) fn wrapping_row(gap: f64) -> LayoutPatch {
+    LayoutPatch {
+        flex_wrap: Some(oxiview::style::FlexWrap::Wrap),
+        row_gap: Some(px(gap)),
+        ..LayoutPatch::row(px(gap))
+            .width(Length::Percent(1.0))
+            .align_items(Alignment::Start)
+    }
+}
+
+pub(crate) fn filter_track<T: Copy + PartialEq + 'static>(
+    selected: Signal<T>,
+    options: [(T, &'static str, View); 3],
+) -> View {
+    seg_track(options.map(|(value, title, caption)| {
+        seg_option(selected, value, title, caption, move || {
+            let _ = selected.set_if_changed(value);
+        })
+        .style_patch(StylePatch::layout(
+            LayoutPatch::new()
+                .height(px(24.0))
+                .padding(Edges::horizontal(px(6.0))),
+        ))
+    }))
+    .style_patch(StylePatch::layout(LayoutPatch::new().height(px(30.0))))
+}
+
+/// Draw the cloud instead of relying on a platform font having a ☁ glyph.
+pub(crate) fn cloud_label(dark: Signal<bool>, caption: View) -> View {
+    use oxiview::base::{CornerRadii, Rect};
+    use oxiview::style::linear::LinearPalette;
+    use oxiview::window::{Brush, Primitive};
+    let icon = node()
+        .style_patch(StylePatch::layout(
+            LayoutPatch::new().size(px(13.0), px(12.0)).fixed(),
+        ))
+        .bind_content(move || {
+            let color = LinearPalette::for_dark(dark.get()?).text_primary;
+            Ok([
+                (0., 5., 13., 10., 2.5),
+                (3., 2., 10., 9., 3.5),
+                (8., 4., 12., 8., 2.),
+            ]
+            .into_iter()
+            .map(|(x, y, r, b, radius)| {
+                Primitive::Fill(
+                    Rect::new(x, y, r, b),
+                    CornerRadii::uniform(radius),
+                    Brush::Solid(color),
+                )
+            })
+            .collect())
+        });
+    node()
+        .style_patch(StylePatch::layout(
+            LayoutPatch::row(px(3.0)).align_items(Alignment::Center),
+        ))
+        .child(icon)
+        .child(caption)
+}
+
+pub(crate) fn source_badge(model: &AppModel, source: crate::rules::RuleSource) -> View {
+    use crate::rules::RuleSource;
+    let loc = model.locale;
+    let (bg, caption) = match source {
+        RuleSource::Cloud => (
+            roles::ACCENT_BADGE,
+            cloud_label(
+                model.dark,
+                tlabel(loc, "云端", "Cloud", TypeRole::CaptionXs, roles::INK),
+            ),
+        ),
+        RuleSource::Custom => (
+            roles::NEUTRAL_BADGE,
+            tlabel(loc, "自定义", "Custom", TypeRole::CaptionXs, roles::SECONDARY),
+        ),
+        RuleSource::Default => return tlabel(loc, "默认", "Default", TypeRole::CaptionXs, roles::MUTED),
+    };
+    node()
+        .theme_type(bg)
+        .style_patch(StylePatch::layout(
+            LayoutPatch::row(px(0.0))
+                .height(px(20.0))
+                .align_items(Alignment::Center)
+                .padding(Edges::horizontal(px(5.0)))
+                .border_width(Edges::all(1.0)),
+        ))
+        .child(caption)
+}
+
+/// Fixed-height rows in a native scrolling viewport. Keep the header outside
+/// the viewport and reserve the scrollbar gutter (12 pt + 4 pt gap) there.
+pub(crate) fn virtual_rows<T: Clone + 'static>(
+    name: &'static str,
+    max_rows: usize,
+    items: impl Fn() -> Result<Vec<T>, ReactiveError> + 'static,
+    render: impl Fn(T) -> View + 'static,
+) -> View {
+    use oxiview::{ScrollArea, VirtualList, base::Size};
+    use std::{cell::RefCell, rc::Rc};
+    const ROW: f64 = 32.0;
+    component(move || {
+        let data = signal(Rc::new(Vec::<T>::new())).map_err(|e| UiError::Reactive(e.to_string()))?;
+        effect(move || data.set(Rc::new(items()?))).map_err(|e| UiError::Reactive(e.to_string()))?;
+        let viewport = node().on_setup(move |tree, id| {
+            tree.set_scroll_content_extent(id, Size::default())?;
+            let scroll = tree.scroll_signal(id)?;
+            let sender = tree.scoped_command_sender(id)?;
+            let list = VirtualList::new(ROW, 2).map_err(|e| UiError::View(e.to_string()))?;
+            let cache = Rc::new(RefCell::new((list, Rc::new(Vec::new()))));
+            let pending = Rc::new(std::cell::Cell::new(None));
+            let render = Rc::new(render);
+            effect(move || {
+                let rows = data.get()?;
+                scroll.get()?;
+                let cache = cache.clone();
+                let pending = pending.clone();
+                let render = render.clone();
+                sender
+                    .update(id, move |tree| {
+                        // Mounting rows can synchronously dispatch a scrollbar update.
+                        // Drain the newest snapshot after the current reconciliation.
+                        pending.set(Some(rows));
+                        let Ok(mut cache) = cache.try_borrow_mut() else {
+                            return Ok(());
+                        };
+                        let (list, last) = &mut *cache;
+                        let err = |e: oxiview::widgets::CollectionError| UiError::View(e.to_string());
+                        while let Some(rows) = pending.take() {
+                            if !Rc::ptr_eq(last, &rows) {
+                                list.clear(tree).map_err(err)?;
+                                list.set_rows(0..rows.len() as u64).map_err(err)?;
+                                tree.set_scroll_content_extent(id, Size::new(0.0, list.total_height()))?;
+                                *last = rows.clone();
+                            }
+                            let state = tree.scroll_state(id)?;
+                            list.reconcile(tree, id, state.offset.y(), state.viewport, |row| {
+                                render(rows[row.index].clone())
+                            })
+                            .map_err(err)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| ReactiveError::User(e.to_string()))
+            })
+            .map_err(|e| UiError::Reactive(e.to_string()))?;
+            Ok(())
+        });
+        let area = ScrollArea::default().virtual_vertical(name, viewport)?;
+        Ok(node()
+            .bind_style(move || {
+                let mut style = oxiview::style::Style::default();
+                style.layout.height = px(ROW * data.get()?.len().clamp(1, max_rows) as f64);
+                style.layout.flex_shrink = 0.0;
+                Ok(style)
+            })
+            .child(area))
+    })
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use oxiview::{
+        NodeId, UiTree,
+        base::{Point, Size},
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn virtual_rows_reach_last_record_and_reconcile_after_filtering() {
+        fn viewport(tree: &UiTree, id: NodeId) -> Option<NodeId> {
+            if tree.scroll_state(id).is_ok() {
+                return Some(id);
+            }
+            tree.children(id)
+                .unwrap()
+                .iter()
+                .find_map(|&child| viewport(tree, child))
+        }
+        let mut tree = UiTree::new().unwrap();
+        let count = signal(100).unwrap();
+        let built = Rc::new(RefCell::new(Vec::new()));
+        let rows = built.clone();
+        let table = virtual_rows(
+            "Records",
+            6,
+            move || Ok((0..count.get()?).collect()),
+            move |n| {
+                rows.borrow_mut().push(n);
+                node()
+            },
+        );
+        tree.mount(tree.root(), table).unwrap();
+        let flush = |tree: &mut UiTree| {
+            for _ in 0..2 {
+                tree.flush_updates(Size::new(480., 192.), |_, _, _| {}).unwrap();
+            }
+        };
+        flush(&mut tree);
+        assert!(!built.borrow().contains(&99));
+        let id = viewport(&tree, tree.root()).unwrap();
+        tree.set_scroll_offset(id, Point::new(0., 3200.)).unwrap();
+        flush(&mut tree);
+        assert!(built.borrow().contains(&99));
+        built.borrow_mut().clear();
+        count.set(1).unwrap();
+        flush(&mut tree);
+        assert_eq!(tree.scroll_offset(id).unwrap().y(), 0.);
+        assert_eq!(*built.borrow(), [0]);
+    }
+}

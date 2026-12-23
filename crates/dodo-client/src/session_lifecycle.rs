@@ -826,6 +826,21 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
             st.tun_fd = tun_fd;
         }
         st.session_was_up = true;
+        if (!user.is_empty() || session_tok.is_some())
+            && peer_capacity.as_ref().is_some_and(|caps| {
+                caps.features
+                    .iter()
+                    .any(|f| f == dodo_transport::CLOUD_RULES_FEATURE)
+            })
+        {
+            let subscription =
+                subscribe_cloud_rules(Arc::downgrade(state), conn.clone(), st.session_gen);
+            st.cloud_rules_task = Some(tokio::spawn(async move {
+                if let Err(e) = subscription.await {
+                    debug!(error = %e, "cloud rules subscription ended");
+                }
+            }));
+        }
         (st.session_gen, st.health.clone(), st.traffic.clone())
     };
 
@@ -1115,6 +1130,10 @@ impl AppState {
     }
 
     pub(super) fn clear_transport(&mut self) {
+        if let Some(task) = self.cloud_rules_task.take() {
+            task.abort();
+        }
+        self.cloud_rules_synced = false;
         if let Some(p) = &mut self.platform {
             p.parked = None;
         }
@@ -1152,5 +1171,47 @@ impl AppState {
             self.dns_neg.clear();
         }
         self.session_gen = self.session_gen.wrapping_add(1);
+    }
+}
+
+async fn subscribe_cloud_rules(
+    state: std::sync::Weak<Mutex<AppState>>,
+    conn: Connection,
+    session_id: u64,
+) -> Result<()> {
+    let (mut send, mut recv) = conn
+        .open_stream(dodo_transport::StreamKind::CloudRules)
+        .await?;
+    send.finish()?;
+    loop {
+        let mut header = [0; 4];
+        recv.read_exact(&mut header).await?;
+        let len = u32::from_be_bytes(header) as usize;
+        anyhow::ensure!(
+            len <= dodo_core::MAX_CLOUD_WIRE_BYTES,
+            "cloud rules frame too large"
+        );
+        let mut body = vec![0; len];
+        recv.read_exact(&mut body).await?;
+        let snap = dodo_core::CloudRulesWireSnapshot::decode_frame_body(&body)?;
+        let Some(state) = state.upgrade() else {
+            return Ok(());
+        };
+        let mut st = state.lock().await;
+        if st.session_gen != session_id || !st.connected {
+            return Ok(());
+        }
+        let cfg = st.config_doc.clone();
+        st.cloud_rules = snap.rules;
+        st.rebuild_effective_rules(cfg)?;
+        st.cloud_rules_rev = snap.revision;
+        st.cloud_rules_endpoint = Some(st.transport_key.clone());
+        st.cloud_rules_synced = true;
+        info!(
+            rev = snap.revision,
+            count = st.cloud_rules.len(),
+            sync_cloud = st.config_doc.sync_cloud,
+            "cloud rules synced"
+        );
     }
 }

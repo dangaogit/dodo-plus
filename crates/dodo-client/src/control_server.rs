@@ -141,6 +141,11 @@ pub struct AppState {
     dns_epoch: watch::Sender<u64>,
     /// Last successfully loaded rules document (for export / reload).
     config_doc: Config,
+    cloud_rules: Vec<dodo_core::CloudDomainRule>,
+    cloud_rules_rev: u64,
+    cloud_rules_synced: bool,
+    cloud_rules_endpoint: Option<String>,
+    cloud_rules_task: Option<JoinHandle<()>>,
     /// Path used by last `load_config` with `path` (hot-reload stub).
     last_config_path: Option<PathBuf>,
     /// mtime of `last_config_path` when last loaded (file-watch hot reload).
@@ -172,6 +177,8 @@ pub struct AppState {
 
 #[derive(Clone)]
 struct CachedDns {
+    rule_source: String,
+    matched_rule: Option<String>,
     ip: std::net::Ipv4Addr,
     outbound: String,
     upstream: String,
@@ -204,6 +211,47 @@ impl AppState {
             helper: (!self.no_helper).then(|| self.helper_sock.clone()),
         })
     }
+    // Compile before replacing the active config, including on file-watch reloads.
+    fn rebuild_effective_rules(&mut self, cfg: Config) -> Result<(), dodo_core::RuleError> {
+        let cloud = if cfg.sync_cloud {
+            self.cloud_rules.as_slice()
+        } else {
+            &[]
+        };
+        let rules = RuleEngine::from_config_with_cloud(&cfg, cloud)?;
+        self.mode = cfg.mode;
+        self.delivery.replace(cfg.clone(), rules.clone());
+        self.rules = rules;
+        self.config_doc = cfg;
+        self.dns_cache.clear();
+        self.dns_neg.clear();
+        self.dns_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        Ok(())
+    }
+
+    fn cloud_response(&self) -> ControlResponse {
+        ControlResponse::CloudRules {
+            sync_cloud: self.config_doc.sync_cloud,
+            connected: self.connected,
+            authenticated: self.connected && self.cloud_rules_synced,
+            server: self
+                .server_str
+                .clone()
+                .or_else(|| self.server.map(|s| s.to_string())),
+            revision: self.cloud_rules_rev,
+            rules: self
+                .cloud_rules
+                .iter()
+                .map(|r| dodo_bridge::control::CloudRuleInfo {
+                    kind: r.kind.as_tag().into(),
+                    payload: r.payload.clone(),
+                    policy: r.policy.clone(),
+                })
+                .collect(),
+        }
+    }
+
     pub fn new(cfg: &ControlConfig) -> Self {
         let rules = RuleEngine::from_config(&cfg.initial_config)
             .expect("initial config must build a valid RuleEngine");
@@ -287,6 +335,11 @@ impl AppState {
                 .map(|p| p.ipv6)
                 .unwrap_or_default(),
             config_doc: cfg.initial_config.clone(),
+            cloud_rules: Vec::new(),
+            cloud_rules_rev: 0,
+            cloud_rules_synced: false,
+            cloud_rules_endpoint: None,
+            cloud_rules_task: None,
             last_config_path: cfg.initial_config_path.clone(),
             config_mtime: cfg
                 .initial_config_path
@@ -432,9 +485,9 @@ async fn do_set_mode(state: &SharedState, mode: Mode) -> Result<ControlResponse>
     }
     {
         let mut st = state.lock().await;
-        st.mode = mode;
-        st.rules.set_mode(mode);
-        st.delivery.set_mode(mode);
+        let mut cfg = st.config_doc.clone();
+        cfg.mode = mode;
+        st.rebuild_effective_rules(cfg)?;
     }
     sync_global_routes(state).await?;
     Ok(ControlResponse::Ok)
@@ -998,6 +1051,21 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 false,
             ),
         },
+        ControlRequest::GetCloudRules => (state.lock().await.cloud_response(), false),
+        ControlRequest::SetSyncCloud { enabled } => {
+            let mut cfg = state.lock().await.config_doc.clone();
+            cfg.sync_cloud = enabled;
+            match apply_config(state, cfg, None).await {
+                Ok(()) => (state.lock().await.cloud_response(), false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: "set_sync_cloud_failed".into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
         ControlRequest::GetConfigYaml => match do_get_config_yaml(state).await {
             Ok(yaml) => (ControlResponse::ConfigYaml { yaml }, false),
             Err(e) => (
@@ -1372,49 +1440,48 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
 }
 
 async fn do_load_config(state: &SharedState, path: Option<&str>, yaml: Option<&str>) -> Result<()> {
-    let explicit_path = path.is_some_and(|s| !s.is_empty());
-    let (cfg, stored_path) = if let Some(p) = path.filter(|s| !s.is_empty()) {
-        let text = std::fs::read_to_string(p).with_context(|| format!("read config path {p}"))?;
-        (
-            dodo_core::parse_config_yaml(&text)
-                .with_context(|| format!("parse config path {p}"))?,
-            Some(PathBuf::from(p)),
-        )
-    } else if let Some(y) = yaml.filter(|s| !s.is_empty()) {
-        let cfg = dodo_core::parse_config_yaml(y).context("parse config yaml")?;
-        if state.lock().await.platform.is_some() {
-            return embedded::apply_rules(state, cfg).await;
-        }
-        // Persist editor applies so rules survive client restart.
+    if let Some(path) = path.filter(|p| !p.is_empty()) {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read config path {path}"))?;
+        let cfg = dodo_core::parse_config_yaml(&text)
+            .with_context(|| format!("parse config path {path}"))?;
+        apply_config(state, cfg, Some(PathBuf::from(path))).await
+    } else if let Some(yaml) = yaml.filter(|y| !y.is_empty()) {
+        let cfg = dodo_core::parse_config_yaml(yaml).context("parse config yaml")?;
+        apply_config(state, cfg, None).await
+    } else {
+        anyhow::bail!("load_config requires path or yaml");
+    }
+}
+
+async fn apply_config(state: &SharedState, cfg: Config, path: Option<PathBuf>) -> Result<()> {
+    if state.lock().await.platform.is_some() {
+        return embedded::apply_rules(state, cfg).await;
+    }
+    let saved = crate::persist::default_rules_path();
+    if path.as_ref() != Some(&saved) {
+        // Do not persist a document with invalid local rules. Cloud rules never enter this file.
+        RuleEngine::from_config(&cfg).context("validate rules")?;
         let serialized = serde_yaml::to_string(&cfg).context("serialize rules")?;
-        let path = crate::persist::write_rules_yaml(&serialized).context("persist rules.yaml")?;
-        // Keep profile.rules in sync so import_profile / get_profile don't show empty rules.
+        crate::persist::write_rules_yaml(&serialized).context("persist rules.yaml")?;
         if let Err(e) = crate::persist::sync_rules_into_profile(&cfg) {
             warn!(error = %e, "sync rules into profile failed");
         }
-        (cfg, Some(path))
-    } else {
-        anyhow::bail!("load_config requires path or yaml");
-    };
-    let engine = RuleEngine::from_config(&cfg).context("build RuleEngine")?;
-    let mtime = if let Some(ref p) = stored_path {
-        std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
-    } else {
-        None
-    };
+    }
     {
         let mut st = state.lock().await;
-        st.mode = cfg.mode;
-        st.delivery.replace(cfg.clone(), engine.clone());
-        st.rules = engine;
-        st.config_doc = cfg.clone();
-        if stored_path.is_some() && (explicit_path || st.last_config_path.is_none()) {
-            st.last_config_path = stored_path;
-            st.config_mtime = mtime;
+        st.rebuild_effective_rules(cfg)
+            .context("build RuleEngine")?;
+        // Inline edits preserve an external file watch. Do not reload our own writes.
+        if path.is_some() || st.last_config_path.as_ref().is_none_or(|p| *p == saved) {
+            let watched = path.unwrap_or(saved);
+            st.config_mtime = std::fs::metadata(&watched)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            st.last_config_path = Some(watched);
         }
-        // Inline put keeps previous watch path (editor apply without dropping hot-reload).
         st.last_error = None;
-        info!(mode = ?cfg.mode, rules = cfg.rules.len(), "config loaded");
+        info!(mode = ?st.mode, rules = st.config_doc.rules.len(), "config loaded");
     }
     if let Err(e) = sync_global_routes(state).await {
         warn!(error = %e, "capture sync after load_config failed");
@@ -1511,6 +1578,16 @@ fn apply_imported_profile_to_state(
     st.kill_switch = profile.kill_switch;
     st.tcp_server = tcp_server;
     st.transport_key = profile.transport_key();
+    if st
+        .cloud_rules_endpoint
+        .as_ref()
+        .is_some_and(|key| key != &st.transport_key)
+    {
+        st.cloud_rules.clear();
+        st.cloud_rules_rev = 0;
+        st.cloud_rules_synced = false;
+        st.cloud_rules_endpoint = None;
+    }
     st.transport = profile.transport.clone();
     st.helper_sock = profile.helper_sock.clone();
     st.no_helper = profile.no_helper;
@@ -1574,7 +1651,7 @@ async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
         !st.connected && !st.want_connected,
         "disconnect before importing a profile"
     );
-    apply_imported_profile_to_state(&mut st, &profile, server, tcp_server, dns_stub);
+    let mut cfg = st.config_doc.clone();
     if let Ok(rules) = profile.load_rules() {
         let disk = crate::persist::load_disk_rules().ok().flatten();
         let chosen = crate::persist::prefer_rules(Some(rules), disk);
@@ -1582,13 +1659,12 @@ async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
         if chosen.rules.is_empty() && !st.config_doc.rules.is_empty() {
             info!("import_profile: keeping live rules (profile/disk rules empty)");
         } else {
-            let engine = dodo_core::RuleEngine::from_config(&chosen)?;
-            st.delivery.replace(chosen.clone(), engine.clone());
-            st.rules = engine;
-            st.config_doc = chosen;
-            st.mode = st.config_doc.mode;
+            cfg = chosen;
         }
     }
+    RuleEngine::from_config(&cfg)?;
+    apply_imported_profile_to_state(&mut st, &profile, server, tcp_server, dns_stub);
+    st.rebuild_effective_rules(cfg)?;
     st.profile_yaml = Some(yaml.to_string());
     if let Err(e) = crate::persist::write_profile_yaml(yaml) {
         warn!(error = %e, "failed to persist imported profile");
@@ -1985,9 +2061,24 @@ async fn lookup_a_direct(
     Ok((ip, format!("direct:{used}")))
 }
 
+fn explain_dns_hit(
+    st: &AppState,
+    name: &str,
+    ip: std::net::Ipv4Addr,
+) -> dodo_core::ClassifyExplain {
+    dodo_core::classify_geo_explain(
+        &st.config_doc,
+        &st.rules,
+        std::net::IpAddr::V4(ip),
+        Some(name),
+        st.server.map(|s| s.ip()),
+        st.delivery.geo().as_deref(),
+    )
+}
+
 async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns> {
     ensure_system_dns(state).await;
-    let (route, connected, pump_up, embedded) = {
+    let (route, connected, pump_up, embedded, epoch) = {
         let st = state.lock().await;
         anyhow::ensure!(!st.holding(), "DNS paused while reconnecting");
         let route = dodo_core::resolve_dns_route_with(
@@ -2001,6 +2092,7 @@ async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns
             st.connected,
             st.pump.is_some(),
             st.platform.is_some(),
+            *st.dns_epoch.borrow(),
         )
     };
 
@@ -2011,9 +2103,13 @@ async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns
     {
         let mut st = state.lock().await;
         if let Some(ip) = st.platform.as_ref().and_then(|p| p.zone.lookup_a(name)) {
+            anyhow::ensure!(*st.dns_epoch.borrow() == epoch, DnsPaused);
+            let exp = explain_dns_hit(&st, name, ip);
             let hit = CachedDns {
+                rule_source: exp.rule_source.as_str().into(),
+                matched_rule: exp.rule,
                 ip,
-                outbound: route.outbound,
+                outbound: exp.outbound,
                 upstream: "zone".into(),
                 via_tunnel: false,
                 via: "zone".into(),
@@ -2176,37 +2272,23 @@ async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns
 
     let _ = do_notify_dns_answers(state, name, &[ip.to_string()]).await;
 
-    let effective_outbound = {
-        let st = state.lock().await;
-        let server_peer = st
-            .server
-            .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
-            .and_then(|s| s.parse().ok());
-        dodo_core::classify_geo_explain(
-            &st.config_doc,
-            &st.rules,
-            std::net::IpAddr::V4(ip),
-            Some(name),
-            server_peer,
-            st.delivery.geo().as_deref(),
-        )
-        .outbound
-    };
-
+    let mut st = state.lock().await;
+    // TracePath also calls this directly, outside the cancellable DNS query wrapper.
+    anyhow::ensure!(*st.dns_epoch.borrow() == epoch, DnsPaused);
+    let exp = explain_dns_hit(&st, name, ip);
     let hit = CachedDns {
+        rule_source: exp.rule_source.as_str().into(),
+        matched_rule: exp.rule,
         ip,
-        outbound: effective_outbound,
+        outbound: exp.outbound,
         upstream: effective_upstream,
         via_tunnel: effective_via_tunnel,
         via,
         at: Instant::now(),
     };
-    {
-        let mut st = state.lock().await;
-        st.dns_cache.insert(name.to_string(), hit.clone());
-        if st.dns_cache.len() > 2048 {
-            st.dns_cache.retain(|_, v| v.at.elapsed() < DNS_CACHE_TTL);
-        }
+    st.dns_cache.insert(name.to_string(), hit.clone());
+    if st.dns_cache.len() > 2048 {
+        st.dns_cache.retain(|_, v| v.at.elapsed() < DNS_CACHE_TTL);
     }
     Ok(hit)
 }
@@ -2361,6 +2443,7 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
                 )
             };
             Ok(ControlResponse::PathTrace {
+                rule_source: Some(exp.rule_source.as_str().into()),
                 target: ip.to_string(),
                 kind: "ipv4".into(),
                 mode,
@@ -2387,13 +2470,16 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
             })
         }
         TraceKind::Domain(name) => {
-            let dns_route = {
+            let (dns_route, domain_match) = {
                 let st = state.lock().await;
-                dodo_core::resolve_dns_route_with(
-                    &st.config_doc,
-                    &st.rules,
-                    &name,
-                    st.system_dns.as_deref(),
+                (
+                    dodo_core::resolve_dns_route_with(
+                        &st.config_doc,
+                        &st.rules,
+                        &name,
+                        st.system_dns.as_deref(),
+                    ),
+                    dodo_core::explain_domain_match(&st.rules, &name),
                 )
             };
             let query = dns_query_uncached(state, &name).await;
@@ -2431,6 +2517,12 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
                 .map(|e| e.outbound.clone())
                 .unwrap_or_else(|| dns_route.outbound.clone());
             Ok(ControlResponse::PathTrace {
+                rule_source: Some(
+                    exp.as_ref()
+                        .map_or(domain_match.source, |e| e.rule_source)
+                        .as_str()
+                        .into(),
+                ),
                 target: name.clone(),
                 kind: "domain".into(),
                 mode,
@@ -2441,8 +2533,11 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
                 country: exp.as_ref().and_then(|e| e.country.clone()),
                 reserved: exp.as_ref().is_some_and(|e| e.reserved),
                 reserved_why: exp.as_ref().and_then(|e| e.reserved_why.clone()),
-                rule_kind: exp.as_ref().map(|e| e.rule_kind.clone()),
-                rule: exp.as_ref().and_then(|e| e.rule.clone()),
+                rule_kind: Some(
+                    exp.as_ref()
+                        .map_or(domain_match.kind, |e| e.rule_kind.clone()),
+                ),
+                rule: exp.as_ref().map_or(domain_match.rule, |e| e.rule.clone()),
                 likely_cn: dodo_core::likely_cn_domain(&name),
                 likely_cn_override: exp.as_ref().is_some_and(|e| e.likely_cn_override),
                 dns_outbound: Some(dns_route.outbound),
@@ -2471,7 +2566,7 @@ fn record_dns_hit(st: &mut AppState, name: &str, hit: &CachedDns) {
         .geo()
         .as_ref()
         .and_then(|g| g.country(std::net::IpAddr::V4(hit.ip)));
-    st.dns_log.record(
+    let entry = st.dns_log.record(
         name,
         hit.ip,
         country,
@@ -2480,6 +2575,8 @@ fn record_dns_hit(st: &mut AppState, name: &str, hit: &CachedDns) {
         &hit.upstream,
         &hit.via,
     );
+    entry.rule_source = Some(hit.rule_source.clone());
+    entry.matched_rule.clone_from(&hit.matched_rule);
 }
 
 async fn dns_log_response(state: &SharedState) -> ControlResponse {
@@ -2491,7 +2588,11 @@ async fn dns_log_response(state: &SharedState) -> ControlResponse {
         .into_iter()
         .map(|e| {
             let pin = crate::dns_log::covering_pin(&st.config_doc, &e.name);
+            // Keep badges current after a pin, even before the next DNS lookup.
+            let exp = explain_dns_hit(&st, &e.name, e.ip);
             dodo_bridge::control::DnsLogEntry {
+                rule_source: Some(exp.rule_source.as_str().into()),
+                matched_rule: exp.rule,
                 name: e.name,
                 suffix: e.suffix,
                 ip: e.ip.to_string(),
@@ -2528,9 +2629,8 @@ async fn do_pin_domain(
         crate::dns_log::pin_domain_rule(&mut cfg, &suffix, &outbound);
         cfg
     };
-    let yaml = serde_yaml::to_string(&cfg).context("serialize pinned rules")?;
-    do_load_config(state, None, Some(&yaml)).await?;
     let count = crate::dns_log::count_domain_rules(&cfg);
+    apply_config(state, cfg, None).await?;
     info!(%suffix, %outbound, domain_rules = count, "pin_domain");
     Ok(ControlResponse::PinResult {
         suffix,
@@ -3003,6 +3103,46 @@ mod trace_target_tests {
         let mut st = super::AppState::new(&cfg);
         st.server_str = Some("203.0.113.10:4433".into());
         st
+    }
+
+    #[test]
+    fn cloud_rules_survive_same_endpoint_only_and_refresh_delivery() {
+        let mut st = make_test_state();
+        let mut profile = dodo_core::ClientProfile::example();
+        st.cloud_rules_endpoint = Some(profile.transport_key());
+        st.cloud_rules_rev = 4;
+        st.cloud_rules =
+            dodo_core::CloudRulesFile::from_yaml_str("- DOMAIN-SUFFIX,cloud.test,Direct")
+                .unwrap()
+                .rules;
+        let cfg = dodo_core::Config {
+            mode: dodo_core::Mode::Rule,
+            default_outbound: Some("REJECT".into()),
+            ..Default::default()
+        };
+        let delivery = st.delivery.clone();
+        let ip = "1.2.3.4".parse().unwrap();
+        for (port, rev, expected) in [
+            (4433, 4, dodo_core::Delivery::Direct),
+            (4444, 0, dodo_core::Delivery::Reject),
+        ] {
+            profile.remote = format!("127.0.0.1:{port}");
+            super::apply_imported_profile_to_state(
+                &mut st,
+                &profile,
+                profile.remote_addr().unwrap(),
+                None,
+                None,
+            );
+            st.dns_neg
+                .insert("cloud.test".into(), std::time::Instant::now());
+            let epoch = *st.dns_epoch.borrow();
+            st.rebuild_effective_rules(cfg.clone()).unwrap();
+            assert_eq!(st.cloud_rules_rev, rev);
+            assert_eq!(delivery.classify(ip, Some("cloud.test")), expected);
+            assert!(st.dns_neg.is_empty());
+            assert_ne!(*st.dns_epoch.borrow(), epoch);
+        }
     }
 
     #[test]

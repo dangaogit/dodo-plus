@@ -1,4 +1,4 @@
-use dodo_server::{capacity, datapath};
+use dodo_server::{capacity, cloud_rules::LiveCloudRules, datapath};
 mod session;
 mod session_registry;
 mod users;
@@ -88,9 +88,15 @@ struct Args {
     #[arg(long)]
     kick: Option<String>,
 
-    /// Admin Unix sock for `list` / `kick <token>` lines.
+    /// Admin Unix socket for session, user and cloud rule commands.
     #[arg(long, default_value = "/tmp/dodo-plus-server-admin.sock")]
     admin_sock: PathBuf,
+
+    /// Validate cloud_rules_file from --profile and request a live broadcast via --admin-sock.
+    #[arg(long, default_value_t = false, requires = "profile",
+        conflicts_with_all = ["add_user", "remove_user", "enable_user", "disable_user",
+            "issue_client_profile", "print_example_config", "verify_config", "kick"])]
+    apply_cloud_rules: bool,
 
     /// Issue a portable client profile YAML (ovpn-like). Requires `--profile` + `--remote`.
     #[arg(long)]
@@ -274,6 +280,36 @@ fn validate_non_loopback_bind(
     Ok(())
 }
 
+fn cloud_path(path: &Path, profile: &ServerProfile) -> Option<PathBuf> {
+    profile
+        .cloud_rules_file
+        .as_ref()
+        .map(|file| path.parent().unwrap_or(Path::new(".")).join(file))
+}
+
+async fn apply_cloud_rules(profile_path: &Path, admin: &Path) -> Result<()> {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    let profile = ServerProfile::from_path(profile_path)?;
+    let path = cloud_path(profile_path, &profile).context("cloud_rules_file not configured")?;
+    LiveCloudRules::validate(&path, 1)?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut stream = tokio::net::UnixStream::connect(admin)
+            .await
+            .with_context(|| format!("connect admin_sock {}", admin.display()))?;
+        stream.write_all(b"reload-cloud-rules\n").await?;
+        read_bounded_line(&mut BufReader::new(stream), ADMIN_LINE_LIMIT)
+            .await?
+            .context("admin_sock closed without a response")
+    })
+    .await
+    .context("admin_sock reload timed out")??;
+    let detail = reply
+        .strip_prefix("ok ")
+        .with_context(|| format!("admin_sock reload failed: {reply}"))?;
+    println!("ok: {detail}");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -288,6 +324,13 @@ async fn main() -> Result<()> {
         .expect("rustls aws-lc-rs");
 
     let args = Args::parse();
+    if args.apply_cloud_rules {
+        return apply_cloud_rules(
+            args.profile.as_deref().context("--profile required")?,
+            &args.admin_sock,
+        )
+        .await;
+    }
     info!(
         version = dodo_core::VERSION,
         git_sha = dodo_core::GIT_SHA,
@@ -418,6 +461,7 @@ async fn main() -> Result<()> {
     let mut datapath = args.datapath;
     let mut require_session = args.require_session;
     let mut auth_gate: Option<SharedAuth> = None;
+    let mut cloud_rules = LiveCloudRules::default();
     let mut users_path: Option<std::path::PathBuf> = None;
     let mut legacy_dodo0 = true;
     let mut capacity = dodo_core::capacity::ServerCapacity::default();
@@ -443,6 +487,9 @@ async fn main() -> Result<()> {
         let report =
             profile.verify_with_insecure_dev(&opts, args.insecure_allow_unauthenticated)?;
         info!(summary = %report.summary, "server profile verified");
+        if let Some(file) = cloud_path(path, &profile) {
+            cloud_rules = LiveCloudRules::open(file)?;
+        }
         listen = profile.listen_addr()?;
         if tcp_listen.is_none() {
             tcp_listen = profile
@@ -525,10 +572,11 @@ async fn main() -> Result<()> {
             Some(dodo_core::quic_limits::quic_stream_window_bytes() / 1024);
     }
     capacity.validate()?;
-    let runtime = capacity::ServerRuntime::with_clients_and_egress(
+    let runtime = capacity::ServerRuntime::with_cloud_rules(
         capacity.resolve_for_clients(&dodo_core::capacity::Resources::detect(), args.max_clients),
         args.max_clients,
         egress_policy,
+        Arc::new(cloud_rules),
     );
     anyhow::ensure!(
         runtime.limits.max_tcp_connections > 0
@@ -573,11 +621,8 @@ async fn main() -> Result<()> {
         socket,
         quic_runtime,
     )?;
-    let registry = if require_session {
-        Some(SessionRegistry::new(args.max_clients))
-    } else {
-        None
-    };
+    let sessions = SessionRegistry::new(args.max_clients);
+    let registry = require_session.then(|| sessions.clone());
     info!(
         version = dodo_core::VERSION,
         git_sha = dodo_core::GIT_SHA,
@@ -626,12 +671,13 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
-    if let Some(ref reg) = registry {
+    // Local management remains available for an explicitly configured file even
+    // on a dev listener. Only registered session owners may subscribe remotely.
+    if require_session || runtime.cloud_rules.is_configured() {
         let admin = args.admin_sock.clone();
-        let reg = reg.clone();
-        let live_users = live_users.clone();
+        let cloud = runtime.cloud_rules.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_admin_sock(admin, reg, live_users).await {
+            if let Err(e) = run_admin_sock(admin, sessions, live_users, cloud).await {
                 warn!(error = %e, "admin sock exited");
             }
         });
@@ -843,6 +889,7 @@ async fn run_admin_sock(
     path: PathBuf,
     registry: SessionRegistry,
     users: Option<Arc<std::sync::Mutex<users::LiveUsers>>>,
+    cloud: Arc<LiveCloudRules>,
 ) -> Result<()> {
     use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -855,7 +902,7 @@ async fn run_admin_sock(
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 0600 {}", path.display()))?;
     }
-    info!(path = %path.display(), "admin sock listening (list|kick <token>)");
+    info!(path = %path.display(), "admin sock listening");
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(pair) => pair,
@@ -890,6 +937,7 @@ async fn run_admin_sock(
         }
         let reg = registry.clone();
         let users = users.clone();
+        let cloud = cloud.clone();
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
             let mut reader = BufReader::with_capacity(ADMIN_LINE_LIMIT, r);
@@ -906,6 +954,18 @@ async fn run_admin_sock(
                     }
                 } else {
                     match cmd {
+                    "cloud-rules" => {
+                        let snap = cloud.snapshot();
+                        format!("rev={} count={} sha256={}\n", snap.revision, snap.rules.len(), snap.sha256)
+                    }
+                    "reload-cloud-rules" => {
+                        let live = cloud.clone();
+                        match tokio::task::spawn_blocking(move || live.reload_from_disk()).await {
+                            Ok(Ok(snap)) => format!("ok reloaded cloud_rules rev={} count={} sha256={:.12}\n", snap.revision, snap.rules.len(), snap.sha256),
+                            Ok(Err(e)) => format!("err {}\n", format!("{e:#}").replace(['\n', '\r'], " ")),
+                            Err(e) => format!("err {e}\n"),
+                        }
+                    }
                     "list" => {
                         let list = reg.list();
                         list.iter()
@@ -933,7 +993,7 @@ async fn run_admin_sock(
                             dodo_core::prometheus_fd_metrics()
                         )
                     }
-                    _ => "err unknown (list|kick <token>|count|health|metrics|version|users|user-add|user-del|user-on|user-off|reload-users)\n".into(),
+                    _ => "err unknown (list|kick <token>|count|health|metrics|version|users|user-add|user-del|user-on|user-off|reload-users|cloud-rules|reload-cloud-rules)\n".into(),
                 }
                 };
                 if w.write_all(reply.as_bytes()).await.is_err() {

@@ -515,6 +515,8 @@ pub struct TlsTcpListener {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_rules_file: Option<PathBuf>,
     #[serde(default)]
     pub quic: ServerQuic,
     #[serde(default = "kind_server")]
@@ -657,7 +659,7 @@ impl ProfileError {
 #[derive(Debug, Clone, Default)]
 pub struct VerifyOptions {
     pub strict_files: bool,
-    /// Directory used to resolve a relative `auth.users_file`.
+    /// Directory used to resolve a relative `auth.users_file` and `cloud_rules_file`.
     pub base_dir: Option<PathBuf>,
 }
 
@@ -691,6 +693,7 @@ impl ServerProfile {
     pub fn example() -> Self {
         Self {
             kind: kind_server(),
+            cloud_rules_file: None,
             quic: ServerQuic::default(),
             listen: "127.0.0.1:4433".into(),
             tls_tcp: None,
@@ -865,7 +868,19 @@ impl ServerProfile {
                 notes.push("tls.mode=inline (PEM embedded)".into());
             }
         }
-        let resolved = self.resolve_auth(opts.base_dir.as_deref().unwrap_or(Path::new(".")))?;
+        let base_dir = opts.base_dir.as_deref().unwrap_or(Path::new("."));
+        if let Some(file) = &self.cloud_rules_file {
+            let path = base_dir.join(file);
+            if opts.strict_files || path.try_exists()? {
+                let cloud = crate::CloudRulesFile::from_path(&path).map_err(|e| {
+                    ProfileError::msg(format!("cloud_rules_file {}: {e}", path.display()))
+                })?;
+                notes.push(format!("cloud_rules={}", cloud.rules.len()));
+            } else {
+                notes.push(format!("cloud_rules_file missing: {}", path.display()));
+            }
+        }
+        let resolved = self.resolve_auth(base_dir)?;
         if !self.auth.require_session && (!resolved.users.is_empty() || !resolved.tokens.is_empty())
         {
             return Err(ProfileError::msg(
@@ -1335,6 +1350,7 @@ pub fn issue_client_profile(
         .camouflage
         .unwrap_or_else(|| format!("chrome_quic_v1:{sni}"));
     let rules = opts.rules.unwrap_or_else(|| Config {
+        sync_cloud: true,
         mode: Mode::Rule,
         default_outbound: Some("DIRECT".into()),
         outbounds: vec![

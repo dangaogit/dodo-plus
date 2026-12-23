@@ -57,6 +57,36 @@ fn profile(yaml: &str) -> Result<(ClientProfile, String), MobileError> {
     let report = p.verify(&Default::default()).map_err(invalid)?;
     Ok((p, report.summary))
 }
+
+fn cloud_snapshot(response: Response) -> Result<MobileCloudRulesSnapshot, MobileError> {
+    let Response::CloudRules {
+        sync_cloud,
+        connected,
+        authenticated,
+        server,
+        revision,
+        rules,
+    } = response
+    else {
+        return Err(internal("expected cloud rules"));
+    };
+    Ok(MobileCloudRulesSnapshot {
+        sync_cloud,
+        connected,
+        authenticated,
+        server_endpoint: server,
+        revision,
+        rules: rules
+            .into_iter()
+            .map(|rule| MobileRuleItem {
+                kind: rule.kind,
+                payload: rule.payload,
+                policy: rule.policy,
+            })
+            .collect(),
+    })
+}
+
 #[derive(uniffi::Object)]
 pub struct MobileEngine {
     runtime: Runtime,
@@ -283,6 +313,7 @@ impl MobileEngine {
             country,
             rule_kind,
             rule,
+            rule_source,
             dns_via,
             dns_via_tunnel,
             elapsed_ms,
@@ -301,6 +332,7 @@ impl MobileEngine {
             country,
             rule_kind,
             rule,
+            rule_source,
             dns_via,
             dns_via_tunnel,
             elapsed_ms,
@@ -380,6 +412,43 @@ impl MobileEngine {
         self.request(Request::PinDomain { suffix, outbound })?;
         Ok(self.get_dns_log())
     }
+    pub fn get_cloud_rules(&self) -> MobileCloudRulesSnapshot {
+        let response = self
+            .runtime
+            .block_on(self.client.request(Request::GetCloudRules));
+        cloud_snapshot(response).unwrap_or_else(|_| MobileCloudRulesSnapshot {
+            sync_cloud: rules::sync_cloud_from_config_yaml(
+                &self.get_rules_yaml().unwrap_or_default(),
+            ),
+            connected: false,
+            authenticated: false,
+            server_endpoint: None,
+            revision: 0,
+            rules: Vec::new(),
+        })
+    }
+    pub fn set_sync_cloud(&self, enabled: bool) -> Result<MobileCloudRulesSnapshot, MobileError> {
+        let snapshot = cloud_snapshot(self.request(Request::SetSyncCloud { enabled })?)?;
+        if snapshot.sync_cloud == enabled {
+            return Ok(snapshot);
+        }
+        // Older embedded clients only echo the current snapshot. Patch the top-level
+        // flag in their canonical Config YAML without rebuilding DNS or outbounds.
+        let mut yaml = self.get_rules_yaml()?;
+        let old = format!("sync-cloud: {}", snapshot.sync_cloud);
+        let start = yaml
+            .match_indices(&old)
+            .find(|(i, _)| *i == 0 || yaml[..*i].ends_with('\n'))
+            .map(|(i, _)| i)
+            .ok_or_else(|| internal("missing sync-cloud in engine configuration"))?;
+        yaml.replace_range(start..start + old.len(), &format!("sync-cloud: {enabled}"));
+        self.apply_rules_yaml(yaml)?;
+        let saved = cloud_snapshot(self.request(Request::GetCloudRules)?)?;
+        if saved.sync_cloud != enabled {
+            return Err(internal("sync-cloud change was not applied"));
+        }
+        Ok(saved)
+    }
     pub fn get_rules(&self) -> Vec<MobileRuleItem> {
         rules::rules_from_config_yaml(&self.get_rules_yaml().unwrap_or_default())
             .into_iter()
@@ -397,6 +466,8 @@ impl MobileEngine {
         }
     }
     pub fn apply_rules_yaml(&self, yaml: String) -> Result<(), MobileError> {
+        rules::validate_sync_cloud_yaml(&yaml)
+            .map_err(|message| MobileError::InvalidRules { message })?;
         self.request(Request::PutConfigYaml { yaml })?;
         Ok(())
     }
@@ -406,7 +477,9 @@ impl MobileEngine {
         } else {
             rules::draft_global_proxy()
         };
-        let yaml = rules::rules_to_clash_yaml(&draft, self.get_status().routing_mode.into());
+        let sync_cloud = rules::sync_cloud_from_config_yaml(&self.get_rules_yaml()?);
+        let mode = self.get_status().routing_mode.into();
+        let yaml = rules::rules_to_clash_yaml_with_sync(&draft, mode, sync_cloud);
         self.apply_rules_yaml(yaml.clone())?;
         Ok(yaml)
     }
@@ -467,5 +540,53 @@ impl MobileEngine {
 impl Drop for MobileEngine {
     fn drop(&mut self) {
         self.shutdown()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dodo_bridge::control::{CloudRuleInfo, DnsLogEntry};
+
+    #[test]
+    fn maps_authenticated_cloud_rules_and_dns_provenance() {
+        let cloud = cloud_snapshot(Response::CloudRules {
+            sync_cloud: true,
+            connected: true,
+            authenticated: true,
+            server: Some("edge.test:443".into()),
+            revision: u64::MAX,
+            rules: vec![CloudRuleInfo {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "example.org".into(),
+                policy: "Proxy".into(),
+            }],
+        })
+        .unwrap();
+        assert!(cloud.sync_cloud && cloud.connected && cloud.authenticated);
+        assert_eq!(cloud.server_endpoint.as_deref(), Some("edge.test:443"));
+        assert_eq!(cloud.revision, u64::MAX);
+        assert_eq!(
+            cloud.rules,
+            [MobileRuleItem {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "example.org".into(),
+                policy: "Proxy".into(),
+            }]
+        );
+
+        let entry: DnsLogEntry = serde_json::from_value(serde_json::json!({
+            "name": "api.example.org", "suffix": "example.org", "ip": "192.0.2.1",
+            "outbound": "PROXY", "via_tunnel": true, "upstream": "", "via": "",
+            "hits": 1, "last_unix": 0, "rule_source": "cloud",
+            "matched_rule": "DOMAIN-SUFFIX,example.org"
+        }))
+        .unwrap();
+        let hit = MobileDnsHit::from(entry);
+        assert_eq!(hit.rule_source.as_deref(), Some("cloud"));
+        assert_eq!(
+            hit.matched_rule.as_deref(),
+            Some("DOMAIN-SUFFIX,example.org")
+        );
     }
 }

@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 pub enum StreamKind {
     Ping,
     Auth,
+    CloudRules,
     Pool,
     Ip,
     IpCapsule,
@@ -33,11 +34,14 @@ pub enum StreamKind {
 /// Session peers advertising this feature accept a fresh, empty Ping request
 /// after authentication. Its HTTP response proves both directions still work.
 pub const PATH_PROBE_FEATURE: &str = "path_probe_v1";
+pub const CLOUD_RULES_FEATURE: &str = "cloud_rules_v1";
+
 impl StreamKind {
     fn path(self) -> &'static str {
         match self {
             Self::Ping => "/dodo/v1/ping",
             Self::Auth => "/dodo/v1/auth",
+            Self::CloudRules => "/dodo/v1/cloud-rules",
             Self::Pool => "/dodo/v1/pool",
             Self::Ip | Self::IpCapsule => "/dodo/v1/ip",
             Self::UdpLane => "/dodo/v1/udp-pool",
@@ -112,7 +116,12 @@ impl StreamKind {
             || (expected == Self::Ip
                 && matches!(
                     self,
-                    Self::Ping | Self::Pool | Self::Connect(_) | Self::IpCapsule | Self::UdpLane
+                    Self::Ping
+                        | Self::CloudRules
+                        | Self::Pool
+                        | Self::Connect(_)
+                        | Self::IpCapsule
+                        | Self::UdpLane
                 ))
     }
 
@@ -120,6 +129,7 @@ impl StreamKind {
         match path {
             "/dodo/v1/ping" => Some(Self::Ping),
             "/dodo/v1/auth" => Some(Self::Auth),
+            "/dodo/v1/cloud-rules" => Some(Self::CloudRules),
             "/dodo/v1/pool" => Some(Self::Pool),
             "/dodo/v1/ip" => Some(Self::Ip),
             "/dodo/v1/udp-pool" => Some(Self::UdpLane),
@@ -594,8 +604,11 @@ impl Connection {
             Self::Quic(c) => {
                 ensure!(kind != StreamKind::UdpLane, "UDP lane requires H2");
                 ensure!(
-                    !matches!(kind, StreamKind::Connect(_) | StreamKind::IpCapsule),
-                    "legacy QUIC does not support CONNECT"
+                    !matches!(
+                        kind,
+                        StreamKind::Connect(_) | StreamKind::IpCapsule | StreamKind::CloudRules
+                    ),
+                    "legacy QUIC does not support CONNECT, IP capsules or cloud rules"
                 );
                 let (s, r) = c.open_bi().await?;
                 Ok((SendStream::Quic(s), RecvStream::Quic(r)))
@@ -676,8 +689,11 @@ impl Connection {
             Self::Quic(c) => {
                 ensure!(expected != StreamKind::UdpLane, "UDP lane requires H2");
                 ensure!(
-                    !matches!(expected, StreamKind::Connect(_) | StreamKind::IpCapsule),
-                    "legacy QUIC does not support CONNECT"
+                    !matches!(
+                        expected,
+                        StreamKind::Connect(_) | StreamKind::IpCapsule | StreamKind::CloudRules
+                    ),
+                    "legacy QUIC does not support CONNECT, IP capsules or cloud rules"
                 );
                 let (s, r) = c.accept_bi().await?;
                 Ok(PendingStream {
@@ -1398,6 +1414,21 @@ pub async fn accept_h2_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_rules_requires_authenticated_http_session() {
+        let kind = StreamKind::CloudRules;
+        let request = kind.request("localhost").unwrap();
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.uri().path(), "/dodo/v1/cloud-rules");
+        assert!(!request.headers().contains_key("capsule-protocol"));
+        assert_eq!(StreamKind::from_request(&request), Some(kind));
+        assert!(!kind.allowed_at(StreamKind::Ping));
+        assert!(!kind.allowed_at(StreamKind::Auth));
+        assert!(!kind.allowed_at(StreamKind::Pool));
+        assert!(kind.allowed_at(StreamKind::Ip));
+        assert!(kind.allowed_at(kind));
+    }
+
     #[test]
     fn udp_lane_requires_exact_route_and_capsule_header() {
         let mut request = StreamKind::UdpLane.request("localhost").unwrap();

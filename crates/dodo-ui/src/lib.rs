@@ -95,7 +95,7 @@ const SNAPSHOTS: &[SnapshotSpec] = &[
 /// Mounts the full `.oxi` UI headlessly, cycles every screen, and verifies every
 /// frame rasterizes cleanly without panics or zero-pixel frames.
 pub fn run_headless_check(dark_initial: bool) -> Result<usize, String> {
-    render_all_screens(None, dark_initial)
+    render_all_screens(None, dark_initial, DEFAULT_WINDOW_SIZE, i18n::Locale::Zh)
 }
 
 /// Renders every screen (`S1`–`S6b`) headlessly via CPU rasterizer and writes
@@ -103,21 +103,31 @@ pub fn run_headless_check(dark_initial: bool) -> Result<usize, String> {
 pub fn render_snapshots(out_dir: &Path, dark_initial: bool) -> Result<usize, String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|err| format!("failed to create {}: {err}", out_dir.display()))?;
-    render_all_screens(Some(out_dir), dark_initial)
+    render_all_screens(Some(out_dir), dark_initial, DEFAULT_WINDOW_SIZE, i18n::Locale::Zh)
 }
 
-fn render_all_screens(out_dir: Option<&Path>, dark_initial: bool) -> Result<usize, String> {
+fn render_all_screens(
+    out_dir: Option<&Path>,
+    dark_initial: bool,
+    size: Size,
+    locale: i18n::Locale,
+) -> Result<usize, String> {
     let mut tree = UiTree::new().map_err(|err| err.to_string())?;
     let bridge = ClientBridge::offline();
     let model = AppModel::new(bridge, dark_initial).map_err(|err| err.to_string())?;
+    model.locale.set(locale).map_err(|err| err.to_string())?;
+    model
+        .viewport_width
+        .set(size.width())
+        .map_err(|err| err.to_string())?;
     model.seed_headless_snapshot();
     let host = DodoHost::mount(&mut tree, model.clone(), false).map_err(|err| err.to_string())?;
-    let mut window = ManagedWindow::new(tree, DEFAULT_WINDOW_SIZE, host);
+    let mut window = ManagedWindow::new(tree, size, host);
 
     let scale = 1.0_f64;
     let phys = PhysicalSize {
-        width: DEFAULT_WINDOW_SIZE.width() as u32,
-        height: DEFAULT_WINDOW_SIZE.height() as u32,
+        width: size.width() as u32,
+        height: size.height() as u32,
     };
     let pixel_size = PixelSize {
         width: phys.width,
@@ -137,11 +147,11 @@ fn render_all_screens(out_dir: Option<&Path>, dark_initial: bool) -> Result<usiz
             .map_err(|e| e.to_string())?;
         window
             .tree_mut()
-            .flush_updates(DEFAULT_WINDOW_SIZE, |_, _, _| {})
+            .flush_updates(size, |_, _, _| {})
             .map_err(|e| format!("flush {} failed: {e}", spec.name))?;
         window
             .tree_mut()
-            .flush_updates(DEFAULT_WINDOW_SIZE, |_, _, _| {})
+            .flush_updates(size, |_, _, _| {})
             .map_err(|e| format!("flush2 {} failed: {e}", spec.name))?;
 
         let timing = FrameTiming {
@@ -177,11 +187,11 @@ fn render_all_screens(out_dir: Option<&Path>, dark_initial: bool) -> Result<usiz
     model.tab.set(MainTab::Status).map_err(|e| e.to_string())?;
     window
         .tree_mut()
-        .flush_updates(DEFAULT_WINDOW_SIZE, |_, _, _| {})
+        .flush_updates(size, |_, _, _| {})
         .map_err(|e| format!("flush toggled failed: {e}"))?;
     window
         .tree_mut()
-        .flush_updates(DEFAULT_WINDOW_SIZE, |_, _, _| {})
+        .flush_updates(size, |_, _, _| {})
         .map_err(|e| format!("flush2 toggled failed: {e}"))?;
     let timing = FrameTiming {
         predicted_presentation_timestamp: Duration::from_millis(200),
@@ -223,6 +233,12 @@ mod tests {
     #[test]
     fn headless_renders_all_screens_in_dark_and_light() {
         let count = run_headless_check(true).expect("headless dark check");
+        assert_eq!(count, SNAPSHOTS.len() + 1);
+    }
+
+    #[test]
+    fn minimum_window_renders_english_screens() {
+        let count = render_all_screens(None, false, Size::new(840.0, 540.0), i18n::Locale::En).unwrap();
         assert_eq!(count, SNAPSHOTS.len() + 1);
     }
 

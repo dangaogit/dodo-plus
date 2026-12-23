@@ -83,6 +83,15 @@ pub struct UiRule {
     pub policy: RulePolicy,
 }
 
+pub fn sync_cloud_from_config_yaml(yaml: &str) -> bool {
+    validate_sync_cloud_yaml(yaml).unwrap_or(true)
+}
+
+pub fn validate_sync_cloud_yaml(yaml: &str) -> Result<bool, String> {
+    dodo_core::clash_compat::parse_sync_cloud_yaml(yaml)
+        .map_err(|e| format!("sync-cloud must be true or false: {e}"))
+}
+
 /// Parses either Clash CSV rule lines or native engine structured YAML rules.
 pub fn rules_from_config_yaml(yaml: &str) -> Vec<UiRule> {
     let mut rules = Vec::new();
@@ -144,6 +153,10 @@ pub fn rules_from_config_yaml(yaml: &str) -> Vec<UiRule> {
                 });
                 continue;
             }
+            if let Some(val) = strip_yaml_field(after_dash, "domain-exact:") {
+                pending = Some((RuleKind::Domain, val));
+                continue;
+            }
             if let Some(val) = strip_yaml_field(after_dash, "domain:") {
                 pending = Some((RuleKind::DomainSuffix, val));
                 continue;
@@ -191,12 +204,24 @@ pub fn rules_from_config_yaml(yaml: &str) -> Vec<UiRule> {
 
 /// Serializes visual rules into Clash-style YAML accepted by `put_config_yaml`.
 pub fn rules_to_clash_yaml(rules: &[UiRule], mode: Mode) -> String {
+    render_rules(rules, mode, None)
+}
+
+pub fn rules_to_clash_yaml_with_sync(rules: &[UiRule], mode: Mode, sync_cloud: bool) -> String {
+    render_rules(rules, mode, Some(sync_cloud))
+}
+
+fn render_rules(rules: &[UiRule], mode: Mode, sync_cloud: Option<bool>) -> String {
     let mode_str = match mode {
         Mode::Off => "off",
         Mode::Rule => "rule",
         Mode::Global => "global",
     };
-    let mut lines = vec![format!("mode: {mode_str}"), "rules:".to_string()];
+    let mut lines = vec![format!("mode: {mode_str}")];
+    if let Some(enabled) = sync_cloud {
+        lines.push(format!("sync-cloud: {enabled}"));
+    }
+    lines.push("rules:".to_string());
     for rule in rules {
         if rule.kind == RuleKind::Match {
             lines.push(format!("  - MATCH,{}", rule.policy.as_clash()));
@@ -310,6 +335,30 @@ fn strip_yaml_field(line: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_setting_and_domain_kinds_roundtrip() {
+        let yaml = "mode: rule\nsync-cloud: false\nrules:\n  - DOMAIN,foo.com,Direct\n  - DOMAIN-SUFFIX,bar.com,Proxy\n  - MATCH,Direct\n";
+        let rules = rules_from_config_yaml(yaml);
+        assert_eq!(rules[0].kind, RuleKind::Domain);
+        assert_eq!(rules[1].kind, RuleKind::DomainSuffix);
+        assert_eq!(
+            rules_to_clash_yaml_with_sync(&rules, Mode::Rule, false),
+            yaml
+        );
+        assert!(!sync_cloud_from_config_yaml(yaml));
+        assert!(!validate_sync_cloud_yaml("sync_cloud: false # disabled").unwrap());
+        assert!(validate_sync_cloud_yaml("rules: []").unwrap());
+        assert!(validate_sync_cloud_yaml("").unwrap());
+        for bad in [
+            "sync-cloud: invalid",
+            "sync_cloud: 1",
+            "sync-cloud:",
+            "sync-cloud: 'false'",
+        ] {
+            assert!(validate_sync_cloud_yaml(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn presets_roundtrip_as_serialized_rule_rows() {

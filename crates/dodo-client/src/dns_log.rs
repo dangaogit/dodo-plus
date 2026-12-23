@@ -19,6 +19,8 @@ pub const DOMAIN_RULE_MAX: u32 = 100;
 
 #[derive(Debug, Clone)]
 pub struct DnsHit {
+    pub rule_source: Option<String>,
+    pub matched_rule: Option<String>,
     pub name: String,
     pub suffix: String,
     pub ip: Ipv4Addr,
@@ -46,9 +48,10 @@ impl DnsLog {
         via_tunnel: bool,
         upstream: &str,
         via: &str,
-    ) {
+    ) -> &mut DnsHit {
         let now = unix_now();
-        if let Some(e) = self.entries.iter_mut().find(|e| e.name == name) {
+        if let Some(index) = self.entries.iter().position(|e| e.name == name) {
+            let e = &mut self.entries[index];
             e.ip = ip;
             e.country = country;
             e.outbound = outbound.to_string();
@@ -57,7 +60,7 @@ impl DnsLog {
             e.via = via.to_string();
             e.hits = e.hits.saturating_add(1);
             e.last_unix = now;
-            return;
+            return e;
         }
         if self.entries.len() >= HIT_CAP {
             if let Some(i) = self
@@ -71,6 +74,8 @@ impl DnsLog {
             }
         }
         self.entries.push(DnsHit {
+            rule_source: None,
+            matched_rule: None,
             name: name.to_string(),
             suffix: suggested_suffix(name),
             ip,
@@ -82,6 +87,7 @@ impl DnsLog {
             hits: 1,
             last_unix: now,
         });
+        self.entries.last_mut().unwrap()
     }
 
     pub fn clear(&mut self) {
@@ -260,6 +266,7 @@ mod tests {
     #[test]
     fn pin_moves_existing_to_front() {
         let mut cfg = Config {
+            sync_cloud: true,
             mode: Mode::Rule,
             default_outbound: Some("TUNNEL".into()),
             outbounds: vec![

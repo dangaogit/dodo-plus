@@ -73,6 +73,7 @@ impl PreauthPermit {
 
 /// Process admission pools. Permits cover pending, active and draining owners.
 pub struct ServerRuntime {
+    pub cloud_rules: Arc<crate::cloud_rules::LiveCloudRules>,
     pub limits: ServerLimits,
     pub egress_policy: EgressPolicy,
     pub tcp_connections: Arc<Semaphore>,
@@ -101,9 +102,18 @@ impl ServerRuntime {
     }
 
     pub fn with_clients_and_egress(
+        limits: ServerLimits,
+        clients: usize,
+        egress_policy: EgressPolicy,
+    ) -> Arc<Self> {
+        Self::with_cloud_rules(limits, clients, egress_policy, Default::default())
+    }
+
+    pub fn with_cloud_rules(
         mut limits: ServerLimits,
         clients: usize,
         egress_policy: EgressPolicy,
+        cloud_rules: Arc<crate::cloud_rules::LiveCloudRules>,
     ) -> Arc<Self> {
         // Fair per-session ceiling, leaving two physical slots for handshakes.
         // The global listener semaphore remains the final admission authority.
@@ -113,6 +123,7 @@ impl ServerRuntime {
             .max_tcp_channels
             .min(share.saturating_sub(1) as u32);
         Arc::new(Self {
+            cloud_rules,
             pools: Default::default(),
             egress_policy,
             logical_sessions: Arc::new(Semaphore::new(clients.max(1))),

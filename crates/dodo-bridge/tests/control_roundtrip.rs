@@ -139,6 +139,7 @@ fn trace_path_roundtrip() {
         reserved: false,
         reserved_why: None,
         rule_kind: Some("default".into()),
+        rule_source: Some("default".into()),
         rule: Some("default_outbound: TUNNEL".into()),
         likely_cn: false,
         likely_cn_override: false,
@@ -174,6 +175,8 @@ fn dns_log_and_pin_roundtrip() {
     }
     let res = ControlResponse::DnsLog {
         entries: vec![dodo_bridge::control::DnsLogEntry {
+            rule_source: None,
+            matched_rule: None,
             name: "api2.cursor.sh".into(),
             suffix: "cursor.sh".into(),
             ip: "1.2.3.4".into(),
@@ -194,6 +197,12 @@ fn dns_log_and_pin_roundtrip() {
     let s = serde_json::to_string(&res).unwrap();
     assert!(s.contains("\"op\":\"dns_log\""));
     assert!(s.contains("api2.cursor.sh"));
+    assert!(!s.contains("rule_source") && !s.contains("matched_rule"));
+    let ControlResponse::DnsLog { entries, .. } = serde_json::from_str(&s).unwrap() else {
+        panic!()
+    };
+    assert_eq!(entries[0].rule_source, None);
+    assert_eq!(entries[0].matched_rule, None);
 }
 
 #[test]
@@ -291,4 +300,27 @@ fn status_includes_git_version() {
         }
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[test]
+fn cloud_rules_control_contract() {
+    assert!(matches!(
+        serde_json::from_str(r#"{"op":"get_cloud_rules"}"#).unwrap(),
+        ControlRequest::GetCloudRules
+    ));
+    assert!(matches!(
+        serde_json::from_str(r#"{"op":"set_sync_cloud","enabled":false}"#).unwrap(),
+        ControlRequest::SetSyncCloud { enabled: false }
+    ));
+    let response = r#"{"op":"cloud_rules","sync_cloud":true,"connected":true,"authenticated":true,"revision":42,"rules":[{"kind":"DOMAIN","payload":"foo.com","policy":"Proxy"}]}"#;
+    let parsed: ControlResponse = serde_json::from_str(response).unwrap();
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), response);
+    let old = r#"{"op":"path_trace","target":"foo.com","kind":"domain","mode":"rule","connected":true,"delivery":"tunnel","outbound":"TUNNEL"}"#;
+    assert!(matches!(
+        serde_json::from_str(old).unwrap(),
+        ControlResponse::PathTrace {
+            rule_source: None,
+            ..
+        }
+    ));
 }

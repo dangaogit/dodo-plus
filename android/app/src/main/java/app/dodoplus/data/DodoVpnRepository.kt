@@ -25,6 +25,7 @@ class DodoVpnRepository(
     private val root = context.noBackupFilesDir.resolve("dodo-plus")
     private val vault = KeystoreCredentialVault()
     private val store = ProfileStore(root, vault)
+    private val globalRules = root.resolve("global-rules.yaml")
     private val apps = PerAppConfigStore(root)
     private val geo = GeoIpAssetInstaller(context, root)
     private var journal = CoreJournal(root)
@@ -73,6 +74,10 @@ class DodoVpnRepository(
                 is MobileConnState.Error -> "Error"
             }
             log("VPN · $label")
+            if (!value.running) _rulesState.update {
+                it.copy(cloudAuthenticated = false, cloudConnected = false, cloudEndpoint = profileEndpoint(),
+                    cloudItems = emptyList(), cloudRevision = 0u)
+            }
             _connectionState.value = value
         }
     }
@@ -92,9 +97,11 @@ class DodoVpnRepository(
             throw IllegalStateException("无法载入 dodo-mobile 原生库", e)
         }
         try {
-            store.activeId?.let {
-                try { client.load(store.get(it)) } catch (e: Exception) { failure(e) }
-            }
+            try {
+                val active = store.activeId
+                if (active != null) client.load(store.get(active))
+                else if (globalRules.isFile) client.applyRulesYaml(globalRules.readText())
+            } catch (e: Exception) { failure(e) }
             client.refreshRules()
             _capacity.value = client.getCapacityPrefs()
             _routingMode.value = client.getStatus().routingMode
@@ -124,12 +131,29 @@ class DodoVpnRepository(
         loadedId = p.id
     }
 
-    private fun MobileCoreClient.refreshRules(save: Boolean = false) {
+    private fun profileEndpoint() = profiles.value.firstOrNull { it.id == loadedId }?.endpoint
+
+    private fun MobileCoreClient.refreshRules(save: Boolean = false, cloud: MobileCloudRulesSnapshot = getCloudRules()) {
         val rows = getRules()
         val mode = getStatus().routingMode
-        val yaml = try { clashYaml(mode, rows) } catch (_: IllegalArgumentException) { getRulesYaml() }
-        _rulesState.value = RulesUiState(rows, yaml)
-        if (save) loadedId?.let { store.put(store.get(it).copy(rulesOverride = getRulesYaml())) }
+        val yaml = try { clashYaml(mode, rows, cloud.syncCloud) } catch (_: IllegalArgumentException) { getRulesYaml() }
+        _rulesState.value = RulesUiState(rows, yaml).withCloud(cloud, profileEndpoint())
+        if (save) {
+            val id = loadedId
+            val nativeYaml = getRulesYaml()
+            if (id != null) store.put(store.get(id).copy(rulesOverride = nativeYaml))
+            else if (store.activeId == null) globalRules.replace { it.write(nativeYaml.toByteArray()) }
+        }
+    }
+
+    private fun MobileCoreClient.refreshCloud() {
+        val previous = rulesState.value
+        val cloud = getCloudRules()
+        if (cloud.syncCloud != previous.syncCloud) refreshRules(cloud = cloud)
+        else _rulesState.value = previous.withCloud(cloud, profileEndpoint())
+        if (cloud.authenticated && cloud.syncCloud && cloud.revision != previous.cloudRevision) {
+            log("云端规则已更新 · rev #${cloud.revision} · ${cloud.rules.size} 条")
+        }
     }
 
     private fun MobileCoreClient.select(id: String) {
@@ -244,6 +268,7 @@ class DodoVpnRepository(
                         _liveStats.value = LiveTrafficStats()
                         state(MobileConnState.Connecting)
                         refresh(client.connect())
+                        client.refreshCloud()
                     }
                     connectionState.value.running
                 } catch (e: Exception) {
@@ -272,6 +297,7 @@ class DodoVpnRepository(
         if (platform.service !== service || !connectionState.value.running) return@serial false
         if (pending == null) {
             refresh(getStatus())
+            refreshCloud()
             showDns(getDnsLog())
             val events = journal.read()
             if (events.isNotEmpty()) _logs.update { (it + events).takeLast(300) }
@@ -301,6 +327,7 @@ class DodoVpnRepository(
     private fun MobileCoreClient.stopSession() {
         pending = null
         disconnect()
+        refreshCloud()
         state(MobileConnState.Disconnected)
         _liveStats.value = LiveTrafficStats()
         _networkBanner.value = null
@@ -360,18 +387,18 @@ class DodoVpnRepository(
         }
     }
 
-    suspend fun addRule(kind: String, payload: String, policy: String) = serial {
-        val r = rulesState.value
-        val rows = r.items.toMutableList()
-        val index = rows.indexOfFirst { it.kind == "MATCH" }.takeIf { it >= 0 } ?: rows.size
-        rows.add(index, MobileRuleItem(kind, payload, policy))
-        editRules { applyRulesYaml(clashYaml(routingMode.value, rows)) }
+    suspend fun setSyncCloud(enabled: Boolean) = serial {
+        editRules { setSyncCloud(enabled) }
     }
 
-    suspend fun deleteRule(index: Int) = serial {
-        val r = rulesState.value
-        val rows = r.items.toMutableList().apply { removeAt(index) }
-        editRules { applyRulesYaml(clashYaml(routingMode.value, rows)) }
+    suspend fun addRule(kind: String, payload: String, policy: String) = serial {
+        editRules {
+            applyRulesYaml(rulesState.value.addRuleYaml(routingMode.value, MobileRuleItem(kind, payload, policy)))
+        }
+    }
+
+    suspend fun deleteRule(customIndex: Int) = serial {
+        editRules { applyRulesYaml(rulesState.value.deleteRuleYaml(routingMode.value, customIndex)) }
     }
 
     suspend fun applyPreset(preset: Preset) = serial {

@@ -1,13 +1,12 @@
 //! S5 Advanced screen: DNS hit log (one-click pin), 3-tool Network Toolbox, and Live Core Logs.
 
 use crate::i18n::{Locale, geo_label};
-use crate::state::{
-    AppModel, DiagTool, LogLevel, LogModule, PlatformIntent, UiLogEntry,
-};
+use crate::rules::{DnsOutboundFilter, RuleSource, filter_dns};
+use crate::state::{AppModel, DiagTool, LogLevel, LogModule, PlatformIntent, UiLogEntry};
 use crate::ui::{
-    LayoutExt, action_chip, card_patch, dlabel, hdivider, keyed_for, label, label_ellipsis,
-    localized_control, primary_action, px, roles, secondary_action, seg_option_fill,
-    seg_track_full, show, tlabel, tlabel_ellipsis, typeface,
+    LayoutExt, action_chip, card_patch, dlabel, filter_track, hdivider, keyed_for, label, label_ellipsis,
+    localized_control, primary_action, px, roles, secondary_action, seg_option_fill, seg_track_full, show,
+    source_badge, tlabel, tlabel_ellipsis, typeface, virtual_rows, wrapping_row,
 };
 use dodo_bridge::control::DnsLogEntry;
 use oxiview::style::linear::TypeRole;
@@ -26,11 +25,7 @@ pub(crate) fn advanced_root() -> StylePatch {
 }
 
 pub(crate) fn lower_grid() -> StylePatch {
-    StylePatch::layout(
-        LayoutPatch::row(px(16.0))
-            .width(Length::Percent(1.0))
-            .align_items(Alignment::Start),
-    )
+    StylePatch::layout(wrapping_row(16.0))
 }
 
 pub(crate) fn dns_log_card(model: &AppModel) -> View {
@@ -41,29 +36,57 @@ pub(crate) fn dns_log_card(model: &AppModel) -> View {
     let max_sig = model.dns_rule_max;
     let search_sig = model.dns_search;
     let m_clear = model.clone();
+    let outbound = model.dns_outbound_filter;
+    use DnsOutboundFilter::{All, Direct, Tunnel};
+    let filters = filter_track(
+        outbound,
+        [
+            (All, "全部", "All"),
+            (Tunnel, "仅隧道", "Tunnel only"),
+            (Direct, "仅直连", "Direct only"),
+        ]
+        .map(|(value, zh, en)| {
+            (
+                value,
+                en,
+                dlabel(TypeRole::CaptionXs, roles::INK, move || {
+                    let count = entries_sig
+                        .with(|entries| entries.iter().filter(|entry| value.matches(entry)).count())?;
+                    Ok(format!("{} ({count})", loc.get()?.pick(zh, en)))
+                }),
+            )
+        }),
+    );
 
     let count_badge = dlabel(TypeRole::TabularSm, roles::SECONDARY, move || {
         let l = loc.get()?;
-        let n = entries_sig.get()?.len();
+        let entries = entries_sig.get()?;
+        let n = entries.len();
+        let cloud_hits: u64 = entries
+            .iter()
+            .filter(|entry| entry.rule_source.as_deref() == Some("cloud"))
+            .map(|entry| u64::from(entry.hits))
+            .sum();
         let rc = count_sig.get()?;
         let rm = max_sig.get()?;
         if l == Locale::Zh {
-            Ok(format!("最近 {n} / 100 · 已固定规则 {rc} / {rm}"))
+            Ok(format!(
+                "最近 {n} / 100 · 已固定规则 {rc} / {rm} · 云端命中 {cloud_hits}"
+            ))
         } else {
-            Ok(format!("Recent {n} / 100 · Pinned {rc} / {rm}"))
+            Ok(format!(
+                "Recent {n} / 100 · Pinned {rc} / {rm} · Cloud hits {cloud_hits}"
+            ))
         }
     });
 
     let search = node()
         .style_patch(StylePatch::layout(
-            LayoutPatch::row(px(0.0)).width(px(210.0)).height(px(30.0)).fixed(),
+            LayoutPatch::row(px(0.0)).height(px(30.0)).fill(),
         ))
         .child(localized_control(loc, move |l| {
             TextField::new("")
-                .with_placeholder(l.pick(
-                    "搜索域名、IP、国家或出站…",
-                    "Filter domain, IP, GeoIP…",
-                ))
+                .with_placeholder(l.pick("搜索域名、IP、国家或出站…", "Domain, IP, country or outbound…"))
                 .bound_view("Filter DNS log", typeface(TypeRole::BodySm), search_sig)
         }));
 
@@ -99,14 +122,18 @@ pub(crate) fn dns_log_card(model: &AppModel) -> View {
         },
     );
 
-    // Budgeted columns: fixed columns total ~370pt so 920pt narrow viewport still keeps ~210pt for flex columns with ellipsis.
+    // At 840 pt: 840 - 220 sidebar - 40 margins - 34 card - 2 border
+    // - 2 × 16 scrollbars - 12 padding - 32 gaps - 386 fixed = 82 pt for flex cells.
     let table_header = node()
         .theme_type(roles::TABLE_HEADER)
         .style_patch(StylePatch::layout(
-            LayoutPatch::row(px(6.0))
+            LayoutPatch::row(px(4.0))
                 .height(px(30.0))
                 .align_items(Alignment::Center)
-                .padding(Edges::horizontal(px(10.0)))
+                .padding(Edges {
+                    right: px(22.0),
+                    ..Edges::horizontal(px(6.0))
+                })
                 .border_width(Edges::bottom(1.0))
                 .fixed(),
         ))
@@ -120,15 +147,19 @@ pub(crate) fn dns_log_card(model: &AppModel) -> View {
         ))
         .child(fixed_col(
             tlabel_ellipsis(loc, "IP", "IP", TypeRole::LabelSm, roles::SECONDARY),
-            106.0,
+            88.0,
         ))
         .child(fixed_col(
             tlabel_ellipsis(loc, "GeoIP", "GeoIP", TypeRole::LabelSm, roles::SECONDARY),
-            62.0,
+            46.0,
         ))
         .child(fixed_col(
             tlabel_ellipsis(loc, "出站", "Out", TypeRole::LabelSm, roles::SECONDARY),
-            62.0,
+            58.0,
+        ))
+        .child(fixed_col(
+            tlabel_ellipsis(loc, "来源", "Source", TypeRole::LabelSm, roles::SECONDARY),
+            68.0,
         ))
         .child(flex_col(
             tlabel_ellipsis(loc, "解析器", "Resolver", TypeRole::LabelSm, roles::SECONDARY),
@@ -136,36 +167,25 @@ pub(crate) fn dns_log_card(model: &AppModel) -> View {
         ))
         .child(fixed_col(
             tlabel_ellipsis(loc, "命中", "Hits", TypeRole::LabelSm, roles::SECONDARY),
-            34.0,
+            30.0,
         ))
         .child(fixed_col(
             tlabel_ellipsis(loc, "操作", "Pin", TypeRole::LabelSm, roles::SECONDARY),
-            104.0,
+            96.0,
         ));
 
     let m_rows = model.clone();
-    let rows = keyed_for(
+    let rows = virtual_rows(
+        "DNS records",
+        6,
         move || {
-            let q = search_sig.get()?.trim().to_ascii_lowercase();
-            let list = entries_sig.get()?;
-            let filtered: Vec<DnsLogEntry> = list
-                .into_iter()
-                .filter(|e| {
-                    q.is_empty()
-                        || e.name.to_ascii_lowercase().contains(&q)
-                        || e.suffix.to_ascii_lowercase().contains(&q)
-                        || e.ip.contains(&q)
-                        || e.outbound.to_ascii_lowercase().contains(&q)
-                        || e.country
-                            .as_deref()
-                            .is_some_and(|c| c.to_ascii_lowercase().contains(&q))
-                })
-                .take(30)
-                .collect();
-            Ok(filtered)
+            Ok(filter_dns(
+                entries_sig.get()?,
+                outbound.get()?,
+                &search_sig.get()?,
+            ))
         },
-        |e| format!("{}:{}:{}", e.name, e.hits, e.pinned_outbound.as_deref().unwrap_or("")),
-        move |entry| Ok(dns_row(&m_rows, entry)),
+        move |entry| dns_row(&m_rows, entry),
     );
 
     let table_box = node()
@@ -176,11 +196,7 @@ pub(crate) fn dns_log_card(model: &AppModel) -> View {
             ..Default::default()
         })
         .child(table_header)
-        .child(
-            node()
-                .style_patch(StylePatch::layout(LayoutPatch::column(px(0.0))))
-                .child(rows),
-        );
+        .child(rows);
 
     node()
         .theme_type(roles::CARD)
@@ -188,9 +204,7 @@ pub(crate) fn dns_log_card(model: &AppModel) -> View {
         .child(
             node()
                 .style_patch(StylePatch::layout(
-                    LayoutPatch::row(px(12.0))
-                        .align_items(Alignment::Center)
-                        .justify_content(ContentAlignment::SpaceBetween),
+                    wrapping_row(8.0).align_items(Alignment::Center),
                 ))
                 .child(
                     node()
@@ -201,8 +215,12 @@ pub(crate) fn dns_log_card(model: &AppModel) -> View {
                 .child(
                     node()
                         .style_patch(StylePatch::layout(
-                            LayoutPatch::row(px(8.0)).align_items(Alignment::Center),
+                            LayoutPatch::row(px(8.0))
+                                .align_items(Alignment::Center)
+                                .fill()
+                                .min_width(px(476.0)),
                         ))
+                        .child(filters)
                         .child(search)
                         .child(clear_btn),
                 ),
@@ -237,7 +255,16 @@ fn dns_row(model: &AppModel, entry: DnsLogEntry) -> View {
         ))
         .child(label_ellipsis(&entry.outbound, TypeRole::CaptionXs, out_txt));
 
-    let geo = geo_label(entry.country.as_deref(), loc.get().unwrap_or(Locale::Zh));
+    let geo = oxiview::text("", crate::ui::typeface_single_line(TypeRole::BodySm))
+        .theme_type(roles::SECONDARY)
+        .bind_text(move || {
+            let l = loc.get()?;
+            Ok(if l == Locale::En {
+                entry.country.clone().unwrap_or_else(|| "—".into())
+            } else {
+                geo_label(entry.country.as_deref(), l)
+            })
+        });
     let resolver = if entry.via.is_empty() {
         entry.upstream.clone()
     } else {
@@ -285,10 +312,10 @@ fn dns_row(model: &AppModel, entry: DnsLogEntry) -> View {
     node()
         .theme_type(roles::TABLE_ROW)
         .style_patch(StylePatch::layout(
-            LayoutPatch::row(px(6.0))
+            LayoutPatch::row(px(4.0))
                 .height(px(32.0))
                 .align_items(Alignment::Center)
-                .padding(Edges::horizontal(px(10.0)))
+                .padding(Edges::horizontal(px(6.0)))
                 .border_width(Edges::bottom(1.0))
                 .fixed(),
         ))
@@ -302,27 +329,33 @@ fn dns_row(model: &AppModel, entry: DnsLogEntry) -> View {
         ))
         .child(fixed_col(
             label_ellipsis(&entry.ip, TypeRole::CodeSm, roles::ACCENT_TEXT),
-            106.0,
+            88.0,
         ))
         .child(fixed_col(
-            label_ellipsis(&geo, TypeRole::BodySm, roles::SECONDARY),
-            62.0,
+            geo, 46.0,
         ))
-        .child(fixed_col(out_pill, 62.0))
+        .child(fixed_col(out_pill, 58.0))
+        .child(fixed_col(
+            source_badge(
+                model,
+                RuleSource::from_rpc(entry.rule_source.as_deref(), entry.pinned_outbound.is_some()),
+            ),
+            68.0,
+        ))
         .child(flex_col(
             label_ellipsis(&resolver, TypeRole::CodeSm, roles::MUTED),
             1.5,
         ))
         .child(fixed_col(
             label_ellipsis(&entry.hits.to_string(), TypeRole::TabularSm, roles::SECONDARY),
-            34.0,
+            30.0,
         ))
         .child(fixed_col(
             node()
                 .style_patch(StylePatch::layout(LayoutPatch::row(px(4.0))))
                 .child(direct_btn)
                 .child(tunnel_btn),
-            104.0,
+            96.0,
         ))
 }
 
@@ -399,9 +432,10 @@ pub(crate) fn diagnostics_card(model: &AppModel) -> View {
                 let Some(tr) = trace_sig.get()? else {
                     return Ok(String::new());
                 };
+                let source = RuleSource::from_rpc(tr.rule_source.as_deref(), false).label(l);
                 if l == Locale::Zh {
                     Ok(format!(
-                        "出口: {}  |  IP: {}  |  GeoIP: {}\nDNS: {}  |  分流: {}  |  耗时: {} ms",
+                        "出口: {}  ·  IP: {}  ·  GeoIP: {}\nDNS: {}\n分流: [{source}] {}\n耗时: {} ms",
                         tr.outbound,
                         tr.ip.as_deref().unwrap_or("—"),
                         tr.country.as_deref().unwrap_or("—"),
@@ -411,7 +445,7 @@ pub(crate) fn diagnostics_card(model: &AppModel) -> View {
                     ))
                 } else {
                     Ok(format!(
-                        "Out: {}  |  IP: {}  |  GeoIP: {}\nDNS: {}  |  Rule: {}  |  Elapsed: {} ms",
+                        "Out: {}  ·  IP: {}  ·  GeoIP: {}\nDNS: {}\nRule: [{source}] {}\nElapsed: {} ms",
                         tr.outbound,
                         tr.ip.as_deref().unwrap_or("—"),
                         tr.country.as_deref().unwrap_or("—"),
@@ -488,7 +522,7 @@ pub(crate) fn diagnostics_card(model: &AppModel) -> View {
                 .border_width(Edges::all(1.0))
                 .flex_grow(5.0)
                 .flex_basis(px(0.0))
-                .min_width(px(0.0)),
+                .min_width(px(320.0)),
         ))
         .child(tlabel(loc, "网络工具箱", "Network Toolbox", TypeRole::TitleSm, roles::INK))
         .child(hdivider())
@@ -662,7 +696,7 @@ pub(crate) fn live_logs_card(model: &AppModel) -> View {
                 .border_width(Edges::all(1.0))
                 .flex_grow(7.0)
                 .flex_basis(px(0.0))
-                .min_width(px(0.0)),
+                .min_width(px(400.0)),
         ))
         .child(
             node()
