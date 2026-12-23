@@ -11,7 +11,7 @@ VPN / split-routing platform built end-to-end in Rust.
 | Language | **Rust** for core (tunnel, routing engine, server) and desktop UI |
 | Routing product | **IP / domain / GeoIP** split — partial direct, partial egress, with optional post-auth **cloud-synced shared rules** (`sync-cloud: true\|false`, `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / tunnel-safe `IP-CIDR`) |
 | Split plane | **Capture** on utun + **Delivery** in `dodo-client` (ADR 0003). Not DNS→`/32` pave |
-| Desktop UI | Native **Rust + `oxiview`** (`.oxi` declarative views + Linear Precision `theme.toml`, governed by [`DESIGN.md`](DESIGN.md)), communicating directly with `dodo-client` over the Unix control socket (✅ **macOS Connect Client** shipped; **Windows Connect Client** via Win32/D3D12 + Wintun planned next) |
+| Desktop UI | Native **Rust + `oxiview`** (`.oxi` declarative views + Linear Precision `theme.toml`, governed by [`DESIGN.md`](DESIGN.md)), communicating directly with `dodo-client` over the local control channel (✅ **macOS Connect Client** shipped; **Windows Connect Client** design locked via Win32/D3D12 `oxiview` + `DodoPlusService` + Named Pipe + WHQL Wintun + dynamic WFP — [`docs/windows-client.md`](docs/windows-client.md), [`docs/adr/0011-windows-client-architecture.md`](docs/adr/0011-windows-client-architecture.md)) |
 | Android / HarmonyOS / iOS UI | **Mobile App Design System ([`DESIGN_APP.md`](DESIGN_APP.md), Stitch `projects/13699528872484726557`)**: OpenVPN Connect mobile paradigm; ✅ **Android Connect Client** (**Android 16+ API 36** & **HarmonyOS 7.0+ via DroiTong / 卓易通**) shipped via Kotlin + Jetpack Compose + in-process `crates/dodo-mobile` UniFFI ([`docs/android-client.md`](docs/android-client.md), [`docs/adr/0010-android-client-architecture.md`](docs/adr/0010-android-client-architecture.md)); **iOS Connect Client** (`NEPacketTunnelProvider` + SwiftUI + `dodo-mobile` UniFFI) planned next |
 | **Server deploy** | Production: **AlmaLinux 9 x86_64** and/or **Debian-series**; local CI/dev via **Docker** — see [`docs/deploy-server.md`](docs/deploy-server.md), `./scripts/verify-p3-docker.sh` |
 | Residual cleanup | `--replace` + flock/pidfile; `./scripts/cleanup-dodo-plus.sh`; [`docs/adr/0002-residual-cleanup.md`](docs/adr/0002-residual-cleanup.md) |
@@ -27,7 +27,7 @@ VPN / split-routing platform built end-to-end in Rust.
 | Term | Meaning |
 |------|---------|
 | Core | Rust library: transport session + rule engine + outbound selection |
-| Control socket | JSON-line Unix socket served by `dodo-client` (`/tmp/dodo-plus-client.sock`) consumed directly by `dodo-ui` (`dodo_bridge::control`) |
+| Control socket | JSON-line local control channel served by `dodo-client` (Unix `/tmp/dodo-plus-client.sock` on macOS/Linux; Named Pipe `\\.\pipe\dodo-plus-client` on Windows) consumed directly by `dodo-ui` (`dodo_bridge::control`) |
 | Desktop UI | Unprivileged `dodo-ui` (`dodo-plus`) native `oxiview` window process |
 | Netcfg / Helper | Privileged process for TUN, Capture routes, DNS hijack; companion LaunchDaemon may own `:53` dns-stub |
 | Rule | Match on IP/CIDR, domain, GeoIP → outbound (DIRECT / TUNNEL / REJECT) |
