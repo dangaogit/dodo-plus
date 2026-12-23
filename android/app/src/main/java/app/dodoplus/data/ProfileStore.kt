@@ -6,6 +6,13 @@ import android.provider.OpenableColumns
 import android.util.AtomicFile
 import app.dodoplus.ffi.MobileTransportMode
 import org.json.JSONObject
+import org.snakeyaml.engine.v2.api.LoadSettings
+import org.snakeyaml.engine.v2.api.lowlevel.Compose
+import org.snakeyaml.engine.v2.nodes.MappingNode
+import org.snakeyaml.engine.v2.nodes.Node
+import org.snakeyaml.engine.v2.nodes.ScalarNode
+import org.snakeyaml.engine.v2.nodes.Tag
+import org.snakeyaml.engine.v2.schema.CoreSchema
 import java.io.File
 import java.io.OutputStream
 import java.util.UUID
@@ -30,14 +37,84 @@ internal data class StoredProfile(
     fun summary(active: String?) = ProfileSummary(id, name, endpoint, user, !password.isNullOrEmpty(), transport, id == active)
 }
 
+private data class ServerIdentity(
+    val remote: String, val tcpRemote: String?, val sni: String?,
+    val mode: String, val ca: String?, val caPem: String?,
+)
+
+private class ImportFields(
+    val identity: ServerIdentity?, val user: String?, val password: String?, val tcp: Boolean,
+)
+
+// Read scalar text directly so YAML quoting, block PEMs and numeric-looking passwords
+// survive intact. Never construct objects from profile-supplied tags.
+private fun Node?.fields(): Map<String, Node> {
+    if (this == null) return emptyMap()
+    require(this is MappingNode)
+    return buildMap {
+        for (entry in value) {
+            val key = (entry.keyNode as ScalarNode).value
+            require(key != "<<" && key !in this)
+            put(key, entry.valueNode)
+        }
+    }
+}
+
+private fun Map<String, Node>.scalar(key: String): String? {
+    val node = get(key) ?: return null
+    require(node is ScalarNode)
+    return node.value.takeUnless { node.tag == Tag.NULL }
+}
+
+// Accept the same fenced clipboard input as dodo_core::preprocess_profile_yaml.
+private fun profileDocument(yaml: String): String {
+    val text = yaml.trimStart('\uFEFF').trim()
+    if (!text.startsWith("```")) return yaml
+    return text.removePrefix("```yaml").removePrefix("```yml").removePrefix("```")
+        .removeSuffix("```").trim()
+}
+
+private fun importFields(yaml: String): ImportFields? = try {
+    val settings = LoadSettings.builder().setSchema(CoreSchema()).setCodePointLimit(MAX_PROFILE)
+        .setUseMarks(false).build()
+    val root = Compose(settings).composeString(profileDocument(yaml)).orElseThrow().fields()
+    val transport = root["transport"].fields()
+    val tls = root["tls"].fields()
+    val auth = root["auth"].fields()
+    val remote = root.scalar("remote")
+    val ca = tls.scalar("ca")
+    val pem = tls.scalar("ca_pem")
+    // With no explicit mode or trust material the core defaults to dev.
+    val mode = tls.scalar("mode") ?: when {
+        !pem.isNullOrBlank() -> "inline"
+        ca != null -> "files"
+        else -> "dev"
+    }
+    val identity = if (!remote.isNullOrBlank() && (mode == "inline" || mode == "files")) {
+        ServerIdentity(remote, transport.scalar("tls_tcp_remote"), root.scalar("sni"), mode, ca, pem)
+    } else null
+    ImportFields(identity, auth.scalar("username")?.takeIf { it.isNotEmpty() },
+        auth.scalar("password")?.takeIf { it.isNotEmpty() }, transport.scalar("mode") == "tls_tcp")
+} catch (_: RuntimeException) {
+    // Rust validates imports. An ambiguous/unsupported representation cannot authorize reuse.
+    null
+}
+
 internal fun importedProfile(previous: StoredProfile?, name: String, yaml: String, endpoint: String): StoredProfile {
-    if (previous?.yaml == yaml) return previous
-    val id = previous?.id ?: UUID.randomUUID().toString()
-    val user = Regex("""(?m)^  username:[ \t]*(.+)$""").find(yaml)?.groupValues?.get(1)
-        ?.trim(' ', '"', '\'')?.takeUnless { it in listOf("", "null", "~") }
-    val tcp = Regex("""(?m)^  mode: tls_tcp\s*$""").containsMatchIn(yaml)
-    return StoredProfile(id, name, yaml, endpoint, user, null,
-        if (tcp) MobileTransportMode.TLS_TCP else MobileTransportMode.QUIC)
+    val incoming = importFields(yaml)
+    val existing = previous?.takeIf { it.name == name }
+    val identical = existing?.takeIf { it.yaml == yaml }
+    val trusted = existing?.takeIf {
+        incoming?.identity != null && (identical != null || incoming.identity == importFields(it.yaml)?.identity)
+    }
+    val user = incoming?.user ?: trusted?.user
+    val password = incoming?.password ?: trusted?.password
+    if (identical != null) {
+        if (user == identical.user && password == identical.password) return identical
+        return identical.copy(user = user, password = password)
+    }
+    return StoredProfile(existing?.id ?: UUID.randomUUID().toString(), name, yaml, endpoint, user, password,
+        if (incoming?.tcp == true) MobileTransportMode.TLS_TCP else MobileTransportMode.QUIC)
 }
 
 internal class ProfileStore(root: File, private val vault: KeystoreCredentialVault) {

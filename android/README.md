@@ -3,23 +3,34 @@
 工程入口为此目录，使用 JDK 17 或 21、Android SDK Platform 36 和 Build Tools 35.0.0。将 `ANDROID_HOME` 指向 SDK，或在本目录的 `local.properties` 中指定 `sdk.dir`。
 
 ```sh
-./gradlew assembleDebug testDebugUnitTest lintDebug
+./gradlew testDebugUnitTest assembleDebug assembleRelease lintDebug --no-daemon
 ```
+
+## APK 与签名
+
+- Debug 输出到 `app/build/outputs/apk/debug/app-debug.apk`。Release 输出到 `app/build/outputs/apk/release/app-release.apk`，启用 R8 优化、混淆和资源压缩。`app/proguard-rules.pro` 保留 JNA 与 UniFFI 的反射和回调接口。发布时请按版本归档 `app/build/outputs/mapping/release/mapping.txt`。
+- 正式签名需要同时提供四个非空环境变量。将 `DODO_KEYSTORE_PATH` 设为现有密钥库的路径（推荐绝对路径），`DODO_KEYSTORE_PASSWORD` 设为库密码，`DODO_KEY_ALIAS` 设为签名别名，`DODO_KEY_PASSWORD` 设为私钥密码。请通过本地环境或 CI 的密钥管理功能提供这些值，避免提交密钥和密码。
+- 任一变量为空或文件不存在时，Release 自动用本机 Debug 密钥签名，可直接安装到 Android 16+ 手机或鸿蒙卓易通试用。正式发布前请用 SDK Build Tools 的 `apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk` 核对证书指纹。**Debug 密钥仅供试用**。同包名应用更换签名后无法直接覆盖安装，卸载会清除本地配置和凭据。
+
+## GeoIP 自动注入
+
+Gradle 优先打包手动放入 `app/src/main/assets/GeoLite2-Country.mmdb` 的文件。如果该文件不存在，构建会读取 `DODO_GEOIP_DB` 指定的文件，变量未设置或为空时使用 `~/.config/dodo-plus/GeoLite2-Country.mmdb`。`stageGeoIp` 将找到的数据库复制到 `app/build/generated/geoip/assets/`，以 `assets/GeoLite2-Country.mmdb` 打包到两个 APK。请确认所用数据库具备相应的再分发授权。
+
+缺少数据库时仍可构建。首次启动时，应用仅在沙盒中没有数据库时原子安装内置版本，设置页可手动导入或更新。重置会清除手动导入的数据库。
 
 ## 绑定与运行
 
 - 缺少 `app/src/main/java/app/dodoplus/ffi/dodo_mobile.kt` 时，Gradle 仅为此次构建加入 `app/src/stubFfi/java`。预览版可以查看界面、导入本地示例，无法建立真实 VPN。模拟连接仅供显式启用的单测使用。
 - 真机版使用与 Rust 库同批生成的 Kotlin 绑定。生成时采用 `crates/dodo-mobile/uniffi.toml` 中的包名与错误字段映射。两个 ABI 的动态库分别放在 `app/src/main/jniLibs/arm64-v8a/libdodo_mobile.so` 和 `app/src/main/jniLibs/x86_64/libdodo_mobile.so`。重新运行 Gradle 后自动跳过 stub。只生成 Kotlin 文件足以验证编译，设备连接还需要对应的原生库。
-- 可将有再分发授权的国家库置于 `app/src/main/assets/GeoLite2-Country.mmdb`。首次启动原子安装，缺少资源时可通过设置页导入。重置会清除手动导入的数据库。
 - APK 内的库按未压缩方式打包。用 `zipalign -c -P 16 4 app/build/outputs/apk/debug/app-debug.apk` 校验 ZIP 对齐，并单独检查各 ELF 的 LOAD 段（已使用支持 16 KiB 页对齐的 JNA 5.17.0 AAR）。
 
 ## 系统接口与数据
 
 `DodoApplication` 持有进程唯一的 Repository。Compose、磁贴、通知与 Always-on 共用连接状态。系统授权由 Activity 处理，服务负责前台通知与网络回调。Android 的 `protect(Int)` 返回布尔值，UniFFI 同名方法返回 Unit，因此由服务内的适配器检查结果，失败时向 Rust 抛出 `MobileException.Tun`。TUN fd 在 `detachFd()` 后由 Rust 独占。
 
-Rust 根据真实承载前缀选择 TUN 网段。Android 复核地址冲突、保留虚拟 DNS 与 Fake-IP 路由。当前 v1 接口没有强制重建 TUN 的方法。仅更改应用名单时，若相同规则被核心去重，桥接层会在此次刷新中临时附加分配器忽略的默认前缀，让 Rust 重新执行原子换管，然后恢复真实网络快照。桥接层检查建立回调计数，失败会回滚名单。核心提供显式刷新接口后可移除此兼容逻辑。
+Rust 根据真实承载前缀选择 TUN 网段。Android 复核地址冲突、保留虚拟 DNS 与 Fake-IP 路由。连接或 Holding 期间修改分应用名单时，若 TUN 仍活跃，桥接层直接调用 `reestablishTun()`，并检查平台成功建立 TUN 的计数是否递增。调用失败或未建立新 TUN 时回滚内存与磁盘中的名单。真机版需重新生成包含此方法的 UniFFI 绑定。
 
-沙盒位于 `noBackupFilesDir/dodo-plus/`。每份配置以 UUID 标识，`profiles/*.dodo.yaml` 是加密容器，包含 YAML 原文、凭据与规则覆盖。AES-GCM 使用 Android Keystore 提供的 256 位密钥、随机 IV 和绑定 UUID 的附加认证数据。导入时以名称识别更新，相同原文保留凭据，任何原文变化均清空另存的密码。日志页只读取核心事件的时间与类别，诊断正文由 Rust 脱敏。
+沙盒位于 `noBackupFilesDir/dodo-plus/`。每份配置以 UUID 标识，`profiles/*.dodo.yaml` 是加密容器，包含 YAML 原文、凭据与规则覆盖。AES-GCM 使用 Android Keystore 提供的 256 位密钥、随机 IV 和绑定 UUID 的附加认证数据。导入时以名称识别更新，仅当新旧配置均非开发模式且 `remote`、`transport.tls_tcp_remote`、`sni`、`tls.mode`、`tls.ca` 与 `tls.ca_pem` 一致时保留已存凭据。单独修改规则或备注可保留密码。遇到开发模式、身份变化或无法确认身份时清除旧凭据。新配置中非空的 `auth.username` 和 `auth.password` 分别优先使用。日志页只读取核心事件的时间与类别，诊断正文由 Rust 脱敏。
 
 ## 设备验收
 

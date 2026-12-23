@@ -82,6 +82,18 @@ impl HealthCounters {
             limits: Arc::new(limits),
         }
     }
+
+    pub fn retain_capture_counters(&mut self, prev: &Self) {
+        self.reader = prev.reader.clone();
+        self.tun_read_batches = prev.tun_read_batches.clone();
+        self.tun_readiness_waits = prev.tun_readiness_waits.clone();
+        self.frag_reassembled = prev.frag_reassembled.clone();
+        self.frag_dropped = prev.frag_dropped.clone();
+        self.frag_timeout = prev.frag_timeout.clone();
+        self.udp_datagram_tx = prev.udp_datagram_tx.clone();
+        self.udp_datagram_drops = prev.udp_datagram_drops.clone();
+        self.udp_datagram_too_large = prev.udp_datagram_too_large.clone();
+    }
 }
 
 impl HealthCounters {

@@ -13,14 +13,14 @@ pub async fn lookup_a(stub: SocketAddr, name: &str) -> Result<Ipv4Addr> {
 
 /// UDP A query to `resolver` (e.g. `1.1.1.1:53`). Under global mode this rides the TUN.
 pub async fn lookup_a_at(resolver: SocketAddr, name: &str, wait: Duration) -> Result<Ipv4Addr> {
-    lookup_protected(resolver, name, wait, None).await
+    Ok(lookup_protected(resolver, name, wait, None).await?.ip)
 }
 async fn lookup_protected(
     resolver: SocketAddr,
     name: &str,
     wait: Duration,
     protector: Option<&dyn dodo_core::SocketProtector>,
-) -> Result<Ipv4Addr> {
+) -> Result<DnsAResolution> {
     let name = normalize_qname(name)?;
     let id = fresh_dns_id();
     let q = build_a_query_with_id(&name, id)?;
@@ -76,9 +76,9 @@ async fn lookup_protected(
                 if src != resolver {
                     continue;
                 }
-                match match_a_answer(&buf[..n], id, &name) {
-                    Ok(DnsAMatch::Answer(ip)) => return Ok(ip),
-                    Ok(DnsAMatch::Finished(why)) => bail!("{why}"),
+                match match_a_resolution(&buf[..n], id, &name) {
+                    Ok(DnsAResolutionMatch::Answer(res)) => return Ok(res),
+                    Ok(DnsAResolutionMatch::Finished(why)) => bail!("{why}"),
                     Err(_) => continue,
                 }
             }
@@ -107,15 +107,27 @@ pub async fn lookup_a_hedged_protected(
     hedge: Duration,
     protector: Option<&dyn dodo_core::SocketProtector>,
 ) -> Result<(Ipv4Addr, SocketAddr)> {
+    lookup_a_hedged_resolution(primary, fallbacks, name, wait, hedge, protector)
+        .await
+        .map(|(res, used)| (res.ip, used))
+}
+pub async fn lookup_a_hedged_resolution(
+    primary: SocketAddr,
+    fallbacks: &[SocketAddr],
+    name: &str,
+    wait: Duration,
+    hedge: Duration,
+    protector: Option<&dyn dodo_core::SocketProtector>,
+) -> Result<(DnsAResolution, SocketAddr)> {
     if fallbacks.is_empty() || hedge.is_zero() {
         return lookup_protected(primary, name, wait, protector)
             .await
-            .map(|ip| (ip, primary));
+            .map(|res| (res, primary));
     }
     let primary_fut = lookup_protected(primary, name, wait, protector);
     tokio::pin!(primary_fut);
     tokio::select! {
-        r = &mut primary_fut => return r.map(|ip| (ip, primary)),
+        r = &mut primary_fut => return r.map(|res| (res, primary)),
         _ = tokio::time::sleep(hedge) => {}
     }
     let fb = fallbacks[0];
@@ -123,17 +135,17 @@ pub async fn lookup_a_hedged_protected(
     tokio::pin!(fb_fut);
     tokio::select! {
         r = &mut primary_fut => match r {
-            Ok(ip) => Ok((ip, primary)),
+            Ok(res) => Ok((res, primary)),
             Err(e) if is_finished_dns_err(&e) => Err(e),
-            Err(_) => fb_fut.await.map(|ip| (ip, fb)),
+            Err(_) => fb_fut.await.map(|res| (res, fb)),
         },
         r = &mut fb_fut => match r {
-            Ok(ip) => Ok((ip, fb)),
+            Ok(res) => Ok((res, fb)),
             Err(e) if is_finished_dns_err(&e) => match primary_fut.await {
-                Ok(ip) => Ok((ip, primary)),
+                Ok(res) => Ok((res, primary)),
                 Err(_) => Err(e),
             },
-            Err(_) => primary_fut.await.map(|ip| (ip, primary)),
+            Err(_) => primary_fut.await.map(|res| (res, primary)),
         },
     }
 }
@@ -202,6 +214,13 @@ pub fn parse_a_answer(resp: &[u8]) -> Result<Ipv4Addr> {
     bail!("no A in DNS answer");
 }
 
+/// Resolved IPv4 address plus any CNAME targets traversed in the Answer section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsAResolution {
+    pub ip: Ipv4Addr,
+    pub cnames: Vec<String>,
+}
+
 /// Outcome of a DNS reply that belongs to our query (ID + QNAME matched).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsAMatch {
@@ -210,8 +229,21 @@ pub enum DnsAMatch {
     Finished(&'static str),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsAResolutionMatch {
+    Answer(DnsAResolution),
+    Finished(&'static str),
+}
+
 /// Classify a DNS payload: not-ours → Err; ours with A / negative → Ok.
 pub fn match_a_answer(resp: &[u8], id: u16, name: &str) -> Result<DnsAMatch> {
+    match match_a_resolution(resp, id, name)? {
+        DnsAResolutionMatch::Answer(res) => Ok(DnsAMatch::Answer(res.ip)),
+        DnsAResolutionMatch::Finished(why) => Ok(DnsAMatch::Finished(why)),
+    }
+}
+
+pub fn match_a_resolution(resp: &[u8], id: u16, name: &str) -> Result<DnsAResolutionMatch> {
     if resp.len() < 12 {
         bail!("DNS response truncated");
     }
@@ -230,22 +262,26 @@ pub fn match_a_answer(resp: &[u8], id: u16, name: &str) -> Result<DnsAMatch> {
     }
     let rcode = resp[3] & 0x0f;
     if rcode == 3 {
-        return Ok(DnsAMatch::Finished("NXDOMAIN"));
+        return Ok(DnsAResolutionMatch::Finished("NXDOMAIN"));
     }
     if rcode != 0 {
-        return Ok(DnsAMatch::Finished("rcode"));
+        return Ok(DnsAResolutionMatch::Finished("rcode"));
     }
-    if let Some(ip) = find_a_rdata(resp) {
-        return Ok(DnsAMatch::Answer(ip));
+    if let Some(res) = find_a_and_cnames(resp) {
+        return Ok(DnsAResolutionMatch::Answer(res));
     }
-    Ok(DnsAMatch::Finished("no A"))
+    Ok(DnsAResolutionMatch::Finished("no A"))
 }
 
 /// Accept an A answer only when transaction ID and QNAME match the query.
 pub fn parse_a_answer_for(resp: &[u8], id: u16, name: &str) -> Result<Ipv4Addr> {
-    match match_a_answer(resp, id, name)? {
-        DnsAMatch::Answer(ip) => Ok(ip),
-        DnsAMatch::Finished(why) => bail!("{why}"),
+    Ok(parse_a_resolution_for(resp, id, name)?.ip)
+}
+
+pub fn parse_a_resolution_for(resp: &[u8], id: u16, name: &str) -> Result<DnsAResolution> {
+    match match_a_resolution(resp, id, name)? {
+        DnsAResolutionMatch::Answer(res) => Ok(res),
+        DnsAResolutionMatch::Finished(why) => bail!("{why}"),
     }
 }
 
@@ -327,53 +363,76 @@ fn read_name(pkt: &[u8], mut i: usize) -> Option<(String, usize)> {
     Some((name, i))
 }
 
-fn find_a_rdata(pkt: &[u8]) -> Option<Ipv4Addr> {
-    let mut i = 12;
-    while i < pkt.len() {
+fn skip_dns_name(pkt: &[u8], mut i: usize) -> Option<usize> {
+    let mut labels = 0usize;
+    loop {
+        if i >= pkt.len() || labels > 128 {
+            return None;
+        }
         let len = pkt[i] as usize;
-        i += 1;
         if len == 0 {
-            break;
+            return Some(i + 1);
         }
         if len & 0xc0 == 0xc0 {
-            i += 1;
-            break;
+            if i + 1 >= pkt.len() {
+                return None;
+            }
+            return Some(i + 2);
         }
-        i += len;
+        if len & 0xc0 != 0 || i + 1 + len > pkt.len() {
+            return None;
+        }
+        i += 1 + len;
+        labels += 1;
     }
-    if i + 4 > pkt.len() {
+}
+
+fn find_a_rdata(pkt: &[u8]) -> Option<Ipv4Addr> {
+    find_a_and_cnames(pkt).map(|res| res.ip)
+}
+
+fn find_a_and_cnames(pkt: &[u8]) -> Option<DnsAResolution> {
+    if pkt.len() < 12 {
         return None;
     }
-    i += 4; // qtype + qclass
-
-    while i + 12 <= pkt.len() {
-        if pkt[i] & 0xc0 == 0xc0 {
-            i += 2;
-        } else {
-            while i < pkt.len() {
-                let len = pkt[i] as usize;
-                i += 1;
-                if len == 0 {
-                    break;
-                }
-                i += len;
-            }
-        }
-        if i + 10 > pkt.len() {
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    if ancount == 0 {
+        return None;
+    }
+    let mut i = 12;
+    for _ in 0..qdcount {
+        i = skip_dns_name(pkt, i)?;
+        if i + 4 > pkt.len() {
             return None;
+        }
+        i += 4; // qtype + qclass
+    }
+
+    let mut first_a = None;
+    let mut cnames = Vec::new();
+    for _ in 0..ancount {
+        i = skip_dns_name(pkt, i)?;
+        if i + 10 > pkt.len() {
+            break;
         }
         let rtype = u16::from_be_bytes([pkt[i], pkt[i + 1]]);
         let rdlen = u16::from_be_bytes([pkt[i + 8], pkt[i + 9]]) as usize;
         i += 10;
         if i + rdlen > pkt.len() {
-            return None;
+            break;
         }
-        if rtype == 1 && rdlen == 4 {
-            return Some(Ipv4Addr::new(pkt[i], pkt[i + 1], pkt[i + 2], pkt[i + 3]));
+        if rtype == 1 && rdlen == 4 && first_a.is_none() {
+            first_a = Some(Ipv4Addr::new(pkt[i], pkt[i + 1], pkt[i + 2], pkt[i + 3]));
+        } else if rtype == 5
+            && let Some((cname, _)) = read_name(pkt, i)
+            && !cname.is_empty()
+        {
+            cnames.push(cname);
         }
         i += rdlen;
     }
-    None
+    first_a.map(|ip| DnsAResolution { ip, cnames })
 }
 
 #[cfg(test)]
@@ -665,5 +724,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ip, Ipv4Addr::new(1, 2, 3, 4));
+    }
+
+    #[test]
+    fn hybrid_compressed_owner_and_additional_glue_are_parsed_strictly() {
+        // 1) Answer RR whose owner uses a label + compression pointer (e.g. `cdn` + ptr to `example.com`).
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+        pkt.extend_from_slice(&[0x81, 0x80]);
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
+        pkt.extend_from_slice(&[0, 0, 0, 0]);
+        // QNAME at offset 12: `www` (4B) + `example.com` (offset 16)
+        pkt.extend(encode_name("www.example.com"));
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        // Answer owner: `cdn` + pointer to offset 16 (`example.com`)
+        pkt.extend_from_slice(&[3, b'c', b'd', b'n', 0xc0, 16]);
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[203, 0, 113, 9]);
+        assert_eq!(
+            parse_a_answer_for(&pkt, 0x1234, "www.example.com").unwrap(),
+            Ipv4Addr::new(203, 0, 113, 9)
+        );
+
+        // 2) NODATA response (ANCOUNT = 0, ARCOUNT = 1 with nameserver glue A record)
+        // must NOT treat Additional glue as an Answer A record.
+        let mut nodata_glue = Vec::new();
+        nodata_glue.extend_from_slice(&0x5678u16.to_be_bytes());
+        nodata_glue.extend_from_slice(&[0x81, 0x80]);
+        nodata_glue.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+        nodata_glue.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+        nodata_glue.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+        nodata_glue.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
+        nodata_glue.extend(encode_name("nodata.example.com"));
+        nodata_glue.extend_from_slice(&1u16.to_be_bytes());
+        nodata_glue.extend_from_slice(&1u16.to_be_bytes());
+        nodata_glue.extend(encode_name("ns1.example.com"));
+        nodata_glue.extend_from_slice(&1u16.to_be_bytes()); // glue A in Additional
+        nodata_glue.extend_from_slice(&1u16.to_be_bytes());
+        nodata_glue.extend_from_slice(&60u32.to_be_bytes());
+        nodata_glue.extend_from_slice(&4u16.to_be_bytes());
+        nodata_glue.extend_from_slice(&[198, 51, 100, 53]);
+        assert!(parse_a_answer_for(&nodata_glue, 0x5678, "nodata.example.com").is_err());
     }
 }

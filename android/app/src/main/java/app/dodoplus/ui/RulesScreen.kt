@@ -1,103 +1,258 @@
 package app.dodoplus.ui
 
+import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.dodoplus.data.*
+import app.dodoplus.ffi.MobileRuleItem
+import app.dodoplus.ui.theme.Tokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
-fun RulesScreen(repo: DodoVpnRepository, submit: Submit) {
+internal fun RulesScreen(repo: DodoVpnRepository, submit: Submit) {
+    val t = LocalLanguage.current
     val rules by repo.rulesState.collectAsStateWithLifecycle()
-    val saved by repo.perAppPolicy.collectAsStateWithLifecycle()
-    var policy by remember(saved) { mutableStateOf(saved) }
-    var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
-    var showApps by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    var yaml by remember(rules.yaml) { mutableStateOf(rules.yaml) }
-    var showYaml by remember { mutableStateOf(false) }
-    var suffix by remember { mutableStateOf("") }
-    var direct by remember { mutableStateOf(true) }
-    Page("分流") {
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(!showApps, { showApps = false }, { Text("规则") })
-                FilterChip(showApps, {
-                    showApps = true
-                    if (apps == null) submit { apps = repo.installedApps() }
-                }, { Text("分应用") })
+    var index by rememberSaveable { mutableIntStateOf(0) }
+    var yaml by remember { mutableStateOf(false) }
+    var adding by remember { mutableStateOf(false) }
+    val list = rememberLazyListState()
+    val apps = rememberLazyListState()
+    Column {
+        Header(t("分流策略", "Routing"), if (index == 0) list.canScrollBackward else apps.canScrollBackward) {
+            OutlinedButton({ yaml = true }, Modifier.heightIn(min = 48.dp),
+                border = BorderStroke(1.dp, colors.outlineVariant),
+                colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.surface)) {
+                Text("</>  ", style = mono)
+                Text(t("YAML 源码编辑", "Edit YAML"), style = type.labelMedium, color = colors.onSurface)
             }
         }
-        if (showApps) {
-            item {
-                Panel {
-                    AppMode.entries.forEach { mode ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(policy.mode == mode, { policy = policy.copy(mode = mode) })
-                            Text(when (mode) {
-                                AppMode.AllApps -> "全部应用"
-                                AppMode.BypassSelected -> "绕过选中应用"
-                                AppMode.OnlySelected -> "仅代理选中应用"
-                            })
+        Column(Modifier.padding(horizontal = 16.dp).padding(top = 6.dp)) {
+            Segments(listOf(t("分流规则", "Rules"), t("分应用代理 (Per-App)", "Per-app VPN")), index) { index = it }
+            if (index == 0) Box(Modifier.fillMaxSize()) {
+                RuleList(repo, rules, list, submit)
+                ExtendedFloatingActionButton(onClick = { adding = true },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(bottom = 12.dp),
+                    shape = CircleShape, containerColor = colors.primary, contentColor = colors.onPrimary,
+                    elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp)) {
+                    Glyph(Mark.Plus)
+                    Spacer(Modifier.width(8.dp))
+                    Text(t("新增规则", "Add rule"))
+                }
+            } else AppList(repo, apps)
+        }
+    }
+    if (adding) AddRule(repo) { adding = false }
+    if (yaml) RuleEditor(repo, rules.yaml) { yaml = false }
+}
+
+@Composable
+private fun RuleList(repo: DodoVpnRepository, rules: RulesUiState, list: LazyListState, submit: Submit) {
+    val t = LocalLanguage.current
+    var search by rememberSaveable { mutableStateOf("") }
+    var applied by remember { mutableStateOf<Pair<Preset, String>?>(null) }
+    val matches = remember(search, rules.items) {
+        rules.items.withIndex().filter { (_, r) -> "${r.kind} ${r.payload} ${r.policy}".contains(search.trim(), true) }
+    }
+    LazyColumn(state = list, verticalArrangement = gap, contentPadding = PaddingValues(top = 16.dp, bottom = 88.dp)) {
+        item {
+            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = gap) {
+                Preset.entries.forEach { preset ->
+                    val domestic = preset == Preset.BypassDomestic
+                    val active = applied == (preset to rules.yaml)
+                    Panel(Modifier.weight(1f).fillMaxHeight().heightIn(min = 88.dp).clip(Tokens.panel).clickable {
+                        submit {
+                            repo.applyPreset(preset)
+                            applied = preset to repo.rulesState.value.yaml
                         }
-                    }
-                    Button({ submit { repo.updatePerAppPolicy(policy) } }, enabled = policy != saved) {
-                        Text("应用更改 · 已选 ${policy.packages.size}")
-                    }
-                    if (policy.mode != AppMode.AllApps) OutlinedTextField(query, { query = it },
-                        Modifier.fillMaxWidth(), label = { Text("搜索应用或包名") }, singleLine = true)
-                }
-            }
-            if (policy.mode != AppMode.AllApps) {
-                items(apps.orEmpty().filter { it.name.contains(query, true) || it.packageName.contains(query, true) },
-                    key = { it.packageName }) { app ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(app.packageName in policy.packages, {
-                            policy = policy.copy(packages = if (it) policy.packages + app.packageName
-                                else policy.packages - app.packageName)
-                        })
-                        Column { Heading(app.name); Caption(app.packageName) }
+                    }, border = if (active) colors.primary else colors.outlineVariant, padding = 14.dp, spacing = 4.dp) {
+                        Row {
+                            Text(if (domestic) t("绕过国内", "Bypass China") else t("全局隧道", "Global tunnel"),
+                                Modifier.weight(1f), style = type.labelLarge)
+                            if (active) Glyph(Mark.Check, colors.primary, 18.dp)
+                        }
+                        Caption(if (domestic) t("CN/局域网直连", "CN and LAN direct")
+                            else t("所有流量经远程节点", "Route all traffic through VPN"))
                     }
                 }
             }
-        } else {
-            item {
-                Panel {
-                    Heading("预设规则")
-                    Row {
-                        TextButton({ submit { repo.applyPreset(Preset.BypassDomestic) } }) { Text("绕过国内") }
-                        TextButton({ submit { repo.applyPreset(Preset.GlobalProxy) } }) { Text("全局代理") }
-                    }
-                    OutlinedTextField(suffix, { suffix = it }, Modifier.fillMaxWidth(),
-                        label = { Text("域名后缀") }, singleLine = true)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        FilterChip(direct, { direct = true }, { Text("直连") })
-                        Spacer(Modifier.width(8.dp))
-                        FilterChip(!direct, { direct = false }, { Text("隧道") })
-                        TextButton({ submit {
-                            repo.addRule("DOMAIN-SUFFIX", suffix.trim(), if (direct) "Direct" else "Proxy")
-                            suffix = ""
-                        } }, enabled = suffix.isNotBlank()) { Text("添加") }
-                    }
-                    TextButton({ showYaml = !showYaml }) { Text(if (showYaml) "收起 YAML" else "编辑 YAML") }
-                    if (showYaml) {
-                        OutlinedTextField(yaml, { yaml = it }, Modifier.fillMaxWidth(), minLines = 4, maxLines = 10)
-                        Button({ submit { repo.applyRulesYaml(yaml) } }) { Text("校验并应用") }
-                    }
-                    rules.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+        item { Search(search, t("搜索域名、IP-CIDR 或 GEOIP 规则", "Search domains, IP-CIDR or GEOIP")) { search = it } }
+        item { Text(t("自定义与生效规则", "Routing rules") + " · ${matches.size}", style = mono, color = colors.onSurfaceVariant) }
+        items(matches) { (originalIndex, rule) ->
+            RuleRow(rule) { submit { repo.deleteRule(originalIndex) } }
+        }
+    }
+}
+
+@Composable
+private fun RuleRow(rule: MobileRuleItem, delete: () -> Unit) {
+    val t = LocalLanguage.current
+    Panel(padding = 0.dp) {
+        Row(Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            BoxWithConstraints(Modifier.weight(1f)) {
+                val kind: @Composable () -> Unit = {
+                    Text(rule.kind, Modifier.background(colors.surfaceContainer, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 6.dp, vertical = 3.dp), style = mono.copy(fontSize = 11.sp))
+                }
+                val payload: @Composable () -> Unit = {
+                    Text(rule.payload, style = monoBody, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+                if (maxWidth < 195.dp) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    kind()
+                    payload()
+                } else Row(horizontalArrangement = tight, verticalAlignment = Alignment.CenterVertically) {
+                    kind()
+                    payload()
                 }
             }
-            itemsIndexed(rules.items) { index, rule ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { Heading(rule.payload); Caption("${rule.kind} · ${rule.policy}") }
-                    TextButton({ submit { repo.deleteRule(index) } }) { Text("删除") }
-                }
+            PolicyBadge(rule.policy)
+            ActionIcon(Mark.Trash, t("删除规则", "Delete rule"), delete)
+        }
+    }
+}
+
+@Composable
+private fun RuleEditor(repo: DodoVpnRepository, source: String, close: () -> Unit) {
+    val t = LocalLanguage.current
+    val form = rememberForm()
+    var text by remember { mutableStateOf(source) }
+    val lines = remember(text) { (1..(text.count { it == '\n' } + 1)).joinToString("\n") }
+    Sheet(t("YAML 源码编辑", "Edit YAML"), close) {
+        BoxWithConstraints(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, fieldShape)
+            .heightIn(max = 360.dp).verticalScroll(rememberScrollState()).padding(12.dp)) {
+            val width = maxWidth
+            Row(Modifier.horizontalScroll(rememberScrollState()).widthIn(min = width), horizontalArrangement = gap) {
+                Text(lines, style = monoBody, textAlign = TextAlign.End, color = colors.onSurfaceVariant)
+                BasicTextField(text, { text = it; form.error = null },
+                    Modifier.widthIn(min = (width - 48.dp).coerceAtLeast(48.dp)).heightIn(min = 180.dp), enabled = !form.busy,
+                    textStyle = monoBody.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary))
+            }
+        }
+        Problem(form.error)
+        Primary(t("校验并应用", "Validate and apply"), Modifier.fillMaxWidth(), enabled = text.isNotBlank(), busy = form.busy) {
+            form.run { repo.applyRulesYaml(text); close() }
+        }
+    }
+}
+
+@Composable
+private fun AddRule(repo: DodoVpnRepository, close: () -> Unit) {
+    val t = LocalLanguage.current
+    val form = rememberForm()
+    val kinds = listOf("DOMAIN-SUFFIX", "DOMAIN", "DOMAIN-KEYWORD", "GEOIP", "IP-CIDR")
+    var kind by remember { mutableStateOf(kinds.first()) }
+    var payload by remember { mutableStateOf("") }
+    var policy by remember { mutableIntStateOf(0) }
+    var menu by remember { mutableStateOf(false) }
+    Sheet(t("新增规则", "Add rule"), close) {
+        Box {
+            OutlinedButton({ menu = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = fieldShape) {
+                Text(kind, Modifier.weight(1f), style = monoBody)
+                Chevron(menu)
+            }
+            DropdownMenu(menu, { menu = false }) {
+                kinds.forEach { DropdownMenuItem({ Text(it, style = monoBody) }, { kind = it; menu = false }) }
+            }
+        }
+        OutlinedTextField(payload, { payload = it }, Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text(t("匹配内容", "Match value")) }, textStyle = monoBody, shape = fieldShape)
+        Segments(listOf(t.tunnel, t.direct, t.reject), policy, filled = true) { policy = it }
+        Problem(form.error)
+        Primary(t("添加并应用", "Add and apply"), Modifier.fillMaxWidth(), enabled = payload.isNotBlank(), busy = form.busy) {
+            form.run {
+                repo.addRule(kind, payload.trim(), listOf("Proxy", "Direct", "Reject")[policy])
+                close()
             }
         }
     }
+}
+
+@Composable
+private fun AppList(repo: DodoVpnRepository, list: LazyListState) {
+    val t = LocalLanguage.current
+    val saved by repo.perAppPolicy.collectAsStateWithLifecycle()
+    var draft by remember(saved) { mutableStateOf(saved) }
+    var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val form = rememberForm()
+    LaunchedEffect(repo) { form.run { apps = repo.installedApps() } }
+    val filtered = remember(query, apps) {
+        apps.orEmpty().filter { it.name.contains(query.trim(), true) || it.packageName.contains(query.trim(), true) }
+    }
+    val all = draft.mode == AppMode.AllApps
+    val valid = draft.mode != AppMode.OnlySelected || draft.packages.isNotEmpty()
+    Column(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = tight) {
+            item {
+                Caption(t("卓易通下仅对同容器内的 Android 应用生效。", "On DroiTong, only Android apps in this container are affected."))
+            }
+            item {
+                Segments(listOf(t("全部应用", "All apps"), t("绕过选中应用", "Bypass selected"),
+                    t("仅代理选中应用", "Tunnel selected")), draft.mode.ordinal, filled = true) {
+                    draft = draft.copy(mode = AppMode.entries[it])
+                }
+            }
+            item { Search(query, t("搜索应用或包名", "Find app or package")) { query = it } }
+            if (apps == null && form.busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            if (apps != null && filtered.isEmpty()) item { Caption(t("没有匹配的应用", "No apps found")) }
+            items(filtered, key = { it.packageName }) { app ->
+                val checked = app.packageName in draft.packages
+                Panel(padding = 0.dp) {
+                    Row(Modifier.fillMaxWidth().toggleable(checked, enabled = !all && !form.busy, role = Role.Checkbox) {
+                        draft = draft.copy(packages = if (it) draft.packages + app.packageName else draft.packages - app.packageName)
+                    }.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = gap) {
+                        AppIcon(app)
+                        Column(Modifier.weight(1f)) {
+                            Text(app.name, style = type.titleMedium)
+                            Text(app.packageName, style = mono, color = colors.onSurfaceVariant)
+                        }
+                        Checkbox(checked, null, enabled = !all)
+                    }
+                }
+            }
+        }
+        Problem(form.error)
+        Primary(if (!valid) t("至少选择一个应用", "Select at least one app")
+            else t("应用更改", "Apply changes") + if (all) "" else " · ${draft.packages.size}",
+            modifier = Modifier.fillMaxWidth(), enabled = valid && draft != saved, busy = form.busy) { form.run { repo.updatePerAppPolicy(draft) } }
+    }
+}
+
+@Composable
+private fun AppIcon(app: InstalledApp) {
+    val context = LocalContext.current
+    val bitmap by produceState<ImageBitmap?>(null, app.packageName) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                context.packageManager.getApplicationIcon(app.packageName).toBitmap(112, 112).asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    val icon = bitmap
+    if (icon != null) Image(icon, contentDescription = null, modifier = Modifier.size(38.dp))
+    else Box(Modifier.size(38.dp).background(colors.surfaceContainer, fieldShape),
+        contentAlignment = Alignment.Center) { Text(app.name.take(1), color = colors.onPrimaryContainer) }
 }

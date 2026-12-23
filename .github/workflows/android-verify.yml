@@ -1,0 +1,35 @@
+name: Android verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: '28.2.13676358'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK and NDK
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Test the mobile engine and Kotlin contract
+        run: cargo test -p dodo-mobile --locked
+      - name: Build and verify both ABIs and the signed APK
+        run: ./scripts/build-android.sh --apk --release --verify-align
+      - name: Run Android unit tests
+        run: ./android/gradlew -p android testDebugUnitTest

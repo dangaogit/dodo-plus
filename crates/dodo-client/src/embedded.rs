@@ -283,6 +283,26 @@ impl EmbeddedClient {
     pub async fn reload_geoip(&self, geo: GeoDb) {
         self.state.lock().await.delivery.set_geo(Arc::new(geo));
     }
+    /// Refresh platform-only settings (e.g. per-app VPN) on the live capture.
+    pub async fn reestablish_tun(&self) -> Result<()> {
+        let lifecycle = self.state.lock().await.lifecycle.clone();
+        let _lock = lifecycle.lock().await;
+        let mut st = self.state.lock().await;
+        if st.mode == Mode::Off || !(st.connected || st.holding()) {
+            return Ok(());
+        }
+        let Some((spec, _)) = &st.platform.as_ref().unwrap().active else {
+            return Ok(());
+        };
+        let spec = spec.clone();
+        let released = replace_tun(&self.state, &mut st, spec, None)?;
+        drop(st);
+        // Pending reads/writes may still own the old descriptor until woken.
+        if let Some(done) = released {
+            let _ = done.await;
+        }
+        Ok(())
+    }
     pub async fn network_changed(&self, prefixes: Vec<String>, handover: bool) -> Result<()> {
         let lifecycle = {
             let mut st = self.state.lock().await;
@@ -379,7 +399,7 @@ fn replace_tun(
     st: &mut AppState,
     spec: TunRequest,
     streams: Option<TunnelStreams>,
-) -> Result<()> {
+) -> Result<Option<oneshot::Receiver<()>>> {
     let platform = st.platform.as_ref().unwrap();
     let tun = platform
         .provider
@@ -406,10 +426,10 @@ fn replace_tun(
         start_reader(state, st, device, dns.clone(), streams);
     }
     let platform = st.platform.as_mut().unwrap();
-    platform.released = Some(rx);
+    let released = platform.released.replace(rx);
     platform.active = Some((spec, dns));
     st.tun_name = Some(tun.name);
-    Ok(())
+    Ok(released)
 }
 pub(super) fn install(
     state: &SharedState,
@@ -441,7 +461,7 @@ pub(super) fn install(
         session.install(streams, &opts(st, dns));
         return Ok(());
     }
-    replace_tun(state, st, spec, Some(streams))
+    replace_tun(state, st, spec, Some(streams)).map(drop)
 }
 pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> {
     let rules = RuleEngine::from_config(&cfg)?;
@@ -463,7 +483,7 @@ pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> 
         && st.session_was_up
         && platform.active.as_ref().is_none_or(|(old, _)| *old != spec)
     {
-        replace_tun(state, &mut st, spec, None)?;
+        released = replace_tun(state, &mut st, spec, None)?;
     }
     let persisted = crate::persist::write_rules_yaml(&serde_yaml::to_string(&cfg)?);
     st.mode = cfg.mode;

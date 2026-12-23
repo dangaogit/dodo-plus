@@ -4,6 +4,7 @@ import app.dodoplus.data.*
 import app.dodoplus.data.core.*
 import app.dodoplus.ffi.*
 import app.dodoplus.service.TunSubnetAllocator
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -83,45 +84,123 @@ class ContractTest {
         }
     }
 
+    private val profile = """
+        remote: example.org:443
+        transport: {mode: quic, tls_tcp_remote: tcp.example.org:443}
+        sni: edge
+        tls:
+          mode: inline
+          ca: cert.pem
+          ca_pem: |-
+            first
+            second
+        rules:
+          mode: rule
+    """.trimIndent() + "\n"
+    private val saved = importedProfile(null, "Demo", profile, "example.org:443")
+        .copy(user = "test", password = "secret")
+
+    @Test fun matchingServerKeepsCredentialsAcrossRuleAndCosmeticChanges() {
+        assertSame(saved, importedProfile(saved, "Demo", profile, saved.endpoint))
+        val rulesOnly = profile.replace("mode: rule", "mode: global")
+        assertEquals(saved.password, importedProfile(saved, "Demo", rulesOnly, saved.endpoint).password)
+        assertNull(importedProfile(saved, "Other", profile, saved.endpoint).password)
+        val edited = profile.replace("mode: rule", "mode: global")
+            .replace("sni: edge", "sni: 'edge' # same name") + "camouflage: chrome\n"
+        val updated = importedProfile(saved, "Demo", edited, saved.endpoint)
+        assertEquals(saved.id, updated.id)
+        assertEquals(edited, updated.yaml)
+        assertEquals(saved.user, updated.user)
+        assertEquals(saved.password, updated.password)
+        val pasted = "```yaml\n$edited```"
+        assertEquals(saved.password, importedProfile(saved, "Demo", pasted, saved.endpoint).password)
+    }
+
+    @Test fun explicitAuthOverridesOnlyNonEmptyFields() {
+        fun update(auth: String) = importedProfile(saved, "Demo", profile + "auth: {$auth}\n", saved.endpoint)
+        val renamed = update("username: other, password: ''")
+        assertEquals("other", renamed.user)
+        assertEquals("secret", renamed.password)
+        val changed = update("username: null, password: ' 0123 # pass '")
+        assertEquals("test", changed.user)
+        assertEquals(" 0123 # pass ", changed.password)
+        assertEquals("00123", update("password: 00123").password)
+        val moved = profile.replace("sni: edge", "sni: another") + "auth: {password: new}\n"
+        val replaced = importedProfile(saved, "Demo", moved, saved.endpoint)
+        assertEquals("new", replaced.password)
+        assertNull(replaced.user)
+    }
+
     @Test fun changedTrustMaterialDropsCredentialsAtomicallyButKeepsId() {
-        val yaml = "remote: example.org:443\nsni: edge\ntls:\n  mode: inline\n  ca_pem: cert-a\n"
-        val saved = importedProfile(null, "Demo", yaml, "example.org:443").copy(user = "test", password = "secret")
-        assertEquals(saved, importedProfile(saved, "Demo", yaml, saved.endpoint))
-        for (field in listOf("example.org", "edge", "cert-a")) {
-            val changed = importedProfile(saved, "Demo", yaml.replace(field, "changed"), saved.endpoint)
-            assertEquals(saved.id, changed.id)
-            assertNull(changed.password)
+        for (field in listOf("remote: example.org", "tcp.example.org", "edge", "cert.pem", "second", "inline")) {
+            val changed = profile.replace(field, when (field) {
+                "remote: example.org" -> "remote: other.org"
+                "inline" -> "files"
+                else -> "changed"
+            })
+            val result = importedProfile(saved, "Demo", changed, saved.endpoint)
+            assertEquals(saved.id, result.id)
+            assertNull(field, result.password)
         }
     }
 
-    @Test fun appOnlyChangesForceNewTunAndRestoreRealNetworkSnapshot() {
+    @Test fun devOrAmbiguousIdentityNeverReusesCredentialsEvenOnExactReimport() {
+        for (yaml in listOf("remote: localhost:443\ntls: {mode: dev}\n", "remote: localhost:443\n",
+            profile + "sni: duplicate\n", profile + "sni: [invalid\n")) {
+            val old = saved.copy(yaml = yaml)
+            assertNull(importedProfile(saved, "Demo", yaml, saved.endpoint).password)
+            assertNull(importedProfile(old, "Demo", yaml, saved.endpoint).password)
+            assertNull(importedProfile(old, "Demo", profile, saved.endpoint).password)
+        }
+    }
+
+    @Test fun appOnlyChangesDirectlyReestablishActiveTunOncePerUpdate() {
+        var calls = 0
         val callbacks = PlatformCallbacks()
-        val link = MobileNetworkUpdate("1", "wifi", emptyList(), listOf("192.168.0.0/24"),
-            1500u, false, null, true, false, false, false, null)
-        var current = link
-        var active = link.underlyingIpv4Prefixes
-        val core = object : MobileCoreClient by PreviewFakeMobileCoreClient() {
-            override fun onUnderlyingNetworkChanged(update: MobileNetworkUpdate) { current = update }
-            override fun applyRulesYaml(yaml: String) {
-                if (current.underlyingIpv4Prefixes != active) {
-                    active = current.underlyingIpv4Prefixes
-                    callbacks.tunGeneration.incrementAndGet()
-                }
+        callbacks.service = object : VpnPlatform {
+            override fun protect(fd: Int) = Unit
+            override fun establishTun(spec: MobileTunSpec) = ++calls
+            override fun releaseTun() = Unit
+        }
+        val fake = PreviewFakeMobileCoreClient(true, callbacks)
+        val core = object : MobileCoreClient by fake {
+            override fun onUnderlyingNetworkChanged(update: MobileNetworkUpdate) = fail("unexpected network change")
+            override fun applyRulesYaml(yaml: String) = fail("unexpected rule change")
+        }
+        val connected = core.connect()
+        repeat(2) { core.replaceAppFilter(callbacks) }
+        assertEquals(connected, core.getStatus())
+        assertEquals(core.setRoutingMode(MobileRoutingMode.OFF), core.reestablishTun())
+        assertEquals(core.disconnect(), core.reestablishTun())
+        assertEquals(2, calls)
+        assertEquals(2L, callbacks.tunGeneration.get())
+    }
+
+    @Test fun failedOrSkippedTunReplacementRollsBackBothPolicyCopies() {
+        val callbacks = PlatformCallbacks()
+        val fake = PreviewFakeMobileCoreClient(true, callbacks)
+        fake.connect()
+        val skipped = object : MobileCoreClient by fake {
+            override fun reestablishTun() = getStatus()
+        }
+        val old = PerAppPolicy(AppMode.BypassSelected, setOf("app.old"))
+        val next = PerAppPolicy(AppMode.OnlySelected, setOf("app.new"))
+        val live = MutableStateFlow(old)
+        var persisted = old
+        fun update(core: MobileCoreClient) {
+            live.applyPolicy(next, { persisted = it }) {
+                assertEquals(next, live.value)
+                assertEquals(next, persisted)
+                core.replaceAppFilter(callbacks)
             }
         }
-        repeat(2) { core.replaceAppFilter(callbacks, link) }
-        assertEquals(2L, callbacks.tunGeneration.get())
-        assertEquals(link, current)
-    }
-
-    @Test fun unsuccessfulReplacementIsDetectedAndNetworkRestored() {
-        val link = MobileNetworkUpdate("2", "cellular", emptyList(), emptyList(), null,
-            false, null, true, false, true, false, null)
-        val core = object : MobileCoreClient by PreviewFakeMobileCoreClient() {
-            var current: MobileNetworkUpdate? = null
-            override fun onUnderlyingNetworkChanged(update: MobileNetworkUpdate) { current = update }
-        }
-        assertThrows(IllegalStateException::class.java) { core.replaceAppFilter(PlatformCallbacks(), link) }
-        assertEquals(link, core.current)
+        assertThrows(MobileException.Tun::class.java) { update(fake) }
+        assertEquals(old, live.value)
+        assertEquals(old, persisted)
+        assertThrows(IllegalStateException::class.java) { update(skipped) }
+        assertEquals(old, live.value)
+        assertEquals(old, persisted)
+        assertTrue(fake.getStatus().tunActive)
+        assertEquals(0L, callbacks.tunGeneration.get())
     }
 }

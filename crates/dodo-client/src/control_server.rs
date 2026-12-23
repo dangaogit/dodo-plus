@@ -105,6 +105,9 @@ pub struct AppState {
     connection: Option<Connection>,
     /// Post-PING tunnel bi-stream (held for `debug_inject` when pump is skipped).
     tunnel: Option<TunnelStreams>,
+    /// Persistent multiplexed reliable DNS stream for embedded/mobile VirtualDns.
+    tunnel_dns: Option<Arc<virtual_dns::TunnelDns>>,
+    tunnel_dns_gate: Arc<tokio::sync::Mutex<()>>,
     /// Live utun ↔ tunnel pump (real TUN only). Abort + await to close the FD.
     pump: Option<JoinHandle<()>>,
     pump_session: Option<tun_pump::PumpSession>,
@@ -248,6 +251,8 @@ impl AppState {
             endpoint: None,
             connection: None,
             tunnel: None,
+            tunnel_dns: None,
+            tunnel_dns_gate: Arc::new(tokio::sync::Mutex::new(())),
             pump: None,
             pump_session: None,
             session_gen: 0,
@@ -334,21 +339,38 @@ fn probe_io_gate() -> &'static tokio::sync::Mutex<()> {
     GATE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+pub(crate) async fn warm_embedded_tunnel_dns(state: SharedState) {
+    virtual_dns::warm_tunnel_dns(state).await;
+}
+
 async fn take_probe_streams(state: &SharedState) -> Result<(TunnelStreams, u64)> {
-    let mut st = state.lock().await;
-    if !st.connected {
-        anyhow::bail!("not connected");
-    }
-    let streams = st
-        .tunnel
-        .take()
-        .context("no tunnel stream (not connected)")?;
-    Ok((streams, st.session_gen))
+    let (conn, session_id) = {
+        let mut st = state.lock().await;
+        if !st.connected {
+            anyhow::bail!("not connected");
+        }
+        if let Some(streams) = st.tunnel.take() {
+            return Ok((streams, st.session_gen));
+        }
+        if st.platform.is_none() {
+            anyhow::bail!("no tunnel stream (not connected)");
+        }
+        (
+            st.connection
+                .clone()
+                .context("no tunnel connection (not connected)")?,
+            st.session_gen,
+        )
+    };
+    let streams = tunnel::open_tunnel(&conn)
+        .await
+        .context("open on-demand probe tunnel bi-stream")?;
+    Ok((streams, session_id))
 }
 
 async fn restore_probe_streams(state: &SharedState, mut streams: TunnelStreams, session_id: u64) {
     let mut st = state.lock().await;
-    if st.session_gen == session_id && st.tunnel.is_none() {
+    if st.platform.is_none() && st.session_gen == session_id && st.tunnel.is_none() {
         st.tunnel = Some(streams);
     } else {
         let _ = streams.send.finish();
@@ -1661,7 +1683,7 @@ async fn lookup_a_via_tunnel_upstream(
     state: &SharedState,
     name: &str,
     upstream: &str,
-) -> Result<(std::net::Ipv4Addr, String)> {
+) -> Result<(dns_stub::DnsAResolution, String)> {
     let (pkt, id) = build_probe_dns_query(name, upstream)?;
     lookup_a_via_tunnel_upstream_gated(state, name, upstream, pkt, id, false).await
 }
@@ -1670,7 +1692,7 @@ async fn try_lookup_a_via_tunnel_upstream(
     state: &SharedState,
     name: &str,
     upstream: &str,
-) -> Result<(std::net::Ipv4Addr, String)> {
+) -> Result<(dns_stub::DnsAResolution, String)> {
     let (pkt, id) = build_probe_dns_query(name, upstream)?;
     lookup_a_via_tunnel_upstream_gated(state, name, upstream, pkt, id, true).await
 }
@@ -1707,7 +1729,7 @@ async fn lookup_a_via_tunnel_upstream_gated(
     pkt: Vec<u8>,
     id: u16,
     try_only: bool,
-) -> Result<(std::net::Ipv4Addr, String)> {
+) -> Result<(dns_stub::DnsAResolution, String)> {
     let _gate = if try_only {
         probe_io_gate()
             .try_lock()
@@ -1718,8 +1740,8 @@ async fn lookup_a_via_tunnel_upstream_gated(
     let (mut streams, session_id) = take_probe_streams(state).await?;
     let result = inject_dns_until_match(&mut streams, &pkt, id, name).await;
     restore_probe_streams(state, streams, session_id).await;
-    let ip = result?;
-    Ok((ip, format!("tunnel:{upstream}")))
+    let res = result?;
+    Ok((res, format!("tunnel:{upstream}")))
 }
 
 async fn inject_dns_until_match(
@@ -1727,7 +1749,7 @@ async fn inject_dns_until_match(
     pkt: &[u8],
     id: u16,
     name: &str,
-) -> Result<std::net::Ipv4Addr> {
+) -> Result<dns_stub::DnsAResolution> {
     use dodo_core::{FRAME_TYPE_IP, view_udp_v4};
 
     tunnel::send_ip_frame_framed(&mut streams.send, pkt, streams.capsules, false).await?;
@@ -1756,9 +1778,9 @@ async fn inject_dns_until_match(
         if udp.src_port != 53 {
             continue;
         }
-        match dns_stub::match_a_answer(&udp.payload, id, name) {
-            Ok(dns_stub::DnsAMatch::Answer(ip)) => return Ok(ip),
-            Ok(dns_stub::DnsAMatch::Finished(why)) => {
+        match dns_stub::match_a_resolution(&udp.payload, id, name) {
+            Ok(dns_stub::DnsAResolutionMatch::Answer(res)) => return Ok(res),
+            Ok(dns_stub::DnsAResolutionMatch::Finished(why)) => {
                 anyhow::bail!("tunnel DNS {name}: {why}");
             }
             Err(_) => continue,
@@ -1770,7 +1792,9 @@ async fn lookup_a_via_tunnel(
     state: &SharedState,
     name: &str,
 ) -> Result<(std::net::Ipv4Addr, String)> {
-    lookup_a_via_tunnel_upstream(state, name, "1.1.1.1:53").await
+    lookup_a_via_tunnel_upstream(state, name, "1.1.1.1:53")
+        .await
+        .map(|(res, via)| (res.ip, via))
 }
 
 /// Rule-aware DNS A for the local stub: PROXY → tunnel upstream, DIRECT → local UDP.
@@ -2024,30 +2048,34 @@ async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns
         }
     }
 
-    let (ip, via) = if route.via_tunnel {
+    let mut effective_upstream = upstream.clone();
+    let mut effective_via_tunnel = route.via_tunnel;
+    let (mut ip, mut via, cnames) = if route.via_tunnel {
         if embedded && connected {
-            Box::pin(virtual_dns::lookup_a(state, name, upstream_sa)).await?
+            let (res, via) = Box::pin(virtual_dns::lookup_a(state, name, upstream_sa)).await?;
+            (res.ip, via, res.cnames)
         } else if connected && pump_up {
             // Capture/TUN first (hedged public DNS). Probe-stream fallback is
             // try_lock only so a busy ping/trace cannot queue page DNS.
             let hedge = dns_stub::public_dns_hedge(upstream_sa);
-            match dns_stub::lookup_a_hedged(
+            match dns_stub::lookup_a_hedged_resolution(
                 upstream_sa,
                 &hedge,
                 name,
                 TUNNEL_DNS_WAIT,
                 TUNNEL_DNS_HEDGE,
+                None,
             )
             .await
             {
-                Ok((ip, used)) => (ip, format!("capture:{used}")),
+                Ok((res, used)) => (res.ip, format!("capture:{used}"), res.cnames),
                 Err(e) => {
                     warn!(%name, %upstream, error = %e, "capture DNS failed");
                     log_dns_failure_snapshot(state).await;
                     match try_lookup_a_via_tunnel_upstream(state, name, &upstream).await {
-                        Ok(hit) => {
-                            info!(%name, via = %hit.1, "capture DNS recovered via probe stream");
-                            hit
+                        Ok((res, via)) => {
+                            info!(%name, %via, "capture DNS recovered via probe stream");
+                            (res.ip, via, res.cnames)
                         }
                         Err(probe_e) => {
                             warn!(%name, error = %probe_e, "probe DNS fallback failed");
@@ -2057,21 +2085,119 @@ async fn dns_query_uncached(state: &SharedState, name: &str) -> Result<CachedDns
                 }
             }
         } else if connected {
-            lookup_a_via_tunnel_upstream(state, name, &upstream).await?
+            let (res, via) = lookup_a_via_tunnel_upstream(state, name, &upstream).await?;
+            (res.ip, via, res.cnames)
         } else {
-            lookup_a_direct(state, name, upstream_sa, &upstream).await?
+            let (ip, via) = lookup_a_direct(state, name, upstream_sa, &upstream).await?;
+            effective_via_tunnel = false;
+            (ip, via, Vec::new())
         }
     } else {
-        lookup_a_direct(state, name, upstream_sa, &upstream).await?
+        let (ip, via) = lookup_a_direct(state, name, upstream_sa, &upstream).await?;
+        (ip, via, Vec::new())
     };
+
+    // When unpoisoned tunnel DNS proves an unpinned domain is hosted in CN
+    // (either its resolved IP is CN or its authoritative CNAME chain hits a CN
+    // CDN while overseas GeoDNS returned an edge IP), re-resolve via a configured
+    // domestic DIRECT resolver so dual-region CDNs return a local CN node.
+    if effective_via_tunnel {
+        let direct_candidate = {
+            let st = state.lock().await;
+            let explicit_domain_rule = st
+                .rules
+                .match_fast(&dodo_core::MatchInput {
+                    ip: None,
+                    domain: Some(name),
+                    country: None,
+                })
+                .is_some();
+            let geo = st.delivery.geo();
+            let tunnel_is_cn = geo
+                .as_ref()
+                .and_then(|g| g.country(std::net::IpAddr::V4(ip)))
+                .as_deref()
+                == Some("CN");
+            let cname_is_cn = cnames.iter().any(|c| dodo_core::likely_cn_domain(c));
+            if !explicit_domain_rule
+                && st.rules.mode() == dodo_core::Mode::Rule
+                && st.rules.has_geoip_outbound("CN", "DIRECT")
+                && (tunnel_is_cn || cname_is_cn)
+            {
+                let direct_server = st
+                    .config_doc
+                    .outbounds
+                    .iter()
+                    .find(|o| {
+                        o.kind == dodo_core::OutboundKind::Direct
+                            || o.name.eq_ignore_ascii_case("DIRECT")
+                    })
+                    .and_then(|o| {
+                        if o.use_system_dns {
+                            st.system_dns.clone().or_else(|| o.dns_server.clone())
+                        } else {
+                            o.dns_server.clone().or_else(|| st.system_dns.clone())
+                        }
+                    })
+                    .or_else(|| st.system_dns.clone())
+                    .map(|s| dodo_core::normalize_dns_server(&s))
+                    .filter(|s| s != &effective_upstream);
+                let server_peer = st
+                    .server
+                    .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
+                    .and_then(|s| s.parse().ok());
+                direct_server.map(|srv| (srv, geo, server_peer))
+            } else {
+                None
+            }
+        };
+        if let Some((direct_srv, geo, server_peer)) = direct_candidate
+            && let Ok(direct_sa) = direct_srv.parse::<std::net::SocketAddr>()
+            && let Ok(Ok((direct_ip, direct_via))) = tokio::time::timeout(
+                Duration::from_millis(600),
+                lookup_a_direct(state, name, direct_sa, &direct_srv),
+            )
+            .await
+        {
+            let valid_cn = !dodo_core::classify::is_reserved_dest(
+                std::net::IpAddr::V4(direct_ip),
+                server_peer,
+            ) && geo.as_ref().is_none_or(|g| {
+                g.country(std::net::IpAddr::V4(direct_ip)).as_deref() == Some("CN")
+            });
+            if valid_cn {
+                ip = direct_ip;
+                via = direct_via;
+                effective_upstream = direct_srv;
+                effective_via_tunnel = false;
+            }
+        }
+    }
 
     let _ = do_notify_dns_answers(state, name, &[ip.to_string()]).await;
 
+    let effective_outbound = {
+        let st = state.lock().await;
+        let server_peer = st
+            .server
+            .and_then(|s| helper_client::server_ipv4_host(&s.to_string()))
+            .and_then(|s| s.parse().ok());
+        dodo_core::classify_geo_explain(
+            &st.config_doc,
+            &st.rules,
+            std::net::IpAddr::V4(ip),
+            Some(name),
+            server_peer,
+            st.delivery.geo().as_deref(),
+        )
+        .outbound
+    };
+
     let hit = CachedDns {
         ip,
-        outbound: route.outbound,
-        upstream,
-        via_tunnel: route.via_tunnel,
+        outbound: effective_outbound,
+        upstream: effective_upstream,
+        via_tunnel: effective_via_tunnel,
         via,
         at: Instant::now(),
     };
@@ -2320,9 +2446,17 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
                 likely_cn: dodo_core::likely_cn_domain(&name),
                 likely_cn_override: exp.as_ref().is_some_and(|e| e.likely_cn_override),
                 dns_outbound: Some(dns_route.outbound),
-                dns_upstream: Some(dns_route.server),
+                dns_upstream: query
+                    .as_ref()
+                    .ok()
+                    .map(|h| h.upstream.clone())
+                    .or(Some(dns_route.server)),
                 dns_via,
-                dns_via_tunnel: Some(dns_route.via_tunnel),
+                dns_via_tunnel: query
+                    .as_ref()
+                    .ok()
+                    .map(|h| h.via_tunnel)
+                    .or(Some(dns_route.via_tunnel)),
                 system_dns,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 error: dns_err,

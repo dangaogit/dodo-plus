@@ -1,8 +1,25 @@
 package app.dodoplus.data
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+
+// VpnService reads the new policy synchronously during establishTun.
+internal fun MutableStateFlow<PerAppPolicy>.applyPolicy(
+    next: PerAppPolicy, save: (PerAppPolicy) -> Unit, refresh: () -> Unit,
+) {
+    val previous = value
+    save(next)
+    value = next
+    try {
+        refresh()
+    } catch (e: Exception) {
+        value = previous
+        save(previous)
+        throw e
+    }
+}
 
 class PerAppConfigStore(root: File) {
     private val file = root.resolve("per-app.json")

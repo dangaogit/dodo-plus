@@ -65,7 +65,14 @@ class DodoVpnRepository(
     private fun state(value: MobileConnState) {
         if (value != connectionState.value) {
             // Never include arbitrary engine error text, URIs, or profile contents in exports.
-            log("VPN · ${value.javaClass.simpleName}")
+            val label = when (value) {
+                MobileConnState.Disconnected -> "Disconnected"
+                MobileConnState.Connecting -> "Connecting"
+                MobileConnState.Connected -> "Connected"
+                MobileConnState.Holding -> "Holding"
+                is MobileConnState.Error -> "Error"
+            }
+            log("VPN · $label")
             _connectionState.value = value
         }
     }
@@ -382,17 +389,10 @@ class DodoVpnRepository(
 
     suspend fun updatePerAppPolicy(policy: PerAppPolicy) = serial {
         policy.effective(context.packageName)
-        val old = perAppPolicy.value
-        apps.save(policy)
-        _perAppPolicy.value = policy
-        try {
-            if (getStatus().tunActive) replaceAppFilter(platform, network)
-            log("分应用设置已更新")
-        } catch (e: Exception) {
-            _perAppPolicy.value = old
-            apps.save(old)
-            throw e
+        _perAppPolicy.applyPolicy(policy, apps::save) {
+            if (getStatus().tunActive) replaceAppFilter(platform)
         }
+        log("分应用设置已更新")
     }
 
     private fun showDns(snapshot: MobileDnsLogSnapshot) {

@@ -131,6 +131,7 @@ interface MobileEngineInterface {
     fun onUnderlyingNetworkChanged(update: MobileNetworkUpdate)
     fun pinDomain(suffix: String, outbound: String): MobileDnsLogSnapshot
     fun probeTunnelLatency(targetIpv4: String?): ULong
+    fun reestablishTun(): MobileStatusSnapshot
     fun reloadGeoip(geoipPath: String): Boolean
     fun resolveDns(host: String): MobileProbeResult
     fun setCredentials(username: String, password: String)
@@ -168,6 +169,6 @@ class MobileEngine(
     geoipPath: String?,
     protector: MobileSocketProtector,
     tunProvider: MobileTunProvider,
-) : MobileEngineInterface by app.dodoplus.data.core.PreviewFakeMobileCoreClient(), AutoCloseable {
+) : MobileEngineInterface by app.dodoplus.data.core.PreviewFakeMobileCoreClient(tunProvider = tunProvider), AutoCloseable {
     override fun close() = shutdown()
 }

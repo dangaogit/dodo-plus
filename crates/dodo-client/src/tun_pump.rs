@@ -749,16 +749,6 @@ async fn tun_dispatch_slot(
                     }
                 }
             }
-            let action = delivery::l3_action_with_owners(
-                &delivery,
-                packet,
-                Some(&PumpFlowOwners {
-                    mux: session.as_ref().and_then(|s| s.mux.as_deref()),
-                    relay: tcp.as_ref(),
-                    tunnel_relay: tunnel_tcp.as_deref(),
-                    tun_src,
-                }),
-            );
             let action = if pending
                 .as_ref()
                 .is_some_and(|(_, enabled)| enabled.load(Ordering::Relaxed))
@@ -766,7 +756,16 @@ async fn tun_dispatch_slot(
             {
                 L3Action::TcpPending
             } else {
-                action
+                delivery::l3_action_with_owners(
+                    &delivery,
+                    packet,
+                    Some(&PumpFlowOwners {
+                        mux: session.as_ref().and_then(|s| s.mux.as_deref()),
+                        relay: tcp.as_ref(),
+                        tunnel_relay: tunnel_tcp.as_deref(),
+                        tun_src,
+                    }),
+                )
             };
             match action {
                 L3Action::TcpPending => {

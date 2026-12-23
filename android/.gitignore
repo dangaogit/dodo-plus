@@ -5,3 +5,6 @@ local.properties
 !data/
 app/src/main/java/app/dodoplus/ffi/dodo_mobile.kt
 app/src/main/jniLibs/
+app/src/main/assets/GeoLite2-Country.mmdb
+*.jks
+*.keystore

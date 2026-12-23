@@ -4,7 +4,10 @@ import app.dodoplus.data.emptyCapacity
 import app.dodoplus.ffi.*
 
 /** No sockets, JNA or simulated VPN success in an unlinked APK. */
-class PreviewFakeMobileCoreClient(private val simulate: Boolean = false) : MobileCoreClient {
+class PreviewFakeMobileCoreClient(
+    private val simulate: Boolean = false,
+    private val tunProvider: MobileTunProvider? = null,
+) : MobileCoreClient {
     private var status = MobileStatusSnapshot(
         MobileConnPhase.NO_CONFIG, MobileRoutingMode.RULE, MobileTransportMode.QUIC,
         null, 0u, null, null, false, 0u, 0u, false, null, null, "preview", "{}",
@@ -40,6 +43,15 @@ class PreviewFakeMobileCoreClient(private val simulate: Boolean = false) : Mobil
         return status
     }
     override fun getStatus() = status
+    override fun reestablishTun(): MobileStatusSnapshot {
+        if (status.tunActive && (status.phase == MobileConnPhase.CONNECTED || status.phase == MobileConnPhase.HOLDING)) {
+            checkNotNull(tunProvider).establishTun(
+                MobileTunSpec("10.8.0.2", 30u, "10.8.0.1", 1400u,
+                    listOf(MobileIpv4Prefix("0.0.0.0", 0u)), emptyList(), true)
+            )
+        }
+        return status
+    }
     override fun onUnderlyingNetworkChanged(update: MobileNetworkUpdate) = Unit
     override fun probeTunnelLatency(targetIpv4: String?): ULong = unavailable()
     override fun tracePath(target: String): MobilePathTrace = unavailable()

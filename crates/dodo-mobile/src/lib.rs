@@ -169,6 +169,14 @@ impl MobileEngine {
     pub fn disconnect(&self) -> Result<MobileStatusSnapshot, MobileError> {
         self.change(Request::Disconnect)
     }
+    pub fn reestablish_tun(&self) -> Result<MobileStatusSnapshot, MobileError> {
+        self.runtime
+            .block_on(self.client.reestablish_tun())
+            .map_err(|e| MobileError::Tun {
+                message: flight_recorder::redact(&format!("{e:#}")),
+            })?;
+        Ok(self.get_status())
+    }
     pub fn set_routing_mode(
         &self,
         mode: MobileRoutingMode,

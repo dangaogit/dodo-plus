@@ -600,14 +600,15 @@ impl H3Session {
                     bail!("too many unmatched pre-auth requests");
                 }
                 let (headers, body) = on_unmatched_request(&request);
-                tokio::time::timeout(Duration::from_secs(8), async {
-                    stream.send_response(headers).await?;
-                    if !body.is_empty() {
-                        stream.send_data(body).await?;
+                let _ = tokio::time::timeout(Duration::from_secs(8), async {
+                    if stream.send_response(headers).await.is_ok() {
+                        if !body.is_empty() {
+                            let _ = stream.send_data(body).await;
+                        }
+                        let _ = stream.finish().await;
                     }
-                    stream.finish().await
                 })
-                .await??;
+                .await;
                 continue;
             }
             return Ok(PendingStream {

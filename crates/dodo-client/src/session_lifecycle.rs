@@ -687,8 +687,10 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         );
     }
 
-    // When pumping real utun, open a second bi-stream so debug_* probes still work.
-    let probe_streams = if spawn_pump || platform {
+    // When pumping real utun on desktop, open a second bi-stream so debug_* probes still work.
+    // Mobile/embedded platforms open probe streams lazily on demand so an idle
+    // StreamKind::Ip never adds connect latency or races H3 datagram delivery.
+    let probe_streams = if spawn_pump && !platform {
         info!(stage = "open_probe_stream", "[DODO-DIAG] connect stage");
         Some(
             quic::await_stage("open_probe_tunnel", server, tunnel::open_tunnel(&conn))
@@ -773,16 +775,19 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
             st.delivery.set_server_peer(Some(peer));
         }
 
-        let reader = st.health.reader.clone();
+        let prev_health = st.health.clone();
         st.health = crate::health::HealthCounters::with_limits(capacity_limits);
         if retained_capture {
-            st.health.reader = reader;
+            st.health.retain_capture_counters(&prev_health);
         }
         st.health.flow_cache_evictions = st.delivery.flow_cache_evictions.clone();
         st.health.classify_no_domain = st.delivery.classify_no_domain.clone();
         if platform {
             st.tunnel = probe_streams;
             embedded::install(state, &mut st, tunnel_streams, tcp_connect, udp_datagram)?;
+            tokio::spawn(crate::control_server::warm_embedded_tunnel_dns(
+                state.clone(),
+            ));
         } else if spawn_pump {
             let fd = tun_fd.expect("spawn_pump requires tun_fd");
             let opts = tun_pump::PumpOpts {
@@ -1074,6 +1079,8 @@ impl AppState {
     /// caller can `await` it (utun FD closes only after the pump task drops).
     pub(super) fn clear_session(&mut self) -> Option<JoinHandle<()>> {
         self.clear_transport();
+        self.dns_cache.clear();
+        self.dns_neg.clear();
         let pump = self.pump.take().map(|h| {
             h.abort();
             h
@@ -1134,13 +1141,16 @@ impl AppState {
         if let Some(mut t) = self.tunnel.take() {
             let _ = t.send.finish();
         }
+        self.tunnel_dns = None;
         self.connected = false;
         if let Some(conn) = self.connection.take() {
             conn.close(0u32.into(), b"disconnect");
         }
         self.endpoint = None;
-        self.dns_cache.clear();
-        self.dns_neg.clear();
+        if !self.want_connected {
+            self.dns_cache.clear();
+            self.dns_neg.clear();
+        }
         self.session_gen = self.session_gen.wrapping_add(1);
     }
 }

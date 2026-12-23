@@ -251,11 +251,26 @@ printf '{"op":"connect"}\n' | nc -U /tmp/dodo-plus-client.sock
 
 命令行下需要断开连接时，执行 `printf '{"op":"disconnect"}\n' | nc -U /tmp/dodo-plus-client.sock` 或对 `dodo-client` 按 `Ctrl+C` 即可自动恢复路由与 DNS。在 Linux 客户端使用 `/dev/net/tun` 时，可先在后台运行 `sudo ./target/release/dodo-helper --sock /tmp/dodo-plus-helper.sock`，再为 `dodo-client` 传入 `--helper-sock /tmp/dodo-plus-helper.sock`。
 
+### 从源码打包 Android APK
+
+在 macOS 或 Linux 上安装 JDK 17、Python 3、CMake 和 Android SDK 命令行工具，将 `ANDROID_HOME` 指向 SDK。首次安装依赖后，只需重复最后一条命令。脚本直接使用 NDK Clang，无需 `cargo-ndk`。
+
+```sh
+rustup target add --toolchain 1.100.1 aarch64-linux-android x86_64-linux-android
+sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
+./scripts/build-android.sh --apk --release
+```
+
+脚本生成 Kotlin 绑定，检查两个 ABI 的 ELF 和 APK ZIP 16 KB 对齐及签名，输出 `dist/dodo-plus-android-release.apk` 和 SHA-256。可用 `--debug` 构建调试版。若 Gradle 输出未签名的 Release 包，脚本会用本机调试密钥签名，仅供安装测试。正式发布前请在 Gradle 中配置发布签名。
+
+若项目中尚无 GeoIP 资源，脚本依次查找 `$DODO_GEOIP_DB` 和 `~/.config/dodo-plus/GeoLite2-Country.mmdb`。请仅打包有权分发的数据库。加上 `--require-geoip` 可在缺失时中止构建。
+
 ## 平台支持状态
 
 | 组件 / 平台 | 当前状态 | 原生技术栈与覆盖范围 |
 | --- | --- | --- |
 | **macOS 桌面客户端**（`aarch64` 与 `x86_64`） | **已完整交付** | 基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 Metal GPU 原生自绘桌面端（`DodoPlus.app`）、`utun` + `SCM_RIGHTS` LaunchDaemon Helper、`:53` DNS Stub、通用 DMG 与签名公证脚本 |
+| **Android 16+（API 36）与 HarmonyOS 7.0+（卓易通兼容）客户端** | **源码 APK** | `arm64-v8a` 与 `x86_64`，卓易通仅接管容器内 Android 应用。[移动端设计](DESIGN_APP.md) · [客户端架构](docs/android-client.md) |
 | **无头 UI 渲染验证**（macOS / Linux / Windows） | **已完整交付** | 基于 `oxiview` `HeadlessPlatform` + `vello_cpu` 软件光栅化（`dodo-plus --headless` 与 `--render`） |
 | **Linux 服务端**（`x86_64` 与 `arm64`） | **生产就绪** | AlmaLinux 9 与 Debian Bookworm+ `systemd` 服务、Docker Compose、每套接字 Linux 内核 TCP BBR、Unix 管理套接字与 Prometheus 指标 |
 | **Linux 客户端守护进程** | **CLI / 守护进程** | `dodo-client` + `dodo-helper`（`/dev/net/tun` 与绑定物理网卡的 `DIRECT` 套接字）；Linux 原生 Wayland/X11 桌面窗口跟随 `oxiview` Linux 后端演进 |

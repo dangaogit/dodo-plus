@@ -251,11 +251,26 @@ printf '{"op":"connect"}\n' | nc -U /tmp/dodo-plus-client.sock
 
 To disconnect cleanly from the CLI, send `printf '{"op":"disconnect"}\n' | nc -U /tmp/dodo-plus-client.sock` or press `Ctrl+C`. For Linux `/dev/net/tun`, run `sudo ./target/release/dodo-helper --sock /tmp/dodo-plus-helper.sock` and pass `--helper-sock /tmp/dodo-plus-helper.sock` to `dodo-client`.
 
+### Build the Android APK
+
+On macOS or Linux, install JDK 17, Python 3, CMake and the Android SDK command-line tools. Set `ANDROID_HOME` to the SDK directory. After setup, repeat just the last command. The script uses NDK Clang directly and requires no `cargo-ndk`.
+
+```sh
+rustup target add --toolchain 1.100.1 aarch64-linux-android x86_64-linux-android
+sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
+./scripts/build-android.sh --apk --release
+```
+
+The script generates Kotlin bindings, checks 16 KB ELF and APK ZIP alignment for both ABIs, verifies the signature and prints the SHA-256 of `dist/dodo-plus-android-release.apk`. Use `--debug` for a debug build. If Gradle produces an unsigned release APK, the script signs it with the local debug key for installation testing only. Configure release signing in Gradle before publishing.
+
+When the GeoIP asset is absent, the script checks `$DODO_GEOIP_DB` then `~/.config/dodo-plus/GeoLite2-Country.mmdb`. Bundle only databases you may redistribute. Add `--require-geoip` to fail if the database is missing.
+
 ## Platform Status
 
 | Component / Platform | Status | Stack & Coverage |
 | --- | --- | --- |
 | **macOS Desktop Client** (`aarch64` & `x86_64`) | **Complete** | Native [`oxiview`](https://github.com/oxiview/oxiview) Metal GPU UI (`DodoPlus.app`), `utun` + `SCM_RIGHTS` LaunchDaemon helper, `:53` DNS stub, universal DMG & notarization scripts |
+| **Android 16+ (API 36) and HarmonyOS 7.0+ via DroiTong (卓易通)** | **Client APK from source** | `arm64-v8a` and `x86_64`. DroiTong capture covers Android apps inside the container only. [Mobile design](DESIGN_APP.md) · [Client architecture](docs/android-client.md) |
 | **Headless UI Verification** (macOS / Linux / Windows) | **Complete** | `oxiview` `HeadlessPlatform` + `vello_cpu` software rasterizer (`dodo-plus --headless` & `--render`) |
 | **Linux Server** (`x86_64` & `arm64`) | **Production** | AlmaLinux 9 & Debian Bookworm+ `systemd` service, Docker Compose, per-socket Linux kernel TCP BBR, Unix admin socket & Prometheus metrics |
 | **Linux Client Daemon** | **CLI / Daemon** | `dodo-client` + `dodo-helper` (`/dev/net/tun` & device-bound `DIRECT` sockets); native Wayland/X11 `oxiview` windowing tracks `oxiview` Linux port |

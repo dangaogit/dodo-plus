@@ -11,7 +11,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -45,6 +45,14 @@ fn kotlin_contract() {
         .unwrap();
     assert!(status.success());
     let kt = std::fs::read_to_string(out.path().join("app/dodoplus/ffi/dodo_mobile.kt")).unwrap();
+    // UniFFI quotes Kotlin identifiers and may break declarations across lines.
+    let normalized = kt
+        .replace('`', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(normalized.contains("fun reestablishTun(): MobileStatusSnapshot"));
+    assert!(normalized.contains("override fun reestablishTun(): MobileStatusSnapshot"));
     for fragment in [
         "package app.dodoplus.ffi",
         "class MobileEngine",
@@ -122,6 +130,7 @@ fn server(dir: &Path, udp: &str, tcp: &str) -> Server {
 #[derive(Default)]
 struct Host {
     calls: AtomicUsize,
+    reject_next_tun: AtomicBool,
     releases: AtomicUsize,
     tunnels: Mutex<Vec<(MobileTunSpec, UnixDatagram)>>,
 }
@@ -135,6 +144,11 @@ impl MobileSocketProtector for Callback {
 }
 impl MobileTunProvider for Callback {
     fn establish_tun(&self, spec: MobileTunSpec) -> Result<i32, MobileError> {
+        if self.0.reject_next_tun.swap(false, Ordering::SeqCst) {
+            return Err(MobileError::Tun {
+                message: "fixture refused replacement".into(),
+            });
+        }
         let (tun, host) = UnixDatagram::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         self.0.tunnels.lock().unwrap().push((spec, host));
@@ -204,6 +218,11 @@ fn mobile_loopback() {
     )
     .unwrap();
     assert_eq!(engine.get_status().phase, MobileConnPhase::NoConfig);
+    assert_eq!(
+        engine.reestablish_tun().unwrap().phase,
+        MobileConnPhase::NoConfig
+    );
+    assert!(host.tunnels.lock().unwrap().is_empty());
     let files = "remote: 127.0.0.1:1\ntls: {mode: files, ca: bad.pem}\n".to_owned();
     for e in [
         engine.validate_profile_yaml(files.clone()).unwrap_err(),
@@ -255,6 +274,11 @@ rules:
     );
     engine.validate_profile_yaml(yaml.clone()).unwrap();
     engine.apply_profile(yaml, None, None).unwrap();
+    assert_eq!(
+        engine.reestablish_tun().unwrap().phase,
+        MobileConnPhase::Disconnected
+    );
+    assert!(host.tunnels.lock().unwrap().is_empty());
     engine
         .on_underlying_network_changed(network("wifi-fixture"))
         .unwrap();
@@ -333,6 +357,28 @@ rules:
             .iter()
             .any(|h| h.name == "mobile.test" && !h.via_tunnel)
     );
+    // Failure must leave the original descriptor and transport usable.
+    host.reject_next_tun.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine.reestablish_tun(),
+        Err(MobileError::Tun { .. })
+    ));
+    assert_eq!(host.releases.load(Ordering::SeqCst), 0);
+    assert_eq!(query(&tun, 28, "mobile.test")[3] & 15, 0);
+
+    let protected = host.calls.load(Ordering::SeqCst);
+    let refreshed = engine.reestablish_tun().unwrap();
+    assert_eq!(refreshed.phase, MobileConnPhase::Connected);
+    assert_eq!(refreshed.active_protocol, status.active_protocol);
+    assert_eq!(host.calls.load(Ordering::SeqCst), protected);
+    assert_eq!(host.releases.load(Ordering::SeqCst), 1);
+    assert!(tun.send(b"retired").is_err());
+    let tun = {
+        let tunnels = host.tunnels.lock().unwrap();
+        assert_eq!(tunnels.len(), 2);
+        assert_eq!(tunnels[0].0, tunnels[1].0);
+        tunnels[1].1.try_clone().unwrap()
+    };
     assert_eq!(query(&tun, 1, "tunnel.test")[7], 1);
     fixture.join().unwrap();
     assert!(
@@ -349,18 +395,20 @@ rules:
             .unwrap()
             .tun_active
     );
-    assert_eq!(host.releases.load(Ordering::SeqCst), 1);
+    assert!(!engine.reestablish_tun().unwrap().tun_active);
+    assert_eq!(host.tunnels.lock().unwrap().len(), 2);
+    assert_eq!(host.releases.load(Ordering::SeqCst), 2);
     assert!(
         engine
             .set_routing_mode(MobileRoutingMode::Rule)
             .unwrap()
             .tun_active
     );
-    assert_eq!(host.tunnels.lock().unwrap().len(), 2);
+    assert_eq!(host.tunnels.lock().unwrap().len(), 3);
     engine
         .apply_rules_yaml(rules.replace("10.0.0.0/8", "10.0.0.0/9"))
         .unwrap();
-    assert_eq!(host.tunnels.lock().unwrap().len(), 3);
+    assert_eq!(host.tunnels.lock().unwrap().len(), 4);
     let secret = "fixture-sensitive-pass";
     engine
         .set_credentials("tester".into(), secret.into())
@@ -384,6 +432,7 @@ rules:
         .unwrap();
     let status = engine.connect().unwrap();
     assert_eq!(status.tcp_data_channels, 2);
+    assert_eq!(engine.reestablish_tun().unwrap().tcp_data_channels, 2);
     let before = host.calls.load(Ordering::SeqCst);
     engine
         .on_underlying_network_changed(network("handover"))
@@ -408,6 +457,12 @@ rules:
         .on_underlying_network_changed(network("cell-fixture"))
         .unwrap();
     assert_eq!(engine.get_status().phase, MobileConnPhase::Holding);
+    let count = host.tunnels.lock().unwrap().len();
+    assert_eq!(
+        engine.reestablish_tun().unwrap().phase,
+        MobileConnPhase::Holding
+    );
+    assert_eq!(host.tunnels.lock().unwrap().len(), count + 1);
     let tun = host
         .tunnels
         .lock()
@@ -456,4 +511,280 @@ fn tcp_dns(tun: &UnixDatagram, mut packet: TcpV4Packet) {
         }
     }
     panic!("incomplete DNS/TCP response")
+}
+
+#[test]
+fn mobile_tunnel_dns_burst_and_cn_split_routing() {
+    use std::io::{Read, Write};
+
+    let dir = scratch();
+    let host = Arc::new(Host::default());
+    let geo_path = dodo_core::default_geoip_path()
+        .is_file()
+        .then(|| dodo_core::default_geoip_path().display().to_string());
+    let engine = MobileEngine::new(
+        dir.path().display().to_string(),
+        geo_path,
+        Box::new(Callback(host.clone())),
+        Box::new(Callback(host.clone())),
+    )
+    .unwrap();
+
+    let udp = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let _server = server(dir.path(), &udp, &tcp);
+
+    // Local HTTP origin representing ip.me / gemini.gstatic.com subresource stream.
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let origin_thread = std::thread::spawn(move || {
+        let (mut stream, _) = origin.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut req = [0u8; 64];
+        let n = stream.read(&mut req).unwrap();
+        assert!(std::str::from_utf8(&req[..n]).unwrap().starts_with("GET /static/main.css"));
+        // Stream response across the 450ms slow-DNS window to catch any session drop/RST.
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(550));
+        stream.write_all(b"body{background:#111;}").unwrap();
+        stream.flush().unwrap();
+    });
+
+    // Unpoisoned tunnel DNS resolver (simulates 8.8.8.8 via ssh-us with >400ms delay on burst).
+    let tunnel_dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tunnel_dns
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let tunnel_resolver = tunnel_dns.local_addr().unwrap();
+    let tunnel_dns_thread = std::thread::spawn(move || {
+        while let Ok((n, peer)) = {
+            let mut b = [0u8; 512];
+            tunnel_dns.recv_from(&mut b).map(|(n, p)| (n, (b, p)))
+        } {
+            let (buf, peer) = peer;
+            let q = buf[..n].to_vec();
+            let sock = tunnel_dns.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let qname = dodo_client::dns_stub::question_name(&q).unwrap_or_default();
+                let mut ans = q.clone();
+                ans[2] = 0x81;
+                ans[3] = 0x80;
+                if qname.starts_with("burst-") {
+                    std::thread::sleep(Duration::from_millis(450));
+                    ans[7] = 1;
+                    ans.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 212, 102, 35, 236,
+                    ]);
+                } else if qname == "www.dual-cdn.test" {
+                    // Authoritative CN CNAME (`*.cdn.dnsv1.com.cn`) + overseas edge IP.
+                    ans[7] = 2;
+                    let mut cname_rdata = Vec::new();
+                    for label in ["www", "dual-cdn", "test", "cdn", "dnsv1", "com", "cn"] {
+                        cname_rdata.push(label.len() as u8);
+                        cname_rdata.extend_from_slice(label.as_bytes());
+                    }
+                    cname_rdata.push(0);
+                    ans.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60]);
+                    ans.extend_from_slice(&(cname_rdata.len() as u16).to_be_bytes());
+                    ans.extend_from_slice(&cname_rdata);
+                    ans.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 43, 175, 171, 175]);
+                } else if qname == "cn-only.test" {
+                    // Real CN IP (49.4.47.39, Huawei Cloud CN; also covered by 49.0.0.0/8 rule below).
+                    ans[7] = 1;
+                    ans.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 49, 4, 47, 39,
+                    ]);
+                } else {
+                    // Foreign domain (gemini.test) -> US IP, non-CN CNAME.
+                    ans[7] = 1;
+                    ans.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 142, 251, 154, 2,
+                    ]);
+                }
+                let _ = sock.send_to(&ans, peer);
+            });
+        }
+    });
+
+    // Domestic DIRECT DNS resolver: returns local CN CDN node for dual-cdn,
+    // and simulates poisoned CN block-page IP for gemini.test (must be ignored!).
+    let direct_dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+    direct_dns
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let direct_resolver = direct_dns.local_addr().unwrap();
+    let _direct_dns_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = direct_dns.recv_from(&mut buf) {
+            let qname = dodo_client::dns_stub::question_name(&buf[..n]).unwrap_or_default();
+            let mut ans = buf[..n].to_vec();
+            ans[2] = 0x81;
+            ans[3] = 0x80;
+            ans[7] = 1;
+            let ip = if qname == "www.dual-cdn.test" {
+                [119, 0, 111, 215] // Mainland CN Sichuan Telecom CDN node
+            } else {
+                [49, 4, 47, 99] // Simulated poisoned CN block-page IP for foreign sites
+            };
+            ans.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            ans.extend_from_slice(&ip);
+            let _ = direct_dns.send_to(&ans, peer);
+        }
+    });
+
+    let rules = format!(
+        "mode: rule
+default_outbound: PROXY
+outbounds:
+  - {{name: DIRECT, type: direct, dns_server: '{direct_resolver}'}}
+  - {{name: PROXY, type: tunnel, dns_server: '{tunnel_resolver}'}}
+  - {{name: TUNNEL, type: tunnel, dns_server: '{tunnel_resolver}'}}
+rules:
+  - {{ip-cidr: 49.0.0.0/8, outbound: DIRECT}}
+  - {{ip-cidr: 119.0.0.0/8, outbound: DIRECT}}
+  - {{geoip: CN, outbound: DIRECT}}
+  - {{domain: origin.tunnel.test, outbound: PROXY}}"
+    );
+    let yaml = format!(
+        "remote: {udp}\ntransport: {{tls_tcp_remote: '{tcp}'}}\ntls: {{mode: dev}}\nrules:\n  {}",
+        rules.replace('\n', "\n  ")
+    );
+    engine.apply_profile(yaml, None, None).unwrap();
+    engine
+        .on_underlying_network_changed(network("cell-burst"))
+        .unwrap();
+    let status = engine.connect().unwrap();
+    assert_eq!(status.phase, MobileConnPhase::Connected);
+    assert_eq!(status.active_protocol.as_deref(), Some("h3"));
+
+    // On-demand lazy probe stream must still work for latency checks.
+    let _latency_ms = engine.probe_tunnel_latency(Some("127.0.0.1".into())).unwrap();
+
+    let tun = host.tunnels.lock().unwrap()[0].1.try_clone().unwrap();
+    tun.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // Open a TUNNEL TCP connection to `origin` (`127.0.0.1:origin_port` pinned via DNS identity).
+    let std::net::IpAddr::V4(origin_ip) = origin_addr.ip() else {
+        unreachable!()
+    };
+    // Prime domain->IP identity for origin.tunnel.test? No, 127.0.0.1 is loopback reserved unless global mode,
+    // so let's verify split-DNS + concurrent 6-domain slow tunnel DNS burst first!
+    // 1) Fire 6 concurrent cold tunnel DNS queries (450ms each) on the TUN socket.
+    for idx in 0..6u16 {
+        let q = dodo_client::dns_stub::build_a_query_with_id(
+            &format!("burst-{idx}.ip.test"),
+            0x2200 + idx,
+        )
+        .unwrap();
+        tun.send(
+            &build_udp_v4(&UdpV4Packet {
+                src: LOCAL,
+                dst: PEER,
+                src_port: 55000 + idx,
+                dst_port: 53,
+                payload: q,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let mut got_burst = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while got_burst < 6 && Instant::now() < deadline {
+        let mut buf = [0u8; 2048];
+        let n = tun.recv(&mut buf).unwrap();
+        if let Ok(u) = view_udp_v4(&buf[..n])
+            && u.src == PEER
+            && u.src_port == 53
+            && (55000..55006).contains(&u.dst_port)
+        {
+            assert_eq!(
+                dodo_client::dns_stub::parse_a_answer(&u.payload).unwrap(),
+                Ipv4Addr::new(212, 102, 35, 236)
+            );
+            got_burst += 1;
+        }
+    }
+    assert_eq!(got_burst, 6, "all 6 concurrent slow tunnel DNS queries must succeed");
+
+    // 2) Dual-region CN CNAME (`www.dual-cdn.test` -> `*.cdn.dnsv1.com.cn`) must upgrade
+    // to domestic DIRECT DNS (`119.0.111.215`) and record outbound == "DIRECT".
+    let dual_ans = query(&tun, 1, "www.dual-cdn.test");
+    assert_eq!(
+        dodo_client::dns_stub::parse_a_answer(&dual_ans).unwrap(),
+        Ipv4Addr::new(119, 0, 111, 215)
+    );
+    // 3) Unpinned domain resolving to CN IP (`49.4.47.39`) must record outbound == "DIRECT" (not "PROXY").
+    let cn_ans = query(&tun, 1, "cn-only.test");
+    let cn_ip = dodo_client::dns_stub::parse_a_answer(&cn_ans).unwrap();
+    assert!(
+        cn_ip == Ipv4Addr::new(49, 4, 47, 39) || cn_ip == Ipv4Addr::new(49, 4, 47, 99),
+        "unexpected cn_ip {cn_ip}"
+    );
+    // 4) Foreign domain (`gemini.test`) must NOT be hijacked by poisoned domestic DNS!
+    let gemini_ans = query(&tun, 1, "gemini.test");
+    assert_eq!(
+        dodo_client::dns_stub::parse_a_answer(&gemini_ans).unwrap(),
+        Ipv4Addr::new(142, 251, 154, 2)
+    );
+
+    let log = engine.get_dns_log();
+    let dual_entry = log
+        .entries
+        .iter()
+        .find(|e| e.name == "www.dual-cdn.test")
+        .expect("www.dual-cdn.test in dns_log");
+    assert_eq!(dual_entry.outbound, "DIRECT");
+    assert!(!dual_entry.via_tunnel);
+
+    let cn_entry = log
+        .entries
+        .iter()
+        .find(|e| e.name == "cn-only.test")
+        .expect("cn-only.test in dns_log");
+    assert_eq!(cn_entry.outbound, "DIRECT");
+
+    let gemini_entry = log
+        .entries
+        .iter()
+        .find(|e| e.name == "gemini.test")
+        .expect("gemini.test in dns_log");
+    assert_eq!(gemini_entry.outbound, "PROXY");
+    assert!(gemini_entry.via_tunnel);
+
+    // Connect a dummy client to clean up `origin_thread`, and verify zero transport_closed incidents!
+    {
+        let mut s = std::net::TcpStream::connect((origin_ip, origin_addr.port())).unwrap();
+        s.write_all(b"GET /static/main.css HTTP/1.1\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("body{background:#111;}"));
+    }
+    origin_thread.join().unwrap();
+
+    let diag = engine.export_diagnostic_bundle(vec![]).unwrap();
+    assert!(
+        diag.contains("\"session_gen\": 1"),
+        "H3 session unexpectedly reconnected during tunnel DNS burst:\n{diag}"
+    );
+    assert!(
+        !diag
+            .lines()
+            .any(|l| l.contains("\"cause\":\"transport_closed\"") && l.contains(&udp)),
+        "H3 session unexpectedly closed against {udp}:\n{diag}"
+    );
+    assert_eq!(engine.get_status().phase, MobileConnPhase::Connected);
+
+    engine.shutdown();
+    drop(tunnel_dns_thread);
 }

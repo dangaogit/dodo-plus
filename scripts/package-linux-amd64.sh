@@ -83,12 +83,13 @@ if command -v file >/dev/null; then
 fi
 
 cp deploy/linux/install-server.sh "${STAGING}/deploy/linux/"
+cp deploy/linux/upgrade-server.sh "${STAGING}/deploy/linux/"
 cp deploy/linux/dodo-server.service "${STAGING}/deploy/linux/"
 cp deploy/linux/server.example.yaml "${STAGING}/deploy/linux/"
 # Also at package root so it's obvious after unpack (and survives path mistakes).
 cp deploy/linux/server.example.yaml "${STAGING}/server.example.yaml"
 cp deploy/linux/dodo-server.service "${STAGING}/dodo-server.service"
-chmod 0755 "${STAGING}/deploy/linux/install-server.sh"
+chmod 0755 "${STAGING}/deploy/linux/install-server.sh" "${STAGING}/deploy/linux/upgrade-server.sh"
 if [[ -f scripts/issue-client-profile.sh ]]; then
   mkdir -p "${STAGING}/scripts"
   cp scripts/issue-client-profile.sh "${STAGING}/scripts/"
@@ -117,6 +118,26 @@ done
 exec "${HERE}/deploy/linux/install-server.sh" "$@"
 EOF
 chmod 0755 "${STAGING}/install.sh"
+
+cat > "${STAGING}/upgrade.sh" <<'EOF'
+#!/usr/bin/env bash
+# Disconnect-safe atomic upgrade of an existing dodo-server deployment.
+# Pass `--detach` when running over an SSH session that may drop on restart.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+export DODO_SERVER_BIN="${DODO_SERVER_BIN:-${HERE}/bin/dodo-server}"
+for f in \
+  "${HERE}/bin/dodo-server" \
+  "${HERE}/deploy/linux/upgrade-server.sh"
+do
+  if [[ ! -e "$f" ]]; then
+    echo "error: package incomplete, missing $f" >&2
+    exit 1
+  fi
+done
+exec "${HERE}/deploy/linux/upgrade-server.sh" "$@"
+EOF
+chmod 0755 "${STAGING}/upgrade.sh"
 
 cat > "${STAGING}/README.md" <<EOF
 # ${PKG_NAME}

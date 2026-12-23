@@ -528,12 +528,12 @@ pub async fn handle_session_with_preauth(
                     });
                     continue;
                 }
-                let (mut send, mut recv) = pending.respond(200, None).await?;
                 if kind == StreamKind::Pool
                     && member.is_none()
                     && conn.mode() == dodo_core::profile::TransportMode::TlsTcp
                 {
                     let result = tokio::time::timeout(CONTROL_ACCEPT_TIMEOUT, async {
+                        let (mut send, mut recv) = pending.respond(200, None).await?;
                         let data = recv.read_to_end(1024).await?;
                         let text = std::str::from_utf8(&data)?;
                         let tickets = if let Some(n) = text.trim().strip_prefix("CREATE ") {
@@ -583,25 +583,38 @@ pub async fn handle_session_with_preauth(
                 }
                 let budget = group.as_ref().map_or(&local_streams, |g| &g.streams);
                 let Ok(permit) = budget.clone().try_acquire_owned() else {
-                    let _ = send.reset(0u32.into());
+                    if conn.protocol() == "dodo/0" {
+                        if let Ok((mut send, _)) = pending.respond(200, None).await {
+                            let _ = send.reset(0u32.into());
+                        }
+                    } else {
+                        streams.spawn(async move {
+                            let _ = pending.respond(503, Some("capacity")).await;
+                        });
+                    }
                     continue;
                 };
                 let runtime = runtime.clone();
-                let datagrams = (conn.protocol() == "h3").then(|| conn.clone());
+                let datagrams =
+                    (conn.protocol() == "h3" && kind == StreamKind::IpCapsule).then(|| conn.clone());
                 let maintenance = sweeper
                     .get_or_insert_with(dodo_core::sweep::SessionSweeper::new)
                     .clone();
                 streams.spawn(async move {
                     let _permit = permit;
-                    let result = datapath::handle_tunnel_framed(
-                        mode,
-                        send,
-                        recv,
-                        runtime,
-                        kind == StreamKind::IpCapsule,
-                        datagrams,
-                        Some(maintenance),
-                    )
+                    let result = async {
+                        let (send, recv) = pending.respond(200, None).await?;
+                        datapath::handle_tunnel_framed(
+                            mode,
+                            send,
+                            recv,
+                            runtime,
+                            kind == StreamKind::IpCapsule,
+                            datagrams,
+                            Some(maintenance),
+                        )
+                        .await
+                    }
                     .await;
                     if let Err(e) = result {
                         warn!(error = %e, "tunnel stream failed");
@@ -1716,5 +1729,124 @@ mod tests {
                 .try_acquire("127.0.0.1".parse().unwrap())
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn h3_cancelled_ip_stream_does_not_kill_active_connect_downloads() {
+        use std::future::Future;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (_endpoint, addr) = start_test_server(DatapathMode::Udp).await;
+        let c = test_session(Proto::H3, DatapathMode::Udp, addr).await;
+        ping(&c, "dns-hedge-cancel").await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(dst) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (mut css_send, mut css_recv) = c.open_stream(StreamKind::Connect(dst)).await.unwrap();
+        let (mut origin, _) = listener.accept().await.unwrap();
+        css_send.write_all(b"GET /static/main.css\r\n\r\n").await.unwrap();
+
+        // Simulate virtual_dns::lookup_a cancelling an in-flight 400ms H3
+        // POST /dodo/v1/ip hedge stream right after HEADERS are queued.
+        for _ in 0..8 {
+            let mut opening = Box::pin(c.open_stream(StreamKind::Ip));
+            std::future::poll_fn(|cx| {
+                let _ = opening.as_mut().poll(cx);
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(opening);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            c.close_reason().is_none(),
+            "cancelled H3 /dodo/v1/ip stream tore down entire QUIC session: {:?}",
+            c.close_reason()
+        );
+
+        let mut req = [0u8; 24];
+        origin.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"GET /static/main.css\r\n\r\n");
+        origin.write_all(b"body{color:#fff}").await.unwrap();
+        origin.shutdown().await.unwrap();
+        css_send.finish().unwrap();
+        assert_eq!(
+            css_recv.read_to_end(64).await.unwrap(),
+            b"body{color:#fff}"
+        );
+        c.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn h3_short_lived_ip_streams_do_not_steal_capsule_datagrams() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (_endpoint, addr) = start_test_server(DatapathMode::Udp).await;
+        let c = test_session(Proto::H3, DatapathMode::Udp, addr).await;
+        ping(&c, "datagram-isolation").await;
+
+        // Main tunnel stream owns HTTP/3 Datagrams and reliable capsule fallback.
+        let (mut cap_send, mut cap_recv) = c.open_stream(StreamKind::IpCapsule).await.unwrap();
+        // Idle secondary StreamKind::Ip stream (mirrors session_lifecycle probe_streams).
+        let (_probe_send, _probe_recv) = c.open_stream(StreamKind::Ip).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(echo_addr) = echo.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            for _ in 0..16 {
+                let (_, peer) = echo.recv_from(&mut buf).await.unwrap();
+                // >1500B IP packet exceeds H3 protected-datagram IP_MTU and falls back to stream.
+                echo.send_to(&vec![0x5au8; 1520], peer).await.unwrap();
+            }
+        });
+
+        let mut cap_buf = bytes::BytesMut::new();
+        for seq in 0..8u16 {
+            let pkt = build_udp_v4(&UdpV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: *echo_addr.ip(),
+                src_port: 45000 + seq,
+                dst_port: echo_addr.port(),
+                payload: b"client-hello".to_vec(),
+            })
+            .unwrap();
+            // Busy-keep main capsule stream reader while datagrams arrive so an
+            // unguarded secondary StreamKind::Ip waiter would steal read_datagram().
+            let filler = dodo_core::capsule::encode_ip(&pkt, false).unwrap();
+            cap_send.write_bytes(filler).await.unwrap();
+            c.send_datagram_ref(&pkt).unwrap();
+            // Expect BOTH the capsule-sent reply and the datagram-sent reply (2 replies) on cap_recv!
+            for _ in 0..2 {
+                let reply = tokio::time::timeout(Duration::from_millis(400), async {
+                    loop {
+                        if let Ok(Some((_, body))) = dodo_core::capsule::decode_ip(&mut cap_buf) {
+                            return body.to_vec();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        tokio::select! {
+                            d = c.recv_datagram() => return d.unwrap().to_vec(),
+                            r = cap_recv.read(&mut chunk) => {
+                                let n = r.unwrap().expect("capsule stream open");
+                                cap_buf.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("oversized UDP reply was stolen and stranded on unread StreamKind::Ip");
+                let parsed = parse_udp_v4(&reply).unwrap();
+                assert_eq!(parsed.payload.len(), 1520);
+            }
+        }
+        echo_task.await.unwrap();
+        c.close(0u32.into(), b"done");
     }
 }

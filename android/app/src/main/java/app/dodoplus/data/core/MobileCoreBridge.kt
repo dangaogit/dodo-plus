@@ -25,22 +25,8 @@ class PlatformCallbacks : MobileSocketProtector, MobileTunProvider {
     override fun releaseTun() { service?.releaseTun() }
 }
 
-internal fun MobileCoreClient.replaceAppFilter(platform: PlatformCallbacks, network: MobileNetworkUpdate?) {
+internal fun MobileCoreClient.replaceAppFilter(platform: PlatformCallbacks) {
     val before = platform.tunGeneration.get()
-    val yaml = getRulesYaml()
-    applyRulesYaml(yaml)
-    if (before != platform.tunGeneration.get()) return
-
-    // The v1 Rust TunRequest equality check includes the raw prefix list but has
-    // no app policy field. The allocator explicitly ignores default routes. Include
-    // the default route for this request only to invalidate the cached spec while
-    // keeping all collision checks and the existing TUN live until handoff.
-    val link = checkNotNull(network) { "请等待承载网络就绪" }
-    try {
-        onUnderlyingNetworkChanged(link.copy(underlyingIpv4Prefixes = link.underlyingIpv4Prefixes + "0.0.0.0/0"))
-        applyRulesYaml(yaml)
-    } finally {
-        onUnderlyingNetworkChanged(link)
-    }
-    check(before != platform.tunGeneration.get()) { "分应用路由未能刷新" }
+    reestablishTun()
+    check(platform.tunGeneration.get() > before) { "分应用路由未能刷新" }
 }

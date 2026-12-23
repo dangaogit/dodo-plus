@@ -163,40 +163,226 @@ impl Interceptor {
     }
 }
 
-// Socket-free UDP forwarding on an independent reliable IP stream. A slow
-// resolver must not monopolize the shared toolbox stream or the TUN reader.
+// Multiplexed UDP DNS forwarding over one persistent reliable IP stream per
+// connection. Avoids paying an extra HTTP/3 stream-open RTT on every DNS query
+// and never sends RESET_STREAM/STOP_SENDING when a 400ms hedge is cancelled.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct DnsWaitKey {
+    server: std::net::SocketAddrV4,
+    sport: u16,
+    txid: u16,
+}
+
+pub(super) struct TunnelDns {
+    conn_id: usize,
+    tx: mpsc::Sender<Vec<u8>>,
+    waiters: Arc<std::sync::Mutex<HashMap<DnsWaitKey, tokio::sync::oneshot::Sender<Vec<u8>>>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TunnelDns {
+    fn open(conn: &Connection, tun: Option<Arc<crate::tun_io::TunDevice>>) -> impl std::future::Future<Output = Result<Arc<Self>>> + use<> {
+        let conn = conn.clone();
+        let conn_id = conn.stable_id();
+        async move {
+            let stream = tunnel::open_tunnel(&conn).await?;
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+            let waiters: Arc<
+                std::sync::Mutex<HashMap<DnsWaitKey, tokio::sync::oneshot::Sender<Vec<u8>>>>,
+            > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waiters_task = waiters.clone();
+            let closed_task = closed.clone();
+            tokio::spawn(async move {
+                let TunnelStreams {
+                    mut send,
+                    mut recv,
+                    mut recv_buf,
+                    capsules,
+                } = stream;
+                let writer = async {
+                    while let Some(pkt) = rx.recv().await {
+                        tunnel::send_ip_frame_framed(&mut send, &pkt, capsules, false).await?;
+                    }
+                    let _ = send.finish();
+                    Ok::<_, anyhow::Error>(())
+                };
+                let reader = async {
+                    loop {
+                        let (kind, frame) = tunnel::read_one_frame_framed(
+                            &mut recv,
+                            &mut recv_buf,
+                            capsules,
+                        )
+                        .await?;
+                        if kind != dodo_core::FRAME_TYPE_IP {
+                            continue;
+                        }
+                        if let Ok(p) = dodo_core::view_udp_v4(&frame) {
+                            if p.payload.len() >= 12 {
+                                let key = DnsWaitKey {
+                                    server: std::net::SocketAddrV4::new(p.src, p.src_port),
+                                    sport: p.dst_port,
+                                    txid: u16::from_be_bytes([p.payload[0], p.payload[1]]),
+                                };
+                                if let Some(waiter) = waiters_task.lock().unwrap().remove(&key) {
+                                    let _ = waiter.send(p.payload.to_vec());
+                                    continue;
+                                }
+                            }
+                            if p.src_port == 53 {
+                                continue;
+                            }
+                        }
+                        if let Some(ref tun) = tun {
+                            let _ = tun.write_l3(&frame).await;
+                        }
+                    }
+                    #[allow(unreachable_code)]
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::select! {
+                    _ = writer => {}
+                    _ = reader => {}
+                }
+                closed_task.store(true, std::sync::atomic::Ordering::Release);
+                waiters_task.lock().unwrap().clear();
+            });
+            Ok(Arc::new(Self {
+                conn_id,
+                tx,
+                waiters,
+                closed,
+            }))
+        }
+    }
+
+    fn is_usable_for(&self, conn: &Connection) -> bool {
+        self.conn_id == conn.stable_id() && !self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn exchange(
+        &self,
+        local: Ipv4Addr,
+        server: SocketAddr,
+        q: &[u8],
+    ) -> Result<Vec<u8>> {
+        let SocketAddr::V4(server_v4) = server else {
+            anyhow::bail!("IPv4 DNS required");
+        };
+        anyhow::ensure!(q.len() >= 12, "DNS query too short");
+        anyhow::ensure!(
+            !self.closed.load(std::sync::atomic::Ordering::Acquire),
+            "tunnel DNS stream closed"
+        );
+        let txid = u16::from_be_bytes([q[0], q[1]]);
+        let (key, rx) = {
+            let mut map = self.waiters.lock().unwrap();
+            anyhow::ensure!(map.len() < 512, "tunnel DNS waiter table full");
+            let mut chosen = None;
+            for _ in 0..16 {
+                let candidate = DnsWaitKey {
+                    server: server_v4,
+                    sport: next_dns_sport(),
+                    txid,
+                };
+                if !map.contains_key(&candidate) {
+                    let (wtx, wrx) = tokio::sync::oneshot::channel();
+                    map.insert(candidate, wtx);
+                    chosen = Some((candidate, wrx));
+                    break;
+                }
+            }
+            chosen.context("no free tunnel DNS source port")?
+        };
+        struct WaiterGuard<'a> {
+            map: &'a std::sync::Mutex<HashMap<DnsWaitKey, tokio::sync::oneshot::Sender<Vec<u8>>>>,
+            key: DnsWaitKey,
+            armed: bool,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.map.lock().unwrap().remove(&self.key);
+                }
+            }
+        }
+        let mut guard = WaiterGuard {
+            map: &self.waiters,
+            key,
+            armed: true,
+        };
+        let packet = build_udp_v4(&UdpV4Packet {
+            src: local,
+            dst: *server_v4.ip(),
+            src_port: key.sport,
+            dst_port: server_v4.port(),
+            payload: q.to_vec(),
+        })?;
+        self.tx
+            .send(packet)
+            .await
+            .map_err(|_| anyhow::anyhow!("tunnel DNS stream closed"))?;
+        let answer = rx
+            .await
+            .map_err(|_| anyhow::anyhow!("tunnel DNS stream closed"))?;
+        guard.armed = false;
+        anyhow::ensure!(matches_query(q, &answer), "tunnel DNS response mismatch");
+        Ok(answer)
+    }
+}
+
+async fn get_or_open_tunnel_dns(state: &SharedState) -> Result<(Arc<TunnelDns>, Ipv4Addr)> {
+    let gate = {
+        let st = state.lock().await;
+        let local = st.platform.as_ref().context("no platform")?.local_ip();
+        if let (Some(conn), Some(dns)) = (&st.connection, &st.tunnel_dns)
+            && dns.is_usable_for(conn)
+        {
+            return Ok((dns.clone(), local));
+        }
+        st.tunnel_dns_gate.clone()
+    };
+    let _guard = gate.lock().await;
+    let (conn, local, tun) = {
+        let st = state.lock().await;
+        let conn = st.connection.clone().context("no DNS tunnel")?;
+        let local = st.platform.as_ref().context("no platform")?.local_ip();
+        if let Some(dns) = &st.tunnel_dns
+            && dns.is_usable_for(&conn)
+        {
+            return Ok((dns.clone(), local));
+        }
+        let tun = st.pump_session.as_ref().map(|s| s.tun.clone());
+        (conn, local, tun)
+    };
+    let opened = TunnelDns::open(&conn, tun).await?;
+    {
+        let mut st = state.lock().await;
+        if st
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.stable_id() == conn.stable_id())
+        {
+            st.tunnel_dns = Some(opened.clone());
+        }
+    }
+    Ok((opened, local))
+}
+
+pub(super) async fn warm_tunnel_dns(state: SharedState) {
+    let _ = get_or_open_tunnel_dns(&state).await;
+}
+
 async fn via_tunnel(
-    conn: &Connection,
-    local: Ipv4Addr,
+    state: &SharedState,
     server: SocketAddr,
     q: &[u8],
 ) -> Result<Vec<u8>> {
-    let SocketAddr::V4(server) = server else {
-        anyhow::bail!("IPv4 DNS required")
-    };
-    let sport = next_dns_sport();
-    let packet = build_udp_v4(&UdpV4Packet {
-        src: local,
-        dst: *server.ip(),
-        src_port: sport,
-        dst_port: server.port(),
-        payload: q.to_vec(),
-    })?;
-    let mut stream = tunnel::open_tunnel(conn).await?;
-    tunnel::send_ip_frame(&mut stream.send, &packet).await?;
-    loop {
-        let (kind, frame) = tunnel::read_one_frame(&mut stream.recv, &mut stream.recv_buf).await?;
-        if kind == dodo_core::FRAME_TYPE_IP
-            && let Ok(p) = dodo_core::view_udp_v4(&frame)
-            && p.src == *server.ip()
-            && p.src_port == server.port()
-            && p.dst_port == sport
-            && matches_query(q, p.payload)
-        {
-            return Ok(p.payload.to_vec());
-        }
-    }
+    let (mux, local) = get_or_open_tunnel_dns(state).await?;
+    mux.exchange(local, server, q).await
 }
+
 fn matches_query(query: &[u8], response: &[u8]) -> bool {
     response.len() >= 12
         && response[2] & 0x80 != 0
@@ -208,22 +394,14 @@ pub(super) async fn lookup_a(
     state: &SharedState,
     name: &str,
     primary: SocketAddr,
-) -> Result<(Ipv4Addr, String)> {
-    let (conn, local) = {
-        let st = state.lock().await;
-        (
-            st.connection.clone().context("no DNS tunnel")?,
-            st.platform.as_ref().context("no platform")?.local_ip(),
-        )
-    };
-    let conn = &conn;
+) -> Result<(dns_stub::DnsAResolution, String)> {
     let ask = |server| async move {
         let id = dns_stub::fresh_dns_id();
         let q = dns_stub::build_a_query_with_id(name, id)?;
         let answer =
-            tokio::time::timeout(TUNNEL_DNS_WAIT, via_tunnel(conn, local, server, &q)).await??;
+            tokio::time::timeout(TUNNEL_DNS_WAIT, via_tunnel(state, server, &q)).await??;
         Ok::<_, anyhow::Error>((
-            dns_stub::parse_a_answer_for(&answer, id, name)?,
+            dns_stub::parse_a_resolution_for(&answer, id, name)?,
             format!("tunnel:{server}"),
         ))
     };
@@ -251,8 +429,10 @@ pub(super) async fn lookup_a(
 }
 
 async fn forward_other(state: &SharedState, q: &[u8], name: &str) -> Result<Vec<u8>> {
-    let (route, conn, local, protector, mut epoch) = {
+    let (route, protector, mut epoch) = {
         let st = state.lock().await;
+        let _ = st.connection.as_ref().context("DNS paused")?;
+        let _ = st.platform.as_ref().context("no platform")?;
         (
             dodo_core::resolve_dns_route_with(
                 &st.config_doc,
@@ -260,8 +440,6 @@ async fn forward_other(state: &SharedState, q: &[u8], name: &str) -> Result<Vec<
                 name,
                 st.system_dns.as_deref(),
             ),
-            st.connection.clone().context("DNS paused")?,
-            st.platform.as_ref().context("no platform")?.local_ip(),
             st.socket_protector.clone().context("no protector")?,
             st.dns_epoch.subscribe(),
         )
@@ -270,7 +448,7 @@ async fn forward_other(state: &SharedState, q: &[u8], name: &str) -> Result<Vec<
     let server = route.server.parse()?;
     let forward = async {
         if route.via_tunnel {
-            return via_tunnel(&conn, local, server, q).await;
+            return via_tunnel(state, server, q).await;
         }
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
         protector.protect(socket.as_raw_fd())?;

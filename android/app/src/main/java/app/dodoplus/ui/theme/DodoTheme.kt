@@ -92,8 +92,8 @@ object Tokens {
     )
 
     val typography = Typography(
-        headlineMedium = TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold),
-        headlineSmall = TextStyle(fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
+        headlineMedium = TextStyle(letterSpacing = (-0.33).sp, fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold),
+        headlineSmall = TextStyle(letterSpacing = (-0.18).sp, fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
         titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Medium),
         bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Normal),
         bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Normal),
