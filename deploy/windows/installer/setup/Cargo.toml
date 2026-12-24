@@ -1,0 +1,25 @@
+[package]
+name = "dodo-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dodo-setup"
+path = "src/main.rs"
+
+[features]
+dev-unsigned = ["oxiview-windows-installer/dev-unsigned"]
+
+[dependencies]
+dodo-installer-hook.workspace = true
+oxiview.workspace = true
+oxiview-installer-core.workspace = true
+oxiview-windows-installer.workspace = true
+png.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

@@ -1,0 +1,22 @@
+// The footer stays available while long paths and license terms scroll.
+
+view screen(page: Screen) {
+    <Node
+        theme_type={"setup-shell"}
+        auto_scroll={ScrollAxes::VERTICAL}
+        style_patch={shell()}
+    >
+        <Node theme_type={"setup-header"} style_patch={header()}>
+            {page.mark}
+            {page.identity}
+            {page.illustration}
+        </Node>
+        <Node auto_scroll={ScrollAxes::VERTICAL} style_patch={content()}>
+            {page.heading}
+            {page.body}
+        </Node>
+        <Node theme_type={"setup-footer"} style_patch={footer()}>
+            {page.actions}
+        </Node>
+    </Node>
+}

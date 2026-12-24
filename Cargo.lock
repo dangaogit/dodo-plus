@@ -2511,9 +2511,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c629c82c5fdeae3ad7ac10f1750d5204dc9f939bbbfbfc4034e57ec426ce9c"
+checksum = "7c4639b87099353756b6ae7ccffff530e3a0cf818bbb54531291140e2419d84c"
 dependencies = [
  "oxiview-app",
  "oxiview-base",
@@ -2531,9 +2531,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-app"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446c6520d4c871808d280f4ee41d696fc6d3af1dac4b29084b6c9772c7796546"
+checksum = "bfb9e492a7d166a701dec5472f6103cfaad1db513980b699063f6624448c3cfb"
 dependencies = [
  "notify",
  "oxiview-base",
@@ -2554,9 +2554,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-base"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b809fbc6ee01756b4c301f0a1bebd0cbe7ca29101937749912a4425dc8796fc"
+checksum = "dccad73d38e0be779dae9c08efee388999cd2eba3ef251b1fadd3925340eccb7"
 dependencies = [
  "kurbo",
  "peniko",
@@ -2566,9 +2566,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-core"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "564ece41d74267c88bbadcc85ee35a62af5bb93295868effaf2cdb332609c984"
+checksum = "41c5d8c8ecb2b9c7a024e10b5a47b08f3a589c83abc5e7c6351fc9849c8ad778"
 dependencies = [
  "oxiview-base",
  "oxiview-layout",
@@ -2584,9 +2584,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-layout"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e21d9c27c7a95a9f1a31b2f504795cfff2e958d603063c5eb0db350c05953a15"
+checksum = "aa9784030362b2ba4d9b3ef691b1143aeae520729c5d2feb505bd17820f16788"
 dependencies = [
  "oxiview-base",
  "taffy",
@@ -2596,9 +2596,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-macros"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5c96e901bdeb26ccd5ff707fff3c3ad6e85a0da2de7c317825135b4bfb56bd2"
+checksum = "46c35770392cf684078ab3d3a09ce2e22b71ece5b048ecb658026bfa4abfef38"
 dependencies = [
  "oxiview-syntax",
  "proc-macro2",
@@ -2608,9 +2608,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-media-macos"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a11cde216086daf559a93db81db5a78e7cac3f645b9f54bee978d598618bf332"
+checksum = "6095dfde0be5ba7ef2cf72f9d5cb98e100b44a030b11af1f512b5ea25ba9aa23"
 dependencies = [
  "block2",
  "objc2",
@@ -2624,9 +2624,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-platform"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f6b3462caca662e44007188bf3009c15d09ec21b4d2134f2a28e76155b35a5d"
+checksum = "bc7780c6c5cb9fa9d466f464d73b32e25ed85b01dfdfb682fc008fe45214196a"
 dependencies = [
  "oxiview-base",
  "thiserror",
@@ -2634,9 +2634,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-platform-headless"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b5beef1cbc0bec59e646a40c2dc80325e81f5390cb49216dbb601b407006e27"
+checksum = "bd1c6deb8a6bcd875a97ee0ff63866de87a8e53fabe1b77dff74aa78177aae74"
 dependencies = [
  "oxiview-base",
  "oxiview-platform",
@@ -2646,9 +2646,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-platform-macos"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0abeebafc429df0a5e9cf563bcf323e7ea2344d5202a3275ca4d11f4204158c5"
+checksum = "2b8afb441f42448c8686dc504741d19dc2d912b973aa2117bd4cc111f1b2edfa"
 dependencies = [
  "block2",
  "objc2",
@@ -2663,9 +2663,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-platform-windows"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b599c267cfbce5b575d40bef1dd50c7265609c7f320b10aad97cb92f8deb370c"
+checksum = "aa48dafdec5096944945cb7a6489e8db10b278d0a7074c59a7ebcaa3f070f6be"
 dependencies = [
  "oxiview-base",
  "oxiview-platform",
@@ -2676,9 +2676,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-reactive"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b0a88e837e9608020178caa3a6efb6c5e8c443d8c34972af4f43d64c0336a43"
+checksum = "ee3372e7737ae85fb7db5e08920ffea166b9590a6873c02d2c6258118b122852"
 dependencies = [
  "thiserror",
  "tracing",
@@ -2686,9 +2686,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-render-cpu"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c69678eef54bd12f0958329d1938308f739719787d1c5244222f8bc1b6c407c3"
+checksum = "476fe91bd0fe102632958c770936d718cdf64f83e48cc41858a325074a4df369"
 dependencies = [
  "fearless_simd",
  "oxiview-base",
@@ -2701,9 +2701,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-render-wgpu"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74364cf3fa1e9d4b7ef6fe57ab4f91b8a186d71ecc01b083e4e5aff11eef02e6"
+checksum = "c76ca476ae4576fe541d4c4f2d3dca878c9c3f030564ae500020c6b40514b86c"
 dependencies = [
  "block2",
  "glifo",
@@ -2724,9 +2724,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-scene"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "898c01e546f68d086beccfb60b43e0be2a83e0d2fd54e78e35ca0c44d3b58115"
+checksum = "ae89ec5945124fe796650198376522db3735bdc08987692015becb1b4dbe6c33"
 dependencies = [
  "oxiview-base",
  "thiserror",
@@ -2735,9 +2735,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-style"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a78ba5c7619fc651702507f7e6ca29464ed13ee2f4249a161b2fcd4dfa822c40"
+checksum = "e81f7170d269572bc71166aba6fb88644444916eff1575522ca658cf88f2d1cf"
 dependencies = [
  "oxiview-base",
  "thiserror",
@@ -2747,9 +2747,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-syntax"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbbb23df73fbc63d8e23289d808e11c83920bf438aed2383d09359801cd9257e"
+checksum = "39074446a9b74b5e47bbedbfc49dbdfdc1216cad4596dbca7a14d00acc508fa7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2758,9 +2758,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-text"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0c61754747d5ba10ed07fb207acce1afe4df6a71082cdeafe7e5762cec0341f"
+checksum = "58814a9a8fc1990fbe1532c0816636fc2419e26c960bfc07acccd2dbe2b68bd0"
 dependencies = [
  "fontique",
  "icu_segmenter",
@@ -2774,9 +2774,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-vello-cpu"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f18ec63a1051112275b63b5dd4b9b83f56279ab602064939b1961a463d42bda"
+checksum = "b7ea00313e0460fcae91b231b6b48958f69dbff8c97e3251fe695dca87b36c87"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -2788,9 +2788,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-widgets"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0db01d6c0a4021a20e9f344f158ec27fea33bbd561e0f7fe0fc3fff4eabe1c6e"
+checksum = "0eaf00ac8550df6ea16cc6987bb3cf6a534a59f5a4ad209ba904b25f2049bb82"
 dependencies = [
  "oxiview-base",
  "oxiview-core",
@@ -2806,9 +2806,9 @@ dependencies = [
 
 [[package]]
 name = "oxiview-window"
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cdb5e1472893ba880bbe97837246bedafdd062977043ef811b203e7183d34bb"
+checksum = "6d9bfeb3c697e74f6ea267c955ea72f732d489ed784361259de97011cdde943e"
 dependencies = [
  "oxiview-base",
  "oxiview-platform",

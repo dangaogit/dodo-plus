@@ -1,0 +1,18 @@
+[package]
+name = "dodo-bundler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dodo-bundler"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-dalek = "3.0"
+oxiview-bundler.workspace = true
+oxiview-installer-core.workspace = true
+zeroize = "1.9"

@@ -276,7 +276,16 @@ impl AppState {
         let geo_path = default_geoip_path();
         #[cfg(windows)]
         let geo_path = if std::env::var_os("DODO_GEOIP_DB").is_none_or(|s| s.is_empty()) {
-            crate::persist::state_dir().join("GeoLite2-Country.mmdb")
+            let state_geo = crate::persist::state_dir().join("GeoLite2-Country.mmdb");
+            if state_geo.is_file() {
+                state_geo
+            } else {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join("GeoLite2-Country.mmdb")))
+                    .filter(|p| p.is_file())
+                    .unwrap_or(state_geo)
+            }
         } else {
             geo_path
         };

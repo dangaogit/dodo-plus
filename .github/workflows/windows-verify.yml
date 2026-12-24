@@ -267,5 +267,68 @@ jobs:
               }
               Remove-Item -LiteralPath $stage -Recurse -Force
           }
-      - name: Compile Inno Setup installers and check output
-        run: pwsh ./scripts/build-windows.ps1 -Arch both -Profile release -Installer -SkipWintunDownload ${{ inputs.skip_ui && '-SkipUi' || '' }}
+      - name: Test, build, and verify official oxiview Windows installer
+        if: ${{ !inputs.skip_ui }}
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          cargo test --locked --manifest-path deploy/windows/installer/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "Installer unit tests failed: $LASTEXITCODE" }
+
+          $tree = cargo tree --locked --manifest-path deploy/windows/installer/Cargo.toml -p dodo-setup --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "cargo tree failed: $LASTEXITCODE" }
+          if ($tree | Select-String -SimpleMatch 'wgpu') {
+              throw 'dodo-setup must remain CPU-only and exclude wgpu'
+          }
+
+          pwsh ./scripts/build-windows.ps1 -Arch both -Profile release -Installer -SkipWintunDownload
+
+          $setup = 'target/windows-dist/DodoPlus-x86_64-Setup.exe'
+          $zip = 'target/windows-dist/DodoPlus-x86_64-Portable.zip'
+          foreach ($artifact in $setup, $zip, 'target/windows-dist/DodoPlus-x86_64.manifest.json', 'target/windows-dist/DodoPlus-x86_64.manifest.sig', 'target/windows-dist/DodoPlus-x86_64.sha256') {
+              if (!(Test-Path -LiteralPath $artifact) -or (Get-Item -LiteralPath $artifact).Length -le 0) {
+                  throw "Missing expected installer artifact: $artifact"
+              }
+          }
+
+          $pVerify = Start-Process -FilePath $setup -ArgumentList '--verify' -Wait -PassThru -NoNewWindow
+          if ($pVerify.ExitCode -ne 0) { throw "Setup --verify failed: $($pVerify.ExitCode)" }
+
+          $pHeadless = Start-Process -FilePath $setup -ArgumentList '--headless' -Wait -PassThru -NoNewWindow
+          if ($pHeadless.ExitCode -ne 0) { throw "Setup --headless failed: $($pHeadless.ExitCode)" }
+
+          $installRoot = Join-Path $env:ProgramFiles 'Oxiview Apps\app.dodoplus.client\stable'
+          try {
+              $pInstall = Start-Process -FilePath $setup -ArgumentList '--silent','--accept-license','--no-desktop','--no-start-menu' -Wait -PassThru -NoNewWindow
+              if ($pInstall.ExitCode -ne 0) { throw "Setup --silent install failed: $($pInstall.ExitCode)" }
+
+              $svc = Get-Service -Name 'DodoPlusService'
+              $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(20))
+
+              $maint = Join-Path $installRoot 'Maintenance.exe'
+              $launcher = Join-Path $installRoot 'Launcher.exe'
+              if (!(Test-Path -LiteralPath $maint) -or !(Test-Path -LiteralPath $launcher)) {
+                  throw 'Missing installed Launcher.exe or Maintenance.exe'
+              }
+
+              $pMaintVerify = Start-Process -FilePath $maint -ArgumentList '--verify' -Wait -PassThru -NoNewWindow
+              if ($pMaintVerify.ExitCode -ne 0) { throw "Maintenance --verify failed: $($pMaintVerify.ExitCode)" }
+          } finally {
+              $maint = Join-Path $installRoot 'Maintenance.exe'
+              if (Test-Path -LiteralPath $maint) {
+                  $pUnins = Start-Process -FilePath $maint -ArgumentList '--uninstall','--silent' -Wait -PassThru -NoNewWindow
+                  if ($pUnins.ExitCode -ne 0) { throw "Maintenance --uninstall --silent failed: $($pUnins.ExitCode)" }
+              } elseif (Get-Service -Name 'DodoPlusService' -ErrorAction SilentlyContinue) {
+                  sc.exe stop DodoPlusService | Out-Null
+                  sc.exe delete DodoPlusService | Out-Null
+              }
+          }
+          if (Get-Service -Name 'DodoPlusService' -ErrorAction SilentlyContinue) {
+              throw 'DodoPlusService was not removed by Maintenance.exe --uninstall --silent'
+          }
+          if (Test-Path -LiteralPath (Join-Path $installRoot 'state\active.json')) {
+              throw 'active.json still exists after silent uninstall'
+          }

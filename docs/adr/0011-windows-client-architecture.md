@@ -12,7 +12,7 @@ Dodo Plus ships a native macOS desktop client (`dodo-ui` + `dodo-client` + root 
 Unlike macOS:
 1. Windows **Wintun** (`wintun.dll`) exposes a shared-memory packet ring (`WINTUN_SESSION_HANDLE` + Win32 auto-reset read event) rather than a passable file descriptor; opening an adapter and ring session requires administrator / `LocalSystem` privileges in the packet-reading process itself, making macOS's `dodo-helper` `SCM_RIGHTS` fd handoff model inapplicable without introducing redundant cross-process packet copies.
 2. Windows 10/11 enables **Smart Multi-Homed Name Resolution (SMHNR)** by default, dispatching concurrent DNS queries through `svchost.exe (Dnscache)` across all active adapters, while `127.0.0.1:53` frequently collides with Hyper-V ICS, WSL2, and Docker Desktop.
-3. Desktop UI follows [`DESIGN.md`](../../DESIGN.md) (`crates/dodo-ui` `.oxi` Linear Precision views), using the native Win32/D3D12 backend in `oxiview 0.0.1-alpha.4` with automatic WARP/CPU fallback.
+3. Desktop UI follows [`DESIGN.md`](../../DESIGN.md) (`crates/dodo-ui` `.oxi` Linear Precision views), using the native Win32/D3D12 backend in `oxiview 0.0.1-alpha.5` with automatic WARP/CPU fallback.
 
 ## Decision
 
@@ -41,8 +41,8 @@ Unlike macOS:
 
 - **Single-instance & crash recovery (ADR 0002):** Combines `Global\DodoPlusServiceLock` Named Mutex, `FILE_FLAG_FIRST_PIPE_INSTANCE`, dynamic WFP auto-teardown, and startup cleanup of stale Wintun adapters and `MIB_IPPROTO_NETMGMT` routes.
 - **Driverless black-box diagnostics:** Replaces Unix `tcpdump` / `IP_RECVERR` and shell commands with Winsock `SIO_UDP_CONNRESET` / `WSAEMSGSIZE` observation, IP Helper interface/MTU/metric snapshots, `IcmpSendEcho2Ex`, and WinINET (`HKCU\...\Internet Settings\ProxyEnable`) system proxy conflict detection—without bundling Npcap.
-- **Installer and signing.** Inno Setup registers `DodoPlusService`. Both architectures ship `dodo-plus.exe` and `dodo-client.exe` by default. Use `-SkipUi` for service-only builds. Optional Authenticode signing covers only the staged first-party executables and preserves the original WHQL signature on `wintun.dll`.
-- **Brand icons.** macOS, Windows and Android share the dog and plus mark from `logo.png`. Both Windows executables and the installer use `deploy/windows/AppIcon.ico`. Installed Apps uses the UI executable’s icon or the service executable’s icon for service-only builds. Android uses a monochrome variant for notifications and Quick Settings.
+- **Installer and signing.** Windows packaging uses upstream `oxiview`'s official native Rust installer stack (`oxiview-bundler`, `oxiview-installer-core`, and `oxiview-windows-installer` `0.0.1-alpha.5`) inside an isolated Windows-only workspace (`deploy/windows/installer/` + `deploy/windows/oxiview.toml`) so macOS, Linux, and Android builds remain completely unaffected. `DodoPlus-x86_64-Setup.exe` uses a CPU-only `oxiview` setup UI (excluding `wgpu`), Ed25519 manifest signing (`scope = "machine"` under `%ProgramFiles%\Oxiview Apps\app.dodoplus.client\stable\`), immutable version slots with rollback support, and receipt-verified `DodoPlusService` + tray lifecycle hooks in `dodo-setup` and `dodo-maintenance` (`Launcher.exe` / `Maintenance.exe`). Both `x86_64` and `aarch64` stage `dodo-plus.exe`, `dodo-client.exe`, and `wintun.dll` by default (`-SkipUi` for service-only staging). Optional Authenticode signing covers only first-party executables and the assembled `Setup.exe`, preserving the original WHQL signature on `wintun.dll`.
+- **Brand icons.** macOS, Windows and Android share the dog and plus mark from `logo.png`. All Windows executables (`dodo-plus.exe`, `dodo-client.exe`, `dodo-setup.exe`, and `Launcher.exe` / `Maintenance.exe`) embed `deploy/windows/AppIcon.ico`. Android uses a monochrome variant for notifications and Quick Settings.
 
 ## Consequences
 

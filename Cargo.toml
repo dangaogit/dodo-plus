@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/h2"]
+exclude = ["vendor/h2", "deploy/windows/installer"]
 members = [
     "crates/dodo-bench",
     "crates/dodo-transport",
@@ -99,9 +99,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 regex = "1"
-oxiview = "0.0.1-alpha.4"
-oxiview-macros = "0.0.1-alpha.4"
-oxiview-style = "0.0.1-alpha.4"
+oxiview = "0.0.1-alpha.5"
+oxiview-macros = "0.0.1-alpha.5"
+oxiview-style = "0.0.1-alpha.5"
 png = "0.18"
 
 [profile.dev.package.vello_common]

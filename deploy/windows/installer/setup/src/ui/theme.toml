@@ -1,0 +1,131 @@
+version = 1
+palette = "linear"
+
+# Branded Dodo Plus Linear Precision setup palette.
+[tokens.colors]
+setup_blue = "#5E6AD2"
+setup_hover = "#525EC4"
+setup_pressed = "#4651B4"
+setup_outline = "#C8CFDA"
+setup_track = "#DFE6EF"
+setup_detail = "#46556B"
+setup_ink = "#111B31"
+setup_divider = "#E5EAF0"
+setup_panel = "#F7F9FB"
+setup_clear = "#00000000"
+
+[dark.colors]
+setup_blue = "#6875E2"
+setup_hover = "#5E6AD2"
+setup_pressed = "#4E5AC0"
+setup_outline = "#404A59"
+setup_track = "#303B4B"
+setup_detail = "#ACB9CE"
+setup_ink = "#EEF3FB"
+setup_divider = "#27303E"
+setup_panel = "#181E27"
+
+[high_contrast.colors]
+setup_blue = "#4B56B8"
+setup_hover = "#3E49A8"
+setup_pressed = "#323C96"
+setup_outline = "#818C9A"
+
+[rules.setup-shell]
+background = "@elevated"
+
+[rules.setup-ink]
+text_color = "@setup_ink"
+
+[rules.setup-detail]
+text_color = "@setup_detail"
+
+[rules.setup-header]
+background_gradient = { angle = 180, stops = [{ at = 0, color = "@elevated" }, { at = 1, color = "@setup_panel" }] }
+border_color = "@setup_divider"
+
+[rules.setup-location]
+background = "@setup_panel"
+border_color = "@setup_track"
+border_radii = 6
+
+[rules.setup-footer]
+background = "@setup_panel"
+border_color = "@setup_divider"
+
+[rules.button]
+border_color = "@setup_outline"
+[rules.button.hovered]
+border_color = "@border_strong"
+[rules.button.focused]
+focus_ring = { color = "@setup_blue", width = 2, offset = 2 }
+
+[rules.button-label]
+text_color = "@setup_ink"
+
+[rules.button-primary]
+background = "@setup_blue"
+border_color = "@setup_blue"
+[rules.button-primary.hovered]
+background = "@setup_hover"
+border_color = "@setup_hover"
+[rules.button-primary.pressed]
+background = "@setup_pressed"
+border_color = "@setup_pressed"
+[rules.button-primary.focused]
+focus_ring = { color = "@setup_blue", width = 2, offset = 2 }
+[rules.button-primary-static-press]
+background = "@setup_pressed"
+border_color = "@setup_pressed"
+
+[rules.setup-options]
+background = "@setup_clear"
+border_radii = 6
+cursor = "pointer"
+transition = { duration_ms = 80, easing = "ease-out" }
+[rules.setup-options.hovered]
+background = "@container"
+[rules.setup-options.pressed]
+background = "@container_high"
+[rules.setup-options.focused]
+focus_ring = { color = "@setup_blue", width = 2, offset = 2 }
+
+[rules.setup-choice]
+border_color = "@setup_track"
+background = "@elevated"
+border_radii = 6
+cursor = "pointer"
+transition = { duration_ms = 80, easing = "ease-out" }
+[rules.setup-choice.checked]
+background = "@setup_panel"
+[rules.setup-choice.hovered]
+border_color = "@border_strong"
+background = "@container"
+[rules.setup-choice.pressed]
+background = "@container_high"
+[rules.setup-choice.focused]
+focus_ring = { color = "@setup_blue", width = 2, offset = -2 }
+[rules.setup-choice.disabled]
+opacity = 0.50
+
+[rules.checkbox-mark-selected]
+background = "@setup_blue"
+border_color = "@setup_blue"
+
+[rules.progress-track]
+background = "@setup_track"
+[rules.progress-info]
+background = "@setup_blue"
+
+[rules.setup-warning]
+background = "@warning_bg"
+border_color = "@warning_border"
+border_radii = 6
+
+[rules.setup-warning-text]
+text_color = "@warning_text"
+
+[rules.setup-alert-box]
+background = "@error_bg"
+border_color = "@error"
+border_radii = 6

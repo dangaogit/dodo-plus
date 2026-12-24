@@ -1,0 +1,32 @@
+# Official oxiview Windows x64 package manifest template for Dodo Plus.
+# scripts/build-windows.ps1 stages this alongside the verified binaries in
+# target/windows-dist/x86_64/ before running dodo-bundler (oxiview-bundler).
+
+[app]
+id = "app.dodoplus.client"
+name = "Dodo Plus"
+publisher = "Dodo Plus"
+binary = "dodo-plus"
+version = "0.1.0"
+revision = 1
+channel = "stable"
+
+[windows]
+scope = "machine"
+start_menu = true
+desktop_shortcut = true
+retain_previous = 1
+resources = [
+    "dodo-client.exe",
+    "wintun.dll",
+    "GeoLite2-Country.mmdb",
+    "LICENSE",
+    "Wintun-LICENSE.txt",
+]
+
+[windows.installer]
+template = "compact"
+locales = ["zh-CN", "en-US"]
+renderer = "cpu"
+accent = "#5E6AD2"
+license = "LICENSE"

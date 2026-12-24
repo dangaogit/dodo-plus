@@ -187,23 +187,23 @@ flowchart TD
 
 ## 6. Windows 出包与验证
 
-### 6.1 默认桌面安装包
+### 6.1 默认桌面安装包（官方 `oxiview` 原生安装器）
 
-在装有两个 MSVC 目标和 Inno Setup 6.3+ 的 Windows 主机上运行：
+在装有 MSVC 目标的 Windows 主机上运行（纯 Rust 工具链，无需额外第三方打包软件）：
 
 ```powershell
 pwsh ./scripts/build-windows.ps1 -Arch both -Profile release -Installer
 ```
 
-- 脚本将 `dodo-client.exe`、`dodo-plus.exe` 和对应架构的原版 `wintun.dll` 暂存到 `target/windows-dist/<arch>/`，生成 `DodoPlus-x86_64-Setup.exe` 和 `DodoPlus-aarch64-Setup.exe`。指定 `-SignCertThumbprint` 时仅签名暂存的自有 EXE，保留 Wintun 原签名。
-- 仅服务包使用 `-SkipUi`。旧参数 `-IncludeUi` 仍可用，与 `-SkipUi` 互斥。
-- macOS、Windows 与 Android 共用 `logo.png` 的垂耳小狗和加号标识。Windows 两个 EXE 与 Inno Setup 安装器共用 `deploy/windows/AppIcon.ico`。「已安装的应用」从 `dodo-plus.exe` 取图标，仅服务包改用 `dodo-client.exe`。Android 通知与快捷磁贴使用单色 `drawable/dodo.xml`。
-- 升级时安装器通过 Restart Manager 关闭占用文件的托盘程序。卸载时按安装路径定位并停止托盘进程，再移除服务。升级或卸载前请保存未提交的编辑。
+- **官方原生 Rust 安装包栈**：通过独立的 Windows 专用打包工作区 [`deploy/windows/installer/`](../deploy/windows/installer/Cargo.toml) 接入上游 `oxiview 0.0.1-alpha.5` 官方分发包（`oxiview-bundler`、`oxiview-installer-core`、`oxiview-windows-installer`）与 [`deploy/windows/oxiview.toml`](../deploy/windows/oxiview.toml)（脱离主工作区依赖树，macOS / Linux / Android 零额外依赖；`dodo-setup` 采用纯 CPU 渲染并排除 `wgpu`，避免无独显机器 WARP 冷启动开销）。
+- **构建产物**：将双架构 `dodo-client.exe`、`dodo-plus.exe` 和原版 WHQL 签名 `wintun.dll` 暂存到 `target/windows-dist/<arch>/`，并封装带 Ed25519 清单签名校验的 `target/windows-dist/DodoPlus-x86_64-Setup.exe`、`DodoPlus-x86_64-Portable.zip`、`.manifest.json`、`.manifest.sig` 与 `.sha256`（生产发布可通过 `-InstallerSigningKey` / `DODO_INSTALLER_SIGNING_KEY` 传入持久化私钥种子，并用递增的 `-InstallerRevision` 支持多槽位升级与 `--rollback` 回滚；指定 `-SignCertThumbprint` 时仅对自有二进制与最终 `Setup.exe` 做 Authenticode 签名，保留 `wintun.dll` 原厂签名）。仅服务暂存包使用 `-SkipUi`。
+- **安装布局与生命周期**：`scope = "machine"` 安装至受保护的 `%ProgramFiles%\Oxiview Apps\app.dodoplus.client\stable\`（含 `Launcher.exe`、`Maintenance.exe`、`state\active.json` 及带 SHA-256 收据校验的不可变 `versions\<rev>-<digest>-<slot>\` 目录）。安装/升级/回滚/修复提交前后，`dodo-setup` 与 `dodo-maintenance` 自动保护 `%ProgramData%\DodoPlus\` ACL、按安装路径优雅退出托盘 `dodo-plus.exe`（不影响便携版副本），并在校验 `active.json` 签名与二进制哈希后注册或重启 `DodoPlusService`；静默安装使用 `DodoPlus-x86_64-Setup.exe --silent --accept-license`，静默卸载使用 `Maintenance.exe --uninstall --silent`（先停止托盘与移除 `DodoPlusService`，再原子清理版本文件、快捷方式与卸载注册表项）。
+- **统一品牌图标**：macOS、Windows 与 Android 共用 `logo.png` 的垂耳小狗和加号标识。Windows 的 `dodo-plus.exe`、`dodo-client.exe`、`dodo-setup.exe` 与 `Launcher.exe` / `Maintenance.exe` 共用 `deploy/windows/AppIcon.ico` 并内嵌安装向导圆标。Android 通知与快捷磁贴使用单色 `drawable/dodo.xml`。
 
 ### 6.2 三层自动化验证门禁
 1. **L1 跨平台编译与宿主机无设备单测**：
    - macOS / Linux 默认门禁：`cargo check --workspace --tests`、`cargo test --workspace`、`cargo run -p dodo-ui -- --headless` 保持 100% 绿灯，且 `cargo build --release -p dodo-server` 零额外依赖。
-   - [Windows CI](../.github/workflows/windows-verify.yml) 运行 `cargo test --locked -p dodo-core -p dodo-transport -p dodo-bridge -p dodo-client -p dodo-ui`，构建双架构 release 产物并编译 Inno Setup 安装包。
+   - [Windows CI](../.github/workflows/windows-verify.yml) 运行 `cargo test --locked -p dodo-core -p dodo-transport -p dodo-bridge -p dodo-client -p dodo-ui` 及安装器工作区测试，断言 `dodo-setup` 依赖树不含 `wgpu`，构建双架构 release 产物，并通过 `oxiview-bundler` 生成与校验 `DodoPlus-x86_64-Setup.exe`（含 `--verify`、`--headless`、静默安装起服务、`Maintenance.exe --verify` 与 `Maintenance.exe --uninstall --silent` 完整闭环）。
    - 默认检查两个架构的 UI 子系统值为 `2`（GUI），且两款 EXE 的 PE 资源表含图标与图标组。在 x86_64 运行 `dodo-plus.exe --headless`，要求全部 `.oxi` 屏幕挂载、光栅化后退出码为 `0`。手动选择 `skip_ui` 时保留服务程序的图标检查。
 2. **L2 Windows 服务与故障自愈测试**：
    - 自动验证 `--install-service` → 服务启动 → 普通用户权限连接 Named Pipe（验证低完整性 / 非交互进程被 DACL 拒绝）→ `taskkill /F /PID <service_pid>` 强杀服务后断言物理网卡 DNS / 互联网直连 0 毫秒立即恢复、WFP 过滤器 0 残留、服务重启后自动清理旧 Wintun 实例并恢复服务。
