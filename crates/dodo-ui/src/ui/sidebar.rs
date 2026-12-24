@@ -29,17 +29,19 @@ pub(crate) fn sidebar_patch() -> StylePatch {
 
 pub(crate) fn brand_header(model: &AppModel) -> View {
     let ver_sig = model.client_version;
-    let mark = node()
-        .theme_type(roles::BRAND_MARK)
-        .style_patch(StylePatch::layout(
-            LayoutPatch::row(px(0.0))
-                .width(px(28.0))
-                .height(px(28.0))
-                .align_items(Alignment::Center)
-                .justify_content(ContentAlignment::Center)
-                .fixed(),
-        ))
-        .child(label("D+", TypeRole::CodeSm, roles::ON_ACCENT_TEXT));
+    let mark = node().style_patch(StylePatch::layout(
+        LayoutPatch::row(px(0.0))
+            .width(px(28.0))
+            .height(px(28.0))
+            .align_items(Alignment::Center)
+            .justify_content(ContentAlignment::Center)
+            .fixed(),
+    ));
+    let mark = match crate::brand::brand_logo_image() {
+        Some(logo) => mark.child(oxiview::image(logo).intrinsic_scale(64.0 / 28.0).into()),
+        None => mark.theme_type(roles::BRAND_MARK)
+            .child(label("D+", TypeRole::CodeSm, roles::ON_ACCENT_TEXT)),
+    };
 
     let title_col = node()
         .style_patch(StylePatch::layout(LayoutPatch::column(px(1.0))))

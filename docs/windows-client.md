@@ -9,9 +9,11 @@
 ## 1. 目标、平台基线与核心选型总览
 
 ### 1.1 核心目标
-1. **桌面 UI 与核心数据面 100% 纯 Rust 同源复用**：推动上游 `oxiview` 落地 `oxiview-platform-windows`（Win32 + `wgpu` Direct3D 12 + WARP/CPU 回退），直接编译复用 [`crates/dodo-ui`](../crates/dodo-ui/src/lib.rs) 全部 6 个屏幕（`S1`–`S6b`）以及 `dodo-core` / `dodo-transport` / `dodo-bridge` / `dodo-client` 数据面。
+1. **桌面 UI 与核心数据面 100% 纯 Rust 同源复用**：已集成 `oxiview 0.0.1-alpha.4` 原生 Windows 后端（Win32 + `wgpu` D3D12，自动回退到 WARP/CPU），复用 [`crates/dodo-ui`](../crates/dodo-ui/src/lib.rs) 全部 6 个屏幕（`S1`–`S6b`）以及 `dodo-core` / `dodo-transport` / `dodo-bridge` / `dodo-client` 数据面。
 2. **安装后日常零 UAC 弹窗且保持 UI 最小权限**：采用 `dodo-plus.exe`（普通交互用户态 GUI）+ `dodo-client.exe --service`（`LocalSystem` Windows Service）双进程架构，同时保留 `dodo-client.exe --console` 提权控制台模式用于开发调试与免服务便携运行。
 3. **崩溃零残留与 Windows 特有网络陷阱彻底闭环**：不抢占宿主机 `127.0.0.1:53`（兼容 WSL2 / Hyper-V ICS / Docker），通过 **In-TUN `VirtualDns` + WFP `FWPM_SESSION_FLAG_DYNAMIC` 动态会话** 彻底封堵 Windows SMHNR 多网卡并发 DNS 泄漏与 IPv6 旁路，确保服务即使被强杀或系统断电也绝不残留脏 DNS 或锁死物理网卡。
+
+关闭桌面窗口时，`dodo-plus.exe` 隐藏到系统托盘并继续运行，当前隧道由 `DodoPlusService` 维持。再次启动会唤醒已有窗口。UI 单实例与服务端的 `Global\DodoPlusServiceLock` 分开管理。
 
 ### 1.2 平台与构建基线
 
@@ -179,26 +181,32 @@ flowchart TD
 
 5. **`crates/dodo-ui`**：
    - `client.rs` & `daemon.rs`：Windows 下默认连接 `\\.\pipe\dodo-plus-client`；`ClientSupervisor` 在服务已安装但未启动时请求启动服务，在未安装服务或便携开发环境下可回退通过 ShellExecute `runas` 提权安装服务或拉起 `dodo-client.exe --console`。
-   - 新增 Windows Credential Manager 凭据读写适配，并在上游 `oxiview` 合入 `oxiview-platform-windows` 后升级 `oxiview` 版本号直接出包 `dodo-plus.exe`。
+   - 通过 Windows Credential Manager 读写用户凭据。`dodo-plus.exe` 使用 Windows GUI 子系统，正常启动时无控制台窗口，`--headless` 模式完成渲染检查后直接退出。
 
 ---
 
-## 6. 分阶段推进与验证门禁
+## 6. Windows 出包与验证
 
-### 6.1 两阶段并行解耦路线
-- **阶段 1（Windows 数据面 + Windows Service 闭环，零 UI 阻塞）**：
-  1. 完成 `dodo-core`、`dodo-transport`、`dodo-bridge`、`dodo-client`、`dodo-ui`（headless/client IPC 层）的 Unix 依赖解耦，确保 `cargo check --workspace --tests` 在 macOS/Linux 零回归且通过 `--target x86_64-pc-windows-msvc` 编译检查；
-  2. 完成 `dodo-client` 的 Named Pipe 控制面、Wintun Ring 后端、`IP_UNICAST_IF` `SocketProtector`、IP Helper 路由、In-TUN `VirtualDns`、WFP 动态防泄漏/Kill-Switch 与 `DodoPlusService`；
-  3. 在 Windows 10/11 环境中通过 `dodo-client.exe` 与控制脚本完成真实隧道、分流、切网与强杀恢复验收，同时运行 `dodo-plus.exe --headless` 验证 `.oxi` 全屏 CPU 渲染通过。
-- **阶段 2（`oxiview-platform-windows` 合入 + 原生安装包发布）**：
-  1. 合入上游 `oxiview` Win32/D3D12 窗口后端，验证 `dodo-plus.exe` 高分屏 DPI、中文 IME 输入、文件对话框、剪贴板与深浅色主题切换；
-  2. 接入 Windows Credential Manager 与 Inno Setup / WiX MSI 安装包脚本（`scripts/package-windows.ps1`），捆绑官方原版 WHQL `wintun.dll` 并完成代码签名。
+### 6.1 默认桌面安装包
+
+在装有两个 MSVC 目标和 Inno Setup 6.3+ 的 Windows 主机上运行：
+
+```powershell
+pwsh ./scripts/build-windows.ps1 -Arch both -Profile release -Installer
+```
+
+- 脚本将 `dodo-client.exe`、`dodo-plus.exe` 和对应架构的原版 `wintun.dll` 暂存到 `target/windows-dist/<arch>/`，生成 `DodoPlus-x86_64-Setup.exe` 和 `DodoPlus-aarch64-Setup.exe`。指定 `-SignCertThumbprint` 时仅签名暂存的自有 EXE，保留 Wintun 原签名。
+- 仅服务包使用 `-SkipUi`。旧参数 `-IncludeUi` 仍可用，与 `-SkipUi` 互斥。
+- macOS、Windows 与 Android 共用 `logo.png` 的垂耳小狗和加号标识。Windows 两个 EXE 与 Inno Setup 安装器共用 `deploy/windows/AppIcon.ico`。「已安装的应用」从 `dodo-plus.exe` 取图标，仅服务包改用 `dodo-client.exe`。Android 通知与快捷磁贴使用单色 `drawable/dodo.xml`。
+- 升级时安装器通过 Restart Manager 关闭占用文件的托盘程序。卸载时按安装路径定位并停止托盘进程，再移除服务。升级或卸载前请保存未提交的编辑。
 
 ### 6.2 三层自动化验证门禁
 1. **L1 跨平台编译与宿主机无设备单测**：
    - macOS / Linux 默认门禁：`cargo check --workspace --tests`、`cargo test --workspace`、`cargo run -p dodo-ui -- --headless` 保持 100% 绿灯，且 `cargo build --release -p dodo-server` 零额外依赖。
-   - Windows 目标交叉检查 / Windows CI：`cargo test --workspace`（覆盖 TUN `/30` 与 Fake-IP 防误排路由规划、`IP_UNICAST_IF` 大端序参数编码、Named Pipe JSON-line 往返、WinINET 代理诊断快照脱敏与 `dodo-ui --headless` 全页面光栅化）。
+   - [Windows CI](../.github/workflows/windows-verify.yml) 运行 `cargo test --locked -p dodo-core -p dodo-transport -p dodo-bridge -p dodo-client -p dodo-ui`，构建双架构 release 产物并编译 Inno Setup 安装包。
+   - 默认检查两个架构的 UI 子系统值为 `2`（GUI），且两款 EXE 的 PE 资源表含图标与图标组。在 x86_64 运行 `dodo-plus.exe --headless`，要求全部 `.oxi` 屏幕挂载、光栅化后退出码为 `0`。手动选择 `skip_ui` 时保留服务程序的图标检查。
 2. **L2 Windows 服务与故障自愈测试**：
    - 自动验证 `--install-service` → 服务启动 → 普通用户权限连接 Named Pipe（验证低完整性 / 非交互进程被 DACL 拒绝）→ `taskkill /F /PID <service_pid>` 强杀服务后断言物理网卡 DNS / 互联网直连 0 毫秒立即恢复、WFP 过滤器 0 残留、服务重启后自动清理旧 Wintun 实例并恢复服务。
 3. **L3 Windows 10 / 11 真机全链路验收**：
+   - 检查高 DPI、中文 IME、文件对话框、剪贴板与主题切换。关闭窗口后确认托盘常驻、连接保持，再次启动应恢复原窗口且只有一个 UI 进程。核对安装器、快捷方式、托盘和已安装应用图标，并在托盘常驻时测试升级与卸载。
    - QUIC/H3 与多通道 H2/TLS-TCP 连通性 → `绕过国内` / `全局代理` / 无 DNS `443` SNI 嗅探分流 → 多网卡环境（Wi-Fi + 以太网 + WSL2 vEthernet）下抓包断言物理网卡 `0` 条 `:53`/`:853` SMHNR 泄漏与 `0` 条全局 IPv6 泄漏 → 断网进入 `Holding` 防漏包与恢复重连 → 拔网线切 Wi-Fi 秒级恢复 → 导出脱敏诊断包校验无任何密钥/密码泄漏。

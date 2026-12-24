@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! Binary entrypoint for the native `oxiview` Dodo Plus desktop client.
 
 use clap::Parser;
@@ -26,6 +28,17 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().len() > 1 {
+        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Console::*};
+        // Preserve inherited pipes when invoked by CI or a command-line caller.
+        unsafe {
+            let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+            if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
     let cli = Cli::parse();
     let dark = !cli.light;
 

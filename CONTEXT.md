@@ -11,7 +11,8 @@ VPN / split-routing platform built end-to-end in Rust.
 | Language | **Rust** for core (tunnel, routing engine, server) and desktop UI |
 | Routing product | **IP / domain / GeoIP** split — partial direct, partial egress, with optional post-auth **cloud-synced shared rules** (`sync-cloud: true\|false`, `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / tunnel-safe `IP-CIDR`) |
 | Split plane | **Capture** on utun + **Delivery** in `dodo-client` (ADR 0003). Not DNS→`/32` pave |
-| Desktop UI | Native **Rust + `oxiview`** (`.oxi` declarative views + Linear Precision `theme.toml`, governed by [`DESIGN.md`](DESIGN.md)), communicating directly with `dodo-client` over the local control channel (✅ **macOS Connect Client** shipped; **Windows Connect Client** design locked via Win32/D3D12 `oxiview` + `DodoPlusService` + Named Pipe + WHQL Wintun + dynamic WFP — [`docs/windows-client.md`](docs/windows-client.md), [`docs/adr/0011-windows-client-architecture.md`](docs/adr/0011-windows-client-architecture.md)) |
+| Desktop UI | macOS and Windows share native Rust [Linear Precision](DESIGN.md) `.oxi` views and `theme.toml`. [Windows](docs/windows-client.md) bundles `oxiview 0.0.1-alpha.4` (Win32/D3D12 with automatic WARP/CPU fallback) by default. The UI controls `DodoPlusService` over a Named Pipe. The service owns WHQL Wintun and dynamic WFP filters ([ADR 0011](docs/adr/0011-windows-client-architecture.md)). |
+| Brand icon | macOS, Windows and Android share the floppy-eared dog and plus sign from [`logo.png`](logo.png). Windows uses `AppIcon.ico` for executables and Setup. Android uses a white silhouette for notifications and Quick Settings. |
 | Android / HarmonyOS / iOS UI | **Mobile App Design System ([`DESIGN_APP.md`](DESIGN_APP.md), Stitch `projects/13699528872484726557`)**: OpenVPN Connect mobile paradigm; ✅ **Android Connect Client** (**Android 16+ API 36** & **HarmonyOS 7.0+ via DroiTong / 卓易通**) shipped via Kotlin + Jetpack Compose + in-process `crates/dodo-mobile` UniFFI ([`docs/android-client.md`](docs/android-client.md), [`docs/adr/0010-android-client-architecture.md`](docs/adr/0010-android-client-architecture.md)); **iOS Connect Client** (`NEPacketTunnelProvider` + SwiftUI + `dodo-mobile` UniFFI) planned next |
 | **Server deploy** | Production: **AlmaLinux 9 x86_64** and/or **Debian-series**; local CI/dev via **Docker** — see [`docs/deploy-server.md`](docs/deploy-server.md), `./scripts/verify-p3-docker.sh` |
 | Residual cleanup | `--replace` + flock/pidfile; `./scripts/cleanup-dodo-plus.sh`; [`docs/adr/0002-residual-cleanup.md`](docs/adr/0002-residual-cleanup.md) |
@@ -28,7 +29,7 @@ VPN / split-routing platform built end-to-end in Rust.
 |------|---------|
 | Core | Rust library: transport session + rule engine + outbound selection |
 | Control socket | JSON-line local control channel served by `dodo-client` (Unix `/tmp/dodo-plus-client.sock` on macOS/Linux; Named Pipe `\\.\pipe\dodo-plus-client` on Windows) consumed directly by `dodo-ui` (`dodo_bridge::control`) |
-| Desktop UI | Unprivileged `dodo-ui` (`dodo-plus`) native `oxiview` window process |
+| Desktop UI | Unprivileged `dodo-ui` (`dodo-plus`) process. Closing the window hides it in the system tray. Launching again restores the existing instance. |
 | Netcfg / Helper | Privileged process for TUN, Capture routes, DNS hijack; companion LaunchDaemon may own `:53` dns-stub |
 | Rule | Match on IP/CIDR, domain, GeoIP → outbound (DIRECT / TUNNEL / REJECT) |
 | Mode | off / rule / global — when connected, rule and global both **Capture**; classifier default differs |

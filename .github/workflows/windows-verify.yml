@@ -5,8 +5,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      include_ui:
-        description: Build dodo-plus.exe with the Win32 backend
+      skip_ui:
+        description: Build service-only packages (skip the desktop executable)
         type: boolean
         default: false
 
@@ -25,14 +25,60 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
-      - name: Test core, transport, bridge and client
-        run: cargo test --locked -p dodo-core -p dodo-transport -p dodo-bridge -p dodo-client
+      - name: Test core, transport, bridge, client and desktop UI
+        run: cargo test --locked -p dodo-core -p dodo-transport -p dodo-bridge -p dodo-client -p dodo-ui
       - uses: actions/cache@v4
         with:
           path: target/windows-cache/wintun-0.14.1.zip
           key: wintun-0.14.1-07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
       - name: Build both MSVC targets and verify Wintun SHA-256 and Authenticode
-        run: pwsh ./scripts/build-windows.ps1 -Arch both -Profile release ${{ inputs.include_ui && '-IncludeUi' || '' }}
+        run: pwsh ./scripts/build-windows.ps1 -Arch both -Profile release ${{ inputs.skip_ui && '-SkipUi' || '' }}
+      - name: Verify PE icon resources and GUI subsystem on both architectures
+        shell: pwsh
+        run: |
+          $names = @('dodo-client.exe')
+          if ('${{ inputs.skip_ui }}' -ne 'true') { $names += 'dodo-plus.exe' }
+          foreach ($arch in 'x86_64', 'aarch64') {
+              foreach ($name in $names) {
+                  $path = "target/windows-dist/$arch/$name"
+                  # PEReader validates the PE signature and decodes the optional header.
+                  $pe = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($path))
+                  try {
+                      $header = $pe.PEHeaders.PEHeader
+                      if (!$header) { throw "$path is not a PE image" }
+                      if ($name -eq 'dodo-plus.exe' -and [int]$header.Subsystem -ne 2) {
+                          throw "$path must use IMAGE_SUBSYSTEM_WINDOWS_GUI"
+                      }
+                      $resources = $header.ResourceTableDirectory
+                      if ($resources.RelativeVirtualAddress -le 0 -or $resources.Size -le 0) {
+                          throw "$path has no PE resource table"
+                      }
+                      # A manifest alone also creates a resource table. Check its root type IDs.
+                      $root = $pe.GetSectionData($resources.RelativeVirtualAddress).GetReader()
+                      $root.Offset = 12
+                      $named = $root.ReadUInt16()
+                      $count = $root.ReadUInt16()
+                      $root.Offset += 8 * $named
+                      $types = for ($i = 0; $i -lt $count; $i++) {
+                          $root.ReadUInt32()
+                          $root.Offset += 4
+                      }
+                      if ($types -notcontains 3 -or $types -notcontains 14) {
+                          throw "$path must contain RT_ICON and RT_GROUP_ICON"
+                      }
+                  } finally {
+                      $pe.Dispose()
+                  }
+              }
+          }
+      - name: Mount and rasterize all desktop screens on Windows
+        if: ${{ !inputs.skip_ui }}
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          # A pipeline makes PowerShell wait for the GUI executable to exit.
+          & 'target/windows-dist/x86_64/dodo-plus.exe' --headless | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "Headless UI failed: $LASTEXITCODE" }
       - name: Verify service, pipe RPC and crash recovery
         shell: pwsh
         timeout-minutes: 5
@@ -222,4 +268,4 @@ jobs:
               Remove-Item -LiteralPath $stage -Recurse -Force
           }
       - name: Compile Inno Setup installers and check output
-        run: pwsh ./scripts/build-windows.ps1 -Arch both -Profile release -Installer -SkipWintunDownload ${{ inputs.include_ui && '-IncludeUi' || '' }}
+        run: pwsh ./scripts/build-windows.ps1 -Arch both -Profile release -Installer -SkipWintunDownload ${{ inputs.skip_ui && '-SkipUi' || '' }}

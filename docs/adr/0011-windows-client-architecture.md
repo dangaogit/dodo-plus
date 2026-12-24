@@ -1,6 +1,7 @@
 # ADR 0011: Windows client architecture, privilege service, and WFP/Wintun datapath
 
-**Status:** Accepted (design locked; implementation pending)  
+**Status:** Accepted
+
 **Date:** 2026-12-23  
 **Design specification:** [`docs/windows-client.md`](../windows-client.md)
 
@@ -11,13 +12,14 @@ Dodo Plus ships a native macOS desktop client (`dodo-ui` + `dodo-client` + root 
 Unlike macOS:
 1. Windows **Wintun** (`wintun.dll`) exposes a shared-memory packet ring (`WINTUN_SESSION_HANDLE` + Win32 auto-reset read event) rather than a passable file descriptor; opening an adapter and ring session requires administrator / `LocalSystem` privileges in the packet-reading process itself, making macOS's `dodo-helper` `SCM_RIGHTS` fd handoff model inapplicable without introducing redundant cross-process packet copies.
 2. Windows 10/11 enables **Smart Multi-Homed Name Resolution (SMHNR)** by default, dispatching concurrent DNS queries through `svchost.exe (Dnscache)` across all active adapters, while `127.0.0.1:53` frequently collides with Hyper-V ICS, WSL2, and Docker Desktop.
-3. Desktop UI follows [`DESIGN.md`](../../DESIGN.md) (`crates/dodo-ui` `.oxi` Linear Precision views), paired with upstream `oxiview` Win32 + `wgpu` Direct3D 12 (with WARP / CPU fallback) platform support (`oxiview-platform-windows`).
+3. Desktop UI follows [`DESIGN.md`](../../DESIGN.md) (`crates/dodo-ui` `.oxi` Linear Precision views), using the native Win32/D3D12 backend in `oxiview 0.0.1-alpha.4` with automatic WARP/CPU fallback.
 
 ## Decision
 
 ### 1. Dual-mode two-process topology (`P4`) and Named Pipe control IPC (`I1`)
 
 - **Production service topology:** Unprivileged `dodo-plus.exe` (`crates/dodo-ui`) runs in the interactive user session (zero daily UAC prompts, preserving normal Explorer drag-and-drop under Windows UIPI) and communicates with `dodo-client.exe --service` running as a `LocalSystem` Windows Service (`DodoPlusService`), which owns the Wintun ring session, routes, and WFP filters directly in-process with zero cross-process packet copies.
+- **Desktop lifecycle.** Closing the window hides it in the system tray. The UI keeps running and a second launch restores the existing window. UI activation is independent of the service mutex and tunnel lifetime.
 - **Standalone / dev console mode:** The same `dodo-client.exe` binary also supports `--console` (elevated standalone execution) so local development, CI, and portable debugging share the exact same control protocol without requiring service registration.
 - **Named Pipe IPC (`\\.\pipe\dodo-plus-client`):** Replaces Unix `/tmp/dodo-plus-client.sock` on Windows using `tokio::net::windows::named_pipe` with `FILE_FLAG_FIRST_PIPE_INSTANCE`, a strict SDDL/DACL (`SYSTEM`, `Administrators`, and `Authenticated Interactive Users` only), and `GetNamedPipeClientProcessId` peer auditing. The upper `dodo_bridge::control` JSON-line schema remains 100% unchanged.
 - **Session 0 storage & user-scoped credentials:** Machine state (`rules.yaml`, `prefs.json`, active non-secret profile metadata, `GeoLite2-Country.mmdb`) lives under `%ProgramData%\DodoPlus\` with restrictive NTFS ACLs. User credentials (`username` / `password`) live in the interactive user's **Windows Credential Manager** (user-scoped DPAPI) managed by `dodo-ui` and are delivered in-memory via `SetCredentials` over the Named Pipe.
@@ -39,9 +41,10 @@ Unlike macOS:
 
 - **Single-instance & crash recovery (ADR 0002):** Combines `Global\DodoPlusServiceLock` Named Mutex, `FILE_FLAG_FIRST_PIPE_INSTANCE`, dynamic WFP auto-teardown, and startup cleanup of stale Wintun adapters and `MIB_IPPROTO_NETMGMT` routes.
 - **Driverless black-box diagnostics:** Replaces Unix `tcpdump` / `IP_RECVERR` and shell commands with Winsock `SIO_UDP_CONNRESET` / `WSAEMSGSIZE` observation, IP Helper interface/MTU/metric snapshots, `IcmpSendEcho2Ex`, and WinINET (`HKCU\...\Internet Settings\ProxyEnable`) system proxy conflict detection—without bundling Npcap.
-- **Installer & signing:** Packaged via Inno Setup / WiX MSI registering `DodoPlusService` and bundling the unmodified Microsoft WHQL-signed `wintun.dll` alongside Authenticode-signed `dodo-plus.exe` and `dodo-client.exe`.
+- **Installer and signing.** Inno Setup registers `DodoPlusService`. Both architectures ship `dodo-plus.exe` and `dodo-client.exe` by default. Use `-SkipUi` for service-only builds. Optional Authenticode signing covers only the staged first-party executables and preserves the original WHQL signature on `wintun.dll`.
+- **Brand icons.** macOS, Windows and Android share the dog and plus mark from `logo.png`. Both Windows executables and the installer use `deploy/windows/AppIcon.ico`. Installed Apps uses the UI executable’s icon or the service executable’s icon for service-only builds. Android uses a monochrome variant for notifications and Quick Settings.
 
 ## Consequences
 
 - Zero wire-protocol or `dodo-server` changes; macOS (`dodo-ui`, `dodo-client`, `dodo-helper`, `dodo-dns-stub`) and Android (`dodo-mobile`) remain backwards-compatible with zero regression.
-- Desktop UI (`crates/dodo-ui`) stays a single cross-platform `.oxi` codebase across macOS and Windows once upstream `oxiview-platform-windows` lands; Windows datapath and service development can proceed immediately in parallel against headless UI checks and CLI control commands.
+- macOS and Windows share the same `.oxi` views. Windows CI checks the GUI subsystem and embedded icon resources for both architectures and runs `dodo-plus.exe --headless` on x86_64.

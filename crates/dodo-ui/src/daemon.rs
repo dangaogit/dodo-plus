@@ -22,6 +22,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -113,11 +115,45 @@ impl BundledDaemons {
     }
 }
 
+/// Keep the child handle accessible even when the worker is blocked in an RPC.
+/// Never signal a cached PID after the worker may have reaped it.
+#[cfg(unix)]
+#[derive(Clone, Default)]
+pub(crate) struct OwnedChild(Arc<Mutex<Option<Child>>>);
+
+#[cfg(unix)]
+impl OwnedChild {
+    fn track(&self, child: Child) {
+        *self.0.lock().unwrap() = Some(child);
+    }
+
+    fn take(&self) -> Option<Child> {
+        self.0.lock().unwrap().take()
+    }
+
+    fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        let mut slot = self.0.lock().unwrap();
+        let status = slot.as_mut()?.try_wait().ok()??;
+        *slot = None;
+        Some(status)
+    }
+
+    pub(crate) fn signal_if_pending(&self) {
+        if let Ok(mut slot) = self.0.try_lock()
+            && let Some(child) = slot.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            // SAFETY: The child is still ours and cannot be reaped under this lock.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+}
+
 /// Manages an optional UI-owned `dodo-client` child process for the worker thread.
 #[cfg(unix)]
 pub struct ClientSupervisor {
     sock_path: PathBuf,
-    owned_child: Option<Child>,
+    pub(crate) owned_child: OwnedChild,
     spawned_helper_sock: Option<String>,
     last_spawn_attempt: Option<Instant>,
 }
@@ -127,7 +163,7 @@ impl ClientSupervisor {
     pub fn new(sock_path: PathBuf) -> Self {
         Self {
             sock_path,
-            owned_child: None,
+            owned_child: OwnedChild::default(),
             spawned_helper_sock: None,
             last_spawn_attempt: None,
         }
@@ -215,13 +251,14 @@ impl ClientSupervisor {
     }
 
     fn poll_child_alive(&mut self) -> bool {
-        let Some(child) = self.owned_child.as_mut() else {
+        let mut slot = self.owned_child.0.lock().unwrap();
+        let Some(child) = slot.as_mut() else {
             return false;
         };
         match child.try_wait() {
             Ok(None) | Err(_) => true,
             Ok(Some(_)) => {
-                self.owned_child = None;
+                *slot = None;
                 self.spawned_helper_sock = None;
                 false
             }
@@ -301,19 +338,19 @@ impl ClientSupervisor {
             .stdout(stdout_cfg)
             .stderr(stderr_cfg);
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn {}: {err}", bin.display()))?;
 
+        self.owned_child.track(child);
         // Wait up to 5s for the Unix control socket to accept connections.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if control_sock_connectable(&self.sock_path) {
-                self.owned_child = Some(child);
                 self.spawned_helper_sock = Some(helper_sock.to_string());
                 return Ok(());
             }
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Some(status) = self.owned_child.exit_status() {
                 return Err(format!(
                     "dodo-client exited immediately ({status}); see {}",
                     log_path.display()
@@ -322,7 +359,6 @@ impl ClientSupervisor {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        self.owned_child = Some(child);
         self.shutdown();
         Err(format!(
             "timed out waiting for dodo-client control socket {}",
@@ -698,14 +734,15 @@ mod tests {
         let mut supervisor = ClientSupervisor::new(path.clone());
         let child = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id();
-        supervisor.owned_child = Some(child);
+        supervisor.owned_child.track(child);
         let bind_path = path.clone();
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             UnixListener::bind(bind_path).unwrap()
         });
         supervisor.ensure_ready(false).unwrap();
-        assert_eq!(supervisor.owned_child.as_ref().unwrap().id(), pid);
+        let owned = supervisor.owned_child.clone();
+        assert_eq!(owned.0.lock().unwrap().as_ref().unwrap().id(), pid);
         let listener = worker.join().unwrap();
         listener.set_nonblocking(true).unwrap();
         listener.accept().unwrap();
@@ -715,6 +752,27 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn blocked_worker_fallback_can_signal_an_owned_child() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut supervisor = ClientSupervisor::new(PathBuf::new());
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        supervisor.owned_child.track(child);
+        let fallback = supervisor.owned_child.clone();
+        fallback.signal_if_pending();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = supervisor.owned_child.exit_status() {
+                assert_eq!(status.signal(), Some(libc::SIGTERM));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        supervisor.shutdown();
+        fallback.signal_if_pending();
     }
 
     #[test]

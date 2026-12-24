@@ -6,8 +6,9 @@
 |----|-------|---------|
 | D1 | Own VPN platform | Yes — QUIC/HTTP/3 + TLS-TCP server + clients |
 | D2 | Stack | Pure Rust workspace (core, transport, bridge, client, server, helper, dns-stub, bench, desktop UI) |
-| D3 | Desktop Connect clients | Native [`oxiview`](https://github.com/oxiview/oxiview) (`.oxi` declarative modules + Linear Precision `theme.toml` in `crates/dodo-ui`, governed by [`DESIGN.md`](../DESIGN.md)), talking directly to `dodo-client`'s control channel — ✅ **macOS Connect Client** shipped; **Windows Connect Client** design locked (Win32/D3D12 + `DodoPlusService` + Wintun + dynamic WFP, [`docs/windows-client.md`](windows-client.md), ADR 0011) |
+| D3 | Desktop Connect clients | macOS and Windows share [Linear Precision](../DESIGN.md) `.oxi` views and `theme.toml` in `crates/dodo-ui`. [Windows](windows-client.md) packages include the native `oxiview 0.0.1-alpha.4` Win32/D3D12 UI with automatic WARP/CPU fallback. Closing the window keeps the app in the system tray. Relaunching restores the running instance. |
 | D4 | Mobile App UI & Connect clients | Mobile UI governed by [`DESIGN_APP.md`](../DESIGN_APP.md) (OpenVPN Connect paradigm, Stitch `projects/13699528872484726557`, shared across Android/iOS/mobile); ✅ **Android Connect Client** (`Android 16+ minSdk 36` & `HarmonyOS 7.0+` via DroiTong) shipped via Jetpack Compose + `crates/dodo-mobile` UniFFI ([`docs/android-client.md`](android-client.md)); **iOS Connect Client** (`NEPacketTunnelProvider` + SwiftUI + `dodo-mobile` UniFFI) planned next |
+| D5 | Brand icons | macOS, Windows and Android share the dog and plus mark from [`logo.png`](../logo.png). Windows executables and Setup use [`AppIcon.ico`](../deploy/windows/AppIcon.ico). Android notifications and Quick Settings use [a monochrome vector](../android/app/src/main/res/drawable/dodo.xml). |
 
 ## ADRs (in-repo)
 
@@ -23,7 +24,7 @@
 | ADR 0008 | HTTP semantic transport | HTTP/3 over QUIC default; HTTP/2 over TLS-TCP optional | [`docs/adr/0008-http-semantic-transport.md`](adr/0008-http-semantic-transport.md) · [`docs/transport-protocol.md`](transport-protocol.md) |
 | ADR 0009 | Client-terminated tunnel TCP | Implemented behind negotiated `tcp_connect` (`TcpRelay` + HTTP `CONNECT` splice) | [`docs/adr/0009-client-terminated-tcp.md`](adr/0009-client-terminated-tcp.md) |
 | ADR 0010 | Android client architecture & non-root adaptations | Implemented (`VpnService` RawL3 + `protect(fd)` + in-TUN DNS + `IP_RECVERR` + UniFFI 16 KB APK) | [`docs/adr/0010-android-client-architecture.md`](adr/0010-android-client-architecture.md) · [`docs/android-client.md`](android-client.md) |
-| ADR 0011 | Windows client architecture, service & WFP/Wintun datapath | Accepted (design locked: dual-mode service + Named Pipe + WHQL Wintun + `IP_UNICAST_IF` + in-TUN DNS + dynamic WFP) | [`docs/adr/0011-windows-client-architecture.md`](adr/0011-windows-client-architecture.md) · [`docs/windows-client.md`](windows-client.md) |
+| ADR 0011 | Windows client architecture, service & WFP/Wintun datapath | Accepted (desktop UI bundled by default, `DodoPlusService`, Named Pipe, WHQL Wintun, `IP_UNICAST_IF`, in-TUN DNS and dynamic WFP) | [`docs/adr/0011-windows-client-architecture.md`](adr/0011-windows-client-architecture.md) · [`docs/windows-client.md`](windows-client.md) |
 
 ## Workspace layout
 
@@ -54,6 +55,6 @@ dodo-plus/
 │   ├── dodo-ui/              # native oxiview (.oxi) desktop UI (`dodo-plus`)
 │   └── dodo-bench/           # rootless socketpair datapath load generator
 ├── android/                  # Kotlin + Jetpack Compose Android 16+ / HarmonyOS DroiTong client
-├── deploy/                   # macOS LaunchDaemons, Linux systemd & Docker configs
+├── deploy/                   # Windows installer, macOS LaunchDaemons, Linux systemd & Docker configs
 └── Cargo.toml                # workspace manifest
 ```

@@ -3,6 +3,10 @@
 //! Talks directly to `dodo-client` via `dodo_bridge::control`
 //! and renders the Linear Precision interface specified in `DESIGN.md`.
 
+mod brand;
+#[cfg(test)]
+#[path = "../../dodo-bridge/win_icon/embed_icon.rs"]
+mod embed_icon;
 pub mod chart;
 pub mod client;
 #[cfg(any(windows, test))]
@@ -13,6 +17,7 @@ pub mod host;
 pub mod i18n;
 pub mod rules;
 pub mod state;
+mod tray;
 pub mod ui;
 
 use crate::client::ClientBridge;
@@ -34,17 +39,28 @@ pub const DEFAULT_CONTROL_SOCK: &str = dodo_bridge::control::DEFAULT_CONTROL_END
 
 /// Launches the native desktop window connected to `control_sock`.
 pub fn run_native(control_sock: PathBuf, dark_initial: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    let Some(_instance) = tray::windows::start_gui()? else {
+        return Ok(());
+    };
     let attrs = WindowAttributes {
         title: "Dodo Plus".into(),
         logical_size: DEFAULT_WINDOW_SIZE,
-        resize_timeout: Duration::from_millis(250),
+        resize_timeout: if cfg!(windows) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(250)
+        },
     };
-    run_hosted(attrs, move |_ctx, tree| {
+    let result = run_hosted(attrs, move |_ctx, tree| {
         let bridge = ClientBridge::spawn(control_sock);
         let model = AppModel::new(bridge, dark_initial)?;
         DodoHost::mount(tree, model, true)
     })
-    .map_err(|err| err.to_string())
+    .map_err(|err| err.to_string());
+    #[cfg(target_os = "macos")]
+    tray::macos::remove();
+    result
 }
 
 /// Snapshot descriptor for headless verification and visual preview export.

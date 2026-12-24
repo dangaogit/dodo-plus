@@ -28,8 +28,17 @@ ArchitecturesAllowed=x64compatible arm64
 ArchitecturesInstallIn64BitMode=x64compatible arm64
 OutputDir={#Dist}
 OutputBaseFilename=DodoPlus-{#Arch}-Setup
+SetupIconFile=..\..\deploy\windows\AppIcon.ico
+#if FileExists(Stage + "\dodo-plus.exe")
+UninstallDisplayIcon={app}\dodo-plus.exe
+#else
+UninstallDisplayIcon={app}\dodo-client.exe
+#endif
 Compression=lzma2
 SolidCompression=yes
+; Closing the window alone leaves the tray process running.
+CloseApplications=force
+CloseApplicationsFilter=dodo-plus.exe
 RestartApplications=no
 
 [Files]
@@ -52,6 +61,12 @@ Name: "{commondesktop}\Dodo Plus"; Filename: "{app}\dodo-plus.exe"
 Filename: "{app}\dodo-client.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; AfterInstall: VerifyService
 
 [UninstallRun]
+#if FileExists(Stage + "\dodo-plus.exe")
+; Only stop the installed tray app, leaving portable copies alone.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; WorkingDir: "{app}"; \
+  Parameters: "-NoLogo -NoProfile -NonInteractive -Command ""$ErrorActionPreference = 'Stop'; $ui = Join-Path $PWD 'dodo-plus.exe'; $procs = @(Get-Process -Name dodo-plus -ErrorAction SilentlyContinue | Where-Object Path -eq $ui); if ($procs.Count -eq 0) {{ exit 0 }; $procs | Stop-Process -Force -PassThru | Wait-Process -Timeout 10"""; \
+  Flags: 64bit runhidden waituntilterminated; RunOnceId: "StopDodoPlusUi"
+#endif
 Filename: "{app}\dodo-client.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveDodoPlusService"
 
 [Code]
@@ -99,8 +114,19 @@ begin
   end;
 
   if not RunPowerShell(
+    '$ui = Join-Path ''' + ExpandConstant('{app}') + ''' ''dodo-plus.exe''; ' +
+    '$procs = @(Get-Process -Name dodo-plus -ErrorAction SilentlyContinue | Where-Object Path -eq $ui); ' +
+    'if ($procs.Count -eq 0) { exit 0 }; ' +
+    '$procs | Stop-Process -Force -PassThru | Wait-Process -Timeout 10') then
+  begin
+    Result := 'Could not stop the running Dodo Plus tray process before upgrading.';
+    Exit;
+  end;
+
+  if not RunPowerShell(
     '$service = Get-Service -Name DodoPlusService -ErrorAction SilentlyContinue; ' +
-    'if ($service -and $service.Status -ne ''Stopped'') { ' +
+    'if (-not $service) { exit 0 }; ' +
+    'if ($service.Status -ne ''Stopped'') { ' +
     'if ($service.Status -ne ''StopPending'') { $service.Stop() }; ' +
     '$service.WaitForStatus(''Stopped'', [TimeSpan]::FromSeconds(30)) }') then
     Result := 'Could not stop DodoPlusService before replacing its files.';

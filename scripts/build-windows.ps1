@@ -6,6 +6,8 @@ or set AWS_LC_SYS_PREBUILT_NASM=1 as in CI. DodoPlusService
 development use --console. Both expose \\.\pipe\dodo-plus-client.
 The installer owns --install-service / --uninstall-service and secures
 %ProgramData%\DodoPlus\ before the first start.
+Both executables ship by default. Use -SkipUi for a service-only package.
+-IncludeUi is retained for callers of the previous build script.
 #>
 [CmdletBinding()]
 param(
@@ -14,6 +16,7 @@ param(
     [ValidateSet('debug', 'release')]
     [string]$Profile = 'release',
     [switch]$IncludeUi,
+    [switch]$SkipUi,
     [switch]$Installer,
     [switch]$SkipWintunDownload,
     [string]$WintunZip,
@@ -23,6 +26,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($SkipUi -and $IncludeUi) {
+    throw 'Conflicting options: -SkipUi and -IncludeUi cannot be used together.'
+}
 
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'target'
@@ -117,9 +124,11 @@ try {
         if ($Profile -eq 'release') { $options += '--release' }
         cargo build @options -p dodo-client --bin dodo-client
         if ($LASTEXITCODE -ne 0) { throw "dodo-client build failed for $triple" }
-        if ($IncludeUi) {
+        $executables = @('dodo-client.exe')
+        if (!$SkipUi) {
             cargo build @options -p dodo-ui --bin dodo-plus
             if ($LASTEXITCODE -ne 0) { throw "dodo-plus build failed for $triple" }
+            $executables += 'dodo-plus.exe'
         }
 
         $bin = Join-Path $target "$triple/$Profile"
@@ -131,10 +140,6 @@ try {
         Copy-Wintun $platforms[$architecture] $stage
 
         # Only sign staged first-party executables. Never re-sign wintun.dll.
-        $executables = @('dodo-client.exe')
-        if ($IncludeUi) {
-            $executables += 'dodo-plus.exe'
-        }
         foreach ($name in $executables) {
             $file = Join-Path $stage $name
             Copy-Item -LiteralPath (Join-Path $bin $name) -Destination $file

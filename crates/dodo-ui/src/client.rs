@@ -4,6 +4,7 @@ use dodo_bridge::control::{ControlRequest, ControlResponse};
 use oxiview::desktop::WindowWaker;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ pub enum WorkerCommand {
     CollectBundle {
         recent_logs: Vec<String>,
     },
+    Background(bool),
     Shutdown,
 }
 
@@ -82,8 +84,11 @@ pub struct ClientBridge {
     waker: Arc<Mutex<Option<WindowWaker>>>,
     sock_path: PathBuf,
     enabled: bool,
-    #[cfg(windows)]
-    worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+    poll_due: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    worker_done: Arc<Mutex<mpsc::Receiver<()>>>,
+    #[cfg(unix)]
+    owned_child: crate::daemon::OwnedChild,
 }
 
 impl ClientBridge {
@@ -95,16 +100,64 @@ impl ClientBridge {
         let worker_waker = waker.clone();
         let worker_sock = sock_path.clone();
 
-        let _worker = thread::Builder::new()
+        let poll_due = Arc::new(AtomicBool::new(false));
+        let worker_due = poll_due.clone();
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let stopping = shutting_down.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut supervisor = crate::daemon::ClientSupervisor::new(worker_sock.clone());
+        #[cfg(unix)]
+        let owned_child = supervisor.owned_child.clone();
+        let _ = thread::Builder::new()
             .name("dodo-ui-control".into())
             .spawn(move || {
-                let mut supervisor = crate::daemon::ClientSupervisor::new(worker_sock.clone());
                 #[cfg(windows)]
                 let mut credentials = crate::credentials_win::Session::default();
-                for cmd in cmd_rx {
+                let wake = || {
+                    if let Ok(guard) = worker_waker.lock()
+                        && let Some(w) = guard.as_ref()
+                    {
+                        let _ = w.wake();
+                    }
+                };
+                // Only a live host arms the timer. Foreground frame polls normally
+                // reset it before it fires, except when AppKit suspends frames.
+                let mut heartbeat: Option<Duration> = None;
+                let mut last_request = Instant::now();
+                loop {
+                    let cmd = if let Some(interval) = heartbeat {
+                        let remaining = interval.saturating_sub(last_request.elapsed());
+                        match cmd_rx.recv_timeout(remaining) {
+                            Ok(cmd) => cmd,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                last_request = Instant::now();
+                                worker_due.store(true, Ordering::Release);
+                                wake();
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else if let Ok(cmd) = cmd_rx.recv() {
+                        cmd
+                    } else {
+                        break;
+                    };
+                    // Shutdown must outrank requests and bundles already in the FIFO.
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                     match cmd {
                         WorkerCommand::Shutdown => break,
+                        WorkerCommand::Background(background) => {
+                            heartbeat = Some(if background {
+                                Duration::from_secs(2)
+                            } else {
+                                Duration::from_millis(2500)
+                            });
+                            continue;
+                        }
                         WorkerCommand::Request { tag, request } => {
+                            last_request = Instant::now();
                             let for_connect = matches!(
                                 request,
                                 ControlRequest::Connect | ControlRequest::Reconnect
@@ -132,26 +185,18 @@ impl ClientBridge {
                                 elapsed_ms,
                                 result: result.map(Box::new),
                             });
-                            if let Ok(guard) = worker_waker.lock()
-                                && let Some(w) = guard.as_ref()
-                            {
-                                let _ = w.wake();
-                            }
                         }
                         WorkerCommand::CollectBundle { recent_logs } => {
                             let _ = supervisor.ensure_ready(false);
                             let report =
                                 crate::diagnostics::collect_bundle(&worker_sock, &recent_logs);
                             let _ = evt_tx.send(WorkerEvent::BundleReady(report));
-                            if let Ok(guard) = worker_waker.lock()
-                                && let Some(w) = guard.as_ref()
-                            {
-                                let _ = w.wake();
-                            }
                         }
                     }
+                    wake();
                 }
                 supervisor.shutdown();
+                let _ = done_tx.send(());
             });
 
         Self {
@@ -159,8 +204,11 @@ impl ClientBridge {
             rx: Arc::new(Mutex::new(evt_rx)),
             waker,
             sock_path,
-            #[cfg(windows)]
-            worker: Arc::new(Mutex::new(_worker.ok())),
+            poll_due,
+            shutting_down,
+            worker_done: Arc::new(Mutex::new(done_rx)),
+            #[cfg(unix)]
+            owned_child,
             enabled: true,
         }
     }
@@ -174,8 +222,11 @@ impl ClientBridge {
             rx: Arc::new(Mutex::new(evt_rx)),
             waker: Arc::new(Mutex::new(None)),
             sock_path: PathBuf::from(DEFAULT_CONTROL_SOCK),
-            #[cfg(windows)]
-            worker: Arc::default(),
+            poll_due: Arc::default(),
+            shutting_down: Arc::default(),
+            worker_done: Arc::new(Mutex::new(mpsc::channel().1)),
+            #[cfg(unix)]
+            owned_child: Default::default(),
             enabled: false,
         }
     }
@@ -207,31 +258,39 @@ impl ClientBridge {
         }
     }
 
+    pub(crate) fn set_background(&self, enabled: bool) {
+        let _ = self.tx.send(WorkerCommand::Background(enabled));
+    }
+
+    pub(crate) fn take_poll_due(&self) -> bool {
+        self.poll_due.swap(false, Ordering::AcqRel)
+    }
+
     pub fn send(&self, tag: RequestTag, request: ControlRequest) {
-        if !self.enabled {
+        if !self.enabled || self.shutting_down.load(Ordering::Acquire) {
             return;
         }
         let _ = self.tx.send(WorkerCommand::Request { tag, request });
     }
 
     pub fn collect_bundle(&self, recent_logs: Vec<String>) {
-        if !self.enabled {
+        if !self.enabled || self.shutting_down.load(Ordering::Acquire) {
             return;
         }
         let _ = self.tx.send(WorkerCommand::CollectBundle { recent_logs });
     }
 
     pub fn shutdown(&self) {
-        if self.enabled {
-            let _ = self.tx.send(WorkerCommand::Shutdown);
-            // The last window can exit the process before a detached worker
-            // has a chance to tell an elevated console to disconnect.
-            #[cfg(windows)]
-            if let Ok(mut guard) = self.worker.lock()
-                && let Some(worker) = guard.take()
-            {
-                let _ = worker.join();
-            }
+        if !self.enabled || self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.tx.send(WorkerCommand::Shutdown);
+        // Give the supervisor time to clean up, but never block Quit on a hung RPC.
+        if let Ok(done) = self.worker_done.lock()
+            && done.recv_timeout(Duration::from_secs(3)).is_err()
+        {
+            #[cfg(unix)]
+            self.owned_child.signal_if_pending();
         }
     }
 
@@ -318,4 +377,69 @@ pub fn send_control_request(
     let reply: ControlResponse =
         serde_json::from_str(&line).map_err(|e| format!("parse control reply: {e}"))?;
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxiview::desktop::{Error, WindowWake};
+
+    struct Wake(mpsc::Sender<()>);
+    impl WindowWake for Wake {
+        fn wake(&self) -> Result<(), Error> {
+            self.0.send(()).map_err(|_| Error::WindowDestroyed)
+        }
+    }
+
+    #[test]
+    fn idle_worker_wakes_without_frames_in_both_visibility_states() {
+        let bridge = ClientBridge::spawn(PathBuf::new());
+        let (tx, rx) = mpsc::channel();
+        bridge.set_waker(WindowWaker::new(Arc::new(Wake(tx))));
+        for background in [false, true] {
+            bridge.set_background(background);
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(bridge.take_poll_due());
+            assert!(!bridge.take_poll_due());
+        }
+        bridge.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_is_bounded_and_skips_queued_requests_and_bundles() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("ui-stop-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let bridge = ClientBridge::spawn(path.clone());
+        bridge.send(RequestTag::PollStatus, ControlRequest::GetStatus);
+        // The supervisor probes the listener before the actual RPC.
+        drop(listener.accept().unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        assert!(!line.is_empty());
+        bridge.collect_bundle(Vec::new());
+        bridge.send(RequestTag::PollStatus, ControlRequest::GetStatus);
+
+        let start = Instant::now();
+        bridge.clone().shutdown();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(bridge.drain_events().is_empty());
+        drop(stream);
+        bridge
+            .worker_done
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(bridge.drain_events().len(), 1);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }

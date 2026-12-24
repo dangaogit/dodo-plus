@@ -18,6 +18,7 @@ use oxiview::{Signal, signal};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// Top-level navigation tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,6 +66,15 @@ pub enum ConnState {
     Holding,
     Stale,
     Error,
+}
+
+impl ConnState {
+    pub(crate) fn can_disconnect(self) -> bool {
+        match self {
+            Self::Connected | Self::Connecting | Self::Holding => true,
+            Self::NoConfig | Self::Disconnected | Self::Error | Self::Stale => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +168,15 @@ pub struct YamlFeedback {
     compiled: bool,
 }
 
+// Status samples arrive at different intervals in the foreground and in the tray.
+#[derive(Clone, Copy)]
+struct TrafficSample {
+    at: Instant,
+    uptime: Duration,
+    up: u64,
+    down: u64,
+}
+
 /// Complete reactive model owned by the window thread.
 #[derive(Clone)]
 pub struct AppModel {
@@ -186,7 +205,7 @@ pub struct AppModel {
     pub ul_history: Signal<Vec<f64>>,
     pub datapath: Signal<Option<DatapathHealth>>,
     pub client_version: Signal<String>,
-    prev_bytes: Rc<RefCell<Option<(u64, u64)>>>,
+    prev_bytes: Rc<RefCell<Option<TrafficSample>>>,
 
     // Rules
     pub rules_subtab: Signal<RulesSubTab>,
@@ -528,11 +547,35 @@ impl AppModel {
             .send(RequestTag::PollDnsLog, ControlRequest::GetDnsLog);
     }
 
-    pub fn poll_tick(&self, poll_dns: bool) {
-        if self.conn_state.get().unwrap_or(ConnState::NoConfig) == ConnState::Connected {
-            let next = self.uptime_secs.get().unwrap_or(0).saturating_add(1);
-            let _ = self.uptime_secs.set(next);
+    fn sample_traffic(&self, at: Instant, up: u64, down: u64) {
+        let mut prev = self.prev_bytes.borrow_mut();
+        let mut uptime = Duration::from_secs(self.uptime_secs.get().unwrap_or(0));
+        if let Some(last) = *prev {
+            let elapsed = at.saturating_duration_since(last.at);
+            // Coalesce back-to-back status responses from an action and a scheduled poll.
+            if elapsed < Duration::from_millis(100) {
+                return;
+            }
+            uptime = last.uptime.saturating_add(elapsed);
+            let _ = self.uptime_secs.set_if_changed(uptime.as_secs());
+            let divisor = 1024.0 * elapsed.as_secs_f64();
+            let ul = up.saturating_sub(last.up) as f64 / divisor;
+            let dl = down.saturating_sub(last.down) as f64 / divisor;
+            let _ = self.ul_kibs.set(ul);
+            let _ = self.dl_kibs.set(dl);
+            for (history, rate) in [(self.dl_history, dl), (self.ul_history, ul)] {
+                let mut samples = history.get().unwrap_or_else(|_| vec![0.0; 30]);
+                if !samples.is_empty() {
+                    samples.remove(0);
+                }
+                samples.push(rate);
+                let _ = history.set(samples);
+            }
         }
+        *prev = Some(TrafficSample { at, uptime, up, down });
+    }
+
+    pub fn poll_tick(&self, poll_dns: bool) {
         self.bridge
             .send(RequestTag::PollStatus, ControlRequest::GetStatus);
         self.bridge
@@ -545,18 +588,24 @@ impl AppModel {
     pub fn toggle_connect(&self) {
         let state = self.conn_state.get().unwrap_or(ConnState::NoConfig);
         match state {
-            ConnState::Connected | ConnState::Holding => {
-                self.bridge.send(RequestTag::Disconnect, ControlRequest::Disconnect);
-                self.push_log(LogLevel::Warning, LogModule::Core, "Disconnecting tunnel…");
-            }
+            ConnState::Connected | ConnState::Holding => self.disconnect(),
             ConnState::Connecting => {}
             ConnState::Stale if cfg!(unix) => {}
             ConnState::Disconnected | ConnState::Error | ConnState::NoConfig | ConnState::Stale => {
-                let _ = self.conn_state.set(ConnState::Connecting);
-                self.bridge.send(RequestTag::Connect, ControlRequest::Connect);
-                self.push_log(LogLevel::Info, LogModule::Core, "Connecting to Dodo server…");
+                self.connect();
             }
         }
+    }
+
+    pub(crate) fn connect(&self) {
+        let _ = self.conn_state.set(ConnState::Connecting);
+        self.bridge.send(RequestTag::Connect, ControlRequest::Connect);
+        self.push_log(LogLevel::Info, LogModule::Core, "Connecting to Dodo server…");
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.bridge.send(RequestTag::Disconnect, ControlRequest::Disconnect);
+        self.push_log(LogLevel::Warning, LogModule::Core, "Disconnecting tunnel…");
     }
 
     pub fn set_mode(&self, mode: Mode) {
@@ -1071,6 +1120,7 @@ impl AppModel {
         let _ = self.tun_name.set(None);
         let _ = self.latency.set(None);
         let _ = self.uptime_secs.set(0);
+        *self.prev_bytes.borrow_mut() = None;
         let _ = self.dl_kibs.set(0.0);
         let _ = self.ul_kibs.set(0.0);
         self.push_log(
@@ -1358,26 +1408,7 @@ impl AppModel {
                 let _ = self.conn_state.set_if_changed(next_state);
 
                 if connected {
-                    let mut prev = self.prev_bytes.borrow_mut();
-                    if let Some((pu, pd)) = *prev {
-                        let ul_k = bytes_up.saturating_sub(pu) as f64 / 1024.0;
-                        let dl_k = bytes_down.saturating_sub(pd) as f64 / 1024.0;
-                        let _ = self.ul_kibs.set(ul_k);
-                        let _ = self.dl_kibs.set(dl_k);
-                        let mut dh = self.dl_history.get().unwrap_or_else(|_| vec![0.0; 30]);
-                        let mut uh = self.ul_history.get().unwrap_or_else(|_| vec![0.0; 30]);
-                        if !dh.is_empty() {
-                            dh.remove(0);
-                        }
-                        if !uh.is_empty() {
-                            uh.remove(0);
-                        }
-                        dh.push(dl_k);
-                        uh.push(ul_k);
-                        let _ = self.dl_history.set(dh);
-                        let _ = self.ul_history.set(uh);
-                    }
-                    *prev = Some((bytes_up, bytes_down));
+                    self.sample_traffic(Instant::now(), bytes_up, bytes_down);
                 } else {
                     *self.prev_bytes.borrow_mut() = None;
                     let _ = self.dl_kibs.set(0.0);
@@ -1828,6 +1859,20 @@ impl AppModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_poll_interval_preserves_rates_and_uptime() {
+        let _tree = oxiview::UiTree::new().unwrap();
+        let model = AppModel::new(ClientBridge::offline(), false).unwrap();
+        let start = Instant::now();
+        model.sample_traffic(start, 0, 0);
+        model.sample_traffic(start + Duration::from_secs(2), 2048, 4096);
+        assert_eq!(model.ul_kibs.get().unwrap(), 1.0);
+        assert_eq!(model.dl_kibs.get().unwrap(), 2.0);
+        model.sample_traffic(start + Duration::from_secs(3), 3072, 6144);
+        assert_eq!(model.dl_kibs.get().unwrap(), 2.0);
+        assert_eq!(model.uptime_secs.get().unwrap(), 3);
+    }
 
     #[test]
     fn stale_status_and_probe_errors_recover_independently() {

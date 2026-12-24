@@ -16,6 +16,8 @@ use windows_sys::Win32::{
 
 const SERVICE_LOCK: &str = r"Global\DodoPlusServiceLock";
 const CLIENT_LOCK: &str = r"Local\DodoPlusClientLock";
+const CAPTURE_LOCK: &str = r"Global\DodoPlusCaptureLock";
+const LOCAL_CAPTURE_LOCK: &str = r"Local\DodoPlusClientCaptureLock";
 
 fn lock_name(sock: &Path) -> io::Result<String> {
     let pipe = windows_pipe_path(sock)?;
@@ -56,10 +58,16 @@ impl InstanceLock {
     }
 
     pub fn capture() -> anyhow::Result<Self> {
-        Self::machine(r"Global\DodoPlusCaptureLock", r"Local\DodoPlusCaptureLock")
+        Self::machine(CAPTURE_LOCK, LOCAL_CAPTURE_LOCK)
     }
 
     fn machine(global_name: &str, local_name: &str) -> anyhow::Result<Self> {
+        // In Session 0 (services and SSH), `Local\` aliases `\BaseNamedObjects` (`Global\`),
+        // so global and local fallback locks must never share the same base object name.
+        debug_assert_ne!(
+            global_name.rsplit_once('\\').map(|(_, base)| base),
+            local_name.rsplit_once('\\').map(|(_, base)| base),
+        );
         match Self::create(global_name) {
             Ok(global) => {
                 // Check the other namespace after creation on both paths so
@@ -174,6 +182,19 @@ mod tests {
         ] {
             assert_eq!(lock_name(Path::new(path)).unwrap(), SERVICE_LOCK);
         }
+        for (global, local) in [
+            (SERVICE_LOCK, CLIENT_LOCK),
+            (CAPTURE_LOCK, LOCAL_CAPTURE_LOCK),
+        ] {
+            assert_ne!(
+                global.rsplit_once('\\').map(|(_, b)| b),
+                local.rsplit_once('\\').map(|(_, b)| b),
+            );
+        }
+        let cap = InstanceLock::capture().unwrap();
+        assert!(InstanceLock::capture().is_err());
+        drop(cap);
+        let _cap2 = InstanceLock::capture().unwrap();
     }
 
     #[test]
