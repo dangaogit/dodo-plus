@@ -16,8 +16,11 @@ shared with newly negotiated transport health. DIRECT socket limits remain those
 of the persistent capture, and existing DIRECT sockets keep their interface
 binding; this is not a general live-network-migration feature.
 
-Disconnect, process shutdown, server kick (2) and session replacement (3) leave
-Holding and reset capture. The helper's existing owner-watch restores networking
+Disconnect from Holding, process shutdown, server kick (2) and session
+replacement (3) reset capture. A normal Disconnect from a healthy managed
+macOS connection stops the transport immediately and preserves capture for
+a [two-second DNS grace period](../dns-stub.md#connection-changes-on-macos)
+to protect a quick off/on sequence. The helper's existing owner-watch restores networking
 after client death. First connection failure returns Idle without keeping capture.
 Pump failure is distinct from transport failure: a capture monitor resets the
 broken TUN and schedules a fresh connection. The guarantee does not cover process

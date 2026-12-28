@@ -203,12 +203,12 @@ async fn serve_one(
     upstreams: &[SocketAddr],
     control_sock: Option<&PathBuf>,
 ) -> Result<()> {
-    let mut routed_lookup = false;
+    let mut initial_policy = None;
     if let Ok((_, qtype, _, _)) = parse_question(query, 12) {
         if let Some(path) = control_sock {
             match client_dns_policy(path).await {
                 Ok(Some(policy)) => {
-                    routed_lookup = policy.capture_active;
+                    initial_policy = Some(policy);
                     if policy.hold || (policy.filter_aaaa && qtype == 28) {
                         let resp = if policy.hold {
                             nxdomain_or_empty(query, 2)
@@ -253,13 +253,23 @@ async fn serve_one(
             }
             // Prefer client dns_query (outbound-aware tunnel/direct) when control sock set.
             if qtype == 1 {
-                if let Some(path) = control_sock {
-                    match client_dns_query(path, &qname).await {
+                if let (Some(path), Some(policy)) = (control_sock, initial_policy) {
+                    match client_dns_query(path, &qname, policy.dns_epoch).await {
                         Ok(ClientDnsAnswer::Hold) => {
                             sock.send_to(&nxdomain_or_empty(query, 2), peer).await?;
                             return Ok(());
                         }
                         Ok(ClientDnsAnswer::Ips(ips)) if !ips.is_empty() => {
+                            // Any result may be queued in IPC across a transition.
+                            // Preserve the old controller's active-session protocol.
+                            if (policy.dns_epoch.is_some() || !policy.capture_active)
+                                && check_forward_policy(control_sock, initial_policy)
+                                    .await
+                                    .is_err()
+                            {
+                                sock.send_to(&nxdomain_or_empty(query, 2), peer).await?;
+                                return Ok(());
+                            }
                             let resp = build_a_response(query, &ips);
                             debug!(%qname, ?ips, "dns_query via client");
                             sock.send_to(&resp, peer).await.context("send dns_query")?;
@@ -268,22 +278,9 @@ async fn serve_one(
                         // A failed routed lookup still belongs to that connection.
                         // A lost control reply cannot authorize a cleartext retry.
                         Ok(_) | Err(_) => {
-                            if routed_lookup
-                                || !matches!(
-                                    client_dns_policy(path).await,
-                                    Ok(None)
-                                        | Ok(Some(DnsPolicy {
-                                            capture_active: false,
-                                            hold: false,
-                                            ..
-                                        }))
-                                )
-                            {
+                            if policy.capture_active {
                                 sock.send_to(&nxdomain_or_empty(query, 2), peer).await?;
                                 return Ok(());
-                            }
-                            if !CONTROL_HEALTH.lock().unwrap().degraded {
-                                warn!(%qname, "unrouted DNS lookup failed; using standalone upstream");
                             }
                         }
                     }
@@ -295,7 +292,7 @@ async fn serve_one(
                 debug!(%qname, qtype, "NXDOMAIN (no forward)");
                 return Ok(());
             }
-            match forward_query(query, upstreams).await {
+            match forward_query(query, upstreams, control_sock, initial_policy).await {
                 Ok(resp) => {
                     debug!(%qname, qtype, "forwarded");
                     maybe_notify_pave(control_sock, query, &resp).await;
@@ -534,10 +531,12 @@ fn warning_due(last: &mut Option<Instant>) -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct DnsPolicy {
     filter_aaaa: bool,
     hold: bool,
     capture_active: bool,
+    dns_epoch: Option<u64>,
 }
 
 async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> {
@@ -572,6 +571,10 @@ async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> 
             Some(active) => active.as_bool().context("invalid DNS capture policy")?,
             None => true,
         };
+        let dns_epoch = value
+            .get("dns_epoch")
+            .map(|epoch| epoch.as_u64().context("invalid DNS epoch"))
+            .transpose()?;
         if std::mem::take(&mut CONTROL_HEALTH.lock().unwrap().degraded) {
             info!(path = %control_sock.display(), "split DNS recovered");
         }
@@ -579,6 +582,7 @@ async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> 
             filter_aaaa,
             hold,
             capture_active,
+            dns_epoch,
         }))
     })
     .await
@@ -590,17 +594,28 @@ enum ClientDnsAnswer {
     Hold,
 }
 
-async fn client_dns_query(control_sock: &PathBuf, name: &str) -> Result<ClientDnsAnswer> {
+async fn client_dns_query(
+    control_sock: &PathBuf,
+    name: &str,
+    epoch: Option<u64>,
+) -> Result<ClientDnsAnswer> {
     timeout(
         Duration::from_secs(3),
-        client_dns_query_inner(control_sock, name),
+        client_dns_query_inner(control_sock, name, epoch),
     )
     .await
     .context("dns_query timed out")?
 }
 
-async fn client_dns_query_inner(control_sock: &PathBuf, name: &str) -> Result<ClientDnsAnswer> {
-    let req = serde_json::json!({ "op": "dns_query", "name": name });
+async fn client_dns_query_inner(
+    control_sock: &PathBuf,
+    name: &str,
+    epoch: Option<u64>,
+) -> Result<ClientDnsAnswer> {
+    let mut req = serde_json::json!({ "op": "dns_query", "name": name });
+    if let Some(epoch) = epoch {
+        req["dns_epoch"] = epoch.into();
+    }
     let resp = control_rpc(control_sock, format!("{req}\n").as_bytes())
         .await
         .with_context(|| format!("connect control {}", control_sock.display()))??;
@@ -662,7 +677,26 @@ fn validate_upstream_reply(
     r_qname.eq_ignore_ascii_case(qname) && r_qtype == qtype && r_qclass == qclass
 }
 
-async fn forward_query(pkt: &[u8], upstreams: &[SocketAddr]) -> Result<Vec<u8>> {
+// A missing controller can authorize a standalone query only if it was also
+// missing when the question arrived. Check non-A queries and offline A lookups
+// both before forwarding and before exposing an answer to the OS cache.
+async fn check_forward_policy(path: Option<&PathBuf>, initial: Option<DnsPolicy>) -> Result<()> {
+    if let Some(path) = path {
+        let current = client_dns_policy(path).await?;
+        anyhow::ensure!(
+            current == initial && !current.is_some_and(|policy| policy.hold),
+            "DNS policy changed while forwarding"
+        );
+    }
+    Ok(())
+}
+
+async fn forward_query(
+    pkt: &[u8],
+    upstreams: &[SocketAddr],
+    control_sock: Option<&PathBuf>,
+    initial_policy: Option<DnsPolicy>,
+) -> Result<Vec<u8>> {
     if pkt.len() < 12 {
         bail!("truncated DNS query");
     }
@@ -677,8 +711,19 @@ async fn forward_query(pkt: &[u8], upstreams: &[SocketAddr]) -> Result<Vec<u8>> 
     // Fire all upstreams; first validated reply wins (avoids serial 1.2s × N under loss).
     let mut last_send_err = None;
     for up in upstreams {
-        if let Err(e) = sock.send_to(&fwd, *up).await {
-            last_send_err = Some(anyhow::anyhow!("send {up}: {e}"));
+        loop {
+            // A readiness wait may span a transition. Revalidate after it,
+            // immediately before each nonblocking send, including retries.
+            sock.writable().await?;
+            check_forward_policy(control_sock, initial_policy).await?;
+            match sock.try_send_to(&fwd, *up) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => {
+                    last_send_err = Some(anyhow::anyhow!("send {up}: {e}"));
+                    break;
+                }
+            }
         }
     }
     let mut buf = [0u8; 1500];
@@ -697,6 +742,7 @@ async fn forward_query(pkt: &[u8], upstreams: &[SocketAddr]) -> Result<Vec<u8>> 
                 if !validate_upstream_reply(&buf[..n], upstream_id, &qname, qtype, qclass) {
                     continue;
                 }
+                check_forward_policy(control_sock, initial_policy).await?;
                 let mut reply = buf[..n].to_vec();
                 reply[0..2].copy_from_slice(&pkt[0..2]);
                 return Ok(reply);
@@ -717,6 +763,101 @@ mod test_query;
 mod tests {
     use super::*;
     use crate::test_query::encode_query;
+
+    #[tokio::test]
+    async fn policy_transition_blocks_forwarding_and_stale_replies() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".tmp")
+            .join(format!("dodo-dns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("policy.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let control = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let idle = json!({"op":"dns_policy","filter_aaaa":false,"capture_active":false,"hold":false,"dns_epoch":7});
+            let mut next = idle.clone();
+            next["dns_epoch"] = json!(8);
+            let mut hold = next.clone();
+            hold["hold"] = json!(true);
+            for reply in [
+                // The A query must carry its epoch. A failed lookup must not
+                // retry directly even if the new session is also idle.
+                idle.clone(),
+                json!({"op":"error","code":"dns_query_failed"}),
+                next.clone(),
+                // A direct reply queued before a generation change is stale.
+                idle.clone(),
+                json!({"op":"dns_query_result","ips":["192.0.2.4"]}),
+                next,
+                // Hold begins before the TXT question can be sent.
+                idle.clone(),
+                hold.clone(),
+                // Hold begins while the AAAA response is in flight.
+                idle.clone(),
+                idle,
+                hold,
+            ] {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if reply["op"] != "dns_policy" {
+                    assert_eq!(req["op"], "dns_query");
+                    assert_eq!(req["dns_epoch"], 7);
+                } else {
+                    assert_eq!(req["op"], "get_dns_policy");
+                }
+                stream
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstreams = [upstream.local_addr().unwrap()];
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let zone = Zone::new();
+        let queries = async {
+            for qtype in [1, 1, 16, 28] {
+                let query = encode_query("transition.example", qtype);
+                serve_one(
+                    &server,
+                    client.local_addr().unwrap(),
+                    &query,
+                    &zone,
+                    false,
+                    &upstreams,
+                    Some(&path),
+                )
+                .await
+                .unwrap();
+                let mut response = [0; 512];
+                client.recv(&mut response).await.unwrap();
+                assert_eq!(response[3] & 15, 2);
+            }
+        };
+        let answer = async {
+            let mut packet = [0; 512];
+            let (n, peer) = upstream.recv_from(&mut packet).await.unwrap();
+            assert_eq!(parse_question(&packet[..n], 12).unwrap().1, 28);
+            upstream
+                .send_to(&nxdomain_or_empty(&packet[..n], 0), peer)
+                .await
+                .unwrap();
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(control, queries, answer);
+        })
+        .await
+        .unwrap();
+        control_pool().lock().unwrap().remove(&path);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn holding_never_forwards_even_when_entered_after_policy_check() {
@@ -802,7 +943,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let policy = tokio::spawn(async move {
-            for filter in [true, false, false] {
+            // Initial policy for the three queries, plus two checks around
+            // the upstream request for the final (non-local) AAAA query.
+            for filter in [true, false, false, false, false] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = String::new();
                 BufReader::new(&mut stream)
@@ -964,9 +1107,14 @@ mod tests {
             let _ = upstream.send_to(&ok, peer).await;
         });
 
-        let reply = forward_query(&encode_query("real.example", 1), &[upstream_addr])
-            .await
-            .expect("genuine reply must succeed");
+        let reply = forward_query(
+            &encode_query("real.example", 1),
+            &[upstream_addr],
+            None,
+            None,
+        )
+        .await
+        .expect("genuine reply must succeed");
         task.await.unwrap();
         assert_eq!(&reply[0..2], &[0x12, 0x34]);
         assert_eq!(extract_a_ips(&reply), vec![Ipv4Addr::new(9, 8, 7, 6)]);

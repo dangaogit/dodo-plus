@@ -158,6 +158,7 @@ pub struct AppState {
     ipv6: dodo_core::profile::Ipv6Policy,
     kill_switch: bool,
     dns_epoch: watch::Sender<u64>,
+    dns_transition: DnsTransition,
     /// Last successfully loaded rules document (for export / reload).
     config_doc: Config,
     cloud_rules: Vec<dodo_core::CloudDomainRule>,
@@ -253,6 +254,43 @@ impl AppState {
         self.config_doc = cfg;
         self.invalidate_dns();
         Ok(())
+    }
+
+    fn begin_connect(&mut self) {
+        if !self.want_connected {
+            self.invalidate_dns();
+            // An explicit off/on sequence must not inherit identities learnt
+            // from the physical resolver while the VPN was idle.
+            if self.dns_transition == DnsTransition::Grace {
+                self.session_was_up = true;
+                self.dns_transition = DnsTransition::Normal;
+            } else {
+                *self.delivery.ident.lock().expect("dns ident") = dodo_core::DnsIdent::new();
+            }
+        }
+        self.want_connected = true;
+    }
+
+    fn managed_dns(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.platform.is_none()
+            && self.kill_switch
+            && self.mode != Mode::Off
+            && self.apply_netcfg
+            && !self.no_helper
+            && !self.no_tun_pump
+    }
+
+    /// DNS protection begins before Holding is possible (no TUN yet) and
+    /// persists until the helper has finished restoring the system resolver.
+    fn dns_paused(&self) -> bool {
+        self.dns_transition != DnsTransition::Normal
+            || self.holding()
+            || (self.mode != Mode::Off
+                && self.want_connected
+                && !self.connected
+                && (self.kill_switch || !self.session_was_up))
+            || (self.connected && self.managed_dns() && !self.global_routes)
     }
 
     fn invalidate_dns(&mut self) {
@@ -373,6 +411,7 @@ impl AppState {
             sni: cfg.sni.clone(),
             profile_yaml: cfg.profile_yaml.clone(),
             dns_epoch: watch::channel(0).0,
+            dns_transition: DnsTransition::Normal,
             kill_switch: cfg
                 .profile_yaml
                 .as_deref()
@@ -540,6 +579,13 @@ impl Drop for DnsLeader {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsTransition {
+    Normal,
+    Grace,
+    Resetting,
+}
+
 #[derive(Debug)]
 struct DnsPaused;
 impl std::fmt::Display for DnsPaused {
@@ -1066,7 +1112,7 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                         false,
                     );
                 }
-                st.want_connected = true;
+                st.begin_connect();
             }
             match do_connect(state).await {
                 Ok(resp) => (resp, false),
@@ -1104,10 +1150,9 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                         false,
                     );
                 }
-                st.want_connected = false;
-                st.connect_revision = st.connect_revision.wrapping_add(1);
-                st.connect_cancel.notify_waiters();
-                st.session_was_up = false;
+                if session_lifecycle::begin_disconnect(state, &mut st) {
+                    return (st.state_response(), false);
+                }
             }
             teardown_session(state).await;
             let st = state.lock().await;
@@ -1585,10 +1630,12 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
         }
         ControlRequest::GetDnsPolicy => {
             let st = state.lock().await;
-            let hold = st.holding();
+            let hold = st.dns_paused();
+            let dns_epoch = *st.dns_epoch.borrow();
             let capture_active = (st.connected || hold) && st.mode != Mode::Off;
             (
                 ControlResponse::DnsPolicy {
+                    dns_epoch,
                     filter_aaaa: capture_active && st.ipv6.filter_aaaa,
                     hold,
                     capture_active,
@@ -1596,21 +1643,23 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 false,
             )
         }
-        ControlRequest::DnsQuery { name } => match do_dns_query(state, &name).await {
-            Ok(resp) => (resp, false),
-            Err(e) => (
-                ControlResponse::Error {
-                    code: if e.is::<DnsPaused>() || state.lock().await.holding() {
-                        "hold"
-                    } else {
-                        "dns_query_failed"
-                    }
-                    .into(),
-                    message: format!("{e:#}"),
-                },
-                false,
-            ),
-        },
+        ControlRequest::DnsQuery { name, dns_epoch } => {
+            match do_dns_query_opts(state, &name, true, dns_epoch).await {
+                Ok(resp) => (resp, false),
+                Err(e) => (
+                    ControlResponse::Error {
+                        code: if e.is::<DnsPaused>() || state.lock().await.dns_paused() {
+                            "hold"
+                        } else {
+                            "dns_query_failed"
+                        }
+                        .into(),
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            }
+        }
         ControlRequest::RouteDecide { domain } => match do_route_decide(state, &domain).await {
             Ok(resp) => {
                 if let ControlResponse::RouteResult {
@@ -1883,6 +1932,9 @@ fn apply_imported_profile_to_state(
 
 async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
     let profile = dodo_core::ClientProfile::from_yaml_str(yaml).context("parse profile")?;
+    // Restore the old helper before replacing its socket or resolving a
+    // different server hostname against a deliberately paused stub.
+    session_lifecycle::finish_dns_grace(state, None).await;
     let report = profile.verify(&dodo_core::VerifyOptions::default())?;
     info!(summary = %report.summary, "import_profile verified");
     #[cfg(unix)]
@@ -1971,30 +2023,42 @@ async fn do_resolve_dns(
     name: &str,
     system: bool,
 ) -> Result<(String, std::net::Ipv4Addr, String)> {
+    let mut changes = dns_subscription(state).await?;
+    tokio::select! {
+        biased;
+        _ = changes.changed() => Err(anyhow::Error::new(DnsPaused)),
+        result = resolve_toolbox_inner(state, name, system) => result,
+    }
+}
+
+async fn dns_subscription(state: &SharedState) -> Result<watch::Receiver<u64>> {
+    let st = state.lock().await;
+    anyhow::ensure!(!st.dns_paused(), DnsPaused);
+    Ok(st.dns_epoch.subscribe())
+}
+
+async fn resolve_toolbox_inner(
+    state: &SharedState,
+    name: &str,
+    system: bool,
+) -> Result<(String, std::net::Ipv4Addr, String)> {
     let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
     if name.is_empty() {
         anyhow::bail!("empty DNS name");
     }
     if state.lock().await.platform.is_some() {
         if let ControlResponse::DnsQueryResult { ips, upstream, .. } =
-            do_dns_query_opts(state, &name, false).await?
+            do_dns_query_opts(state, &name, false, None).await?
         {
             return Ok((name, ips[0].parse()?, upstream));
         }
         anyhow::bail!("no answer")
     }
     if system {
-        // Prefer tunnel inject (same path as ICMP probe) when connected — OS UDP via
-        // utun is flaky until SNAT/DNS hijack are solid. Fall back to stub / UDP / getaddrinfo.
-        let connected = {
-            let st = state.lock().await;
-            st.connected
-        };
-        if connected {
-            match lookup_a_via_tunnel(state, &name).await {
-                Ok((ip, via)) => return Ok((name, ip, via)),
-                Err(e) => warn!(%name, error = %e, "tunnel DNS failed; trying local paths"),
-            }
+        // A failed tunnel lookup does not authorize a physical retry.
+        if state.lock().await.connected {
+            let (ip, via) = lookup_a_via_tunnel(state, &name).await?;
+            return Ok((name, ip, via));
         }
         let (ip, via) = lookup_a_for_toolbox(&name).await?;
         return Ok((name, ip, via));
@@ -2156,16 +2220,18 @@ async fn lookup_a_via_tunnel(
 
 /// Rule-aware DNS A for the local stub: PROXY → tunnel upstream, DIRECT → local UDP.
 async fn do_dns_query(state: &SharedState, name: &str) -> Result<ControlResponse> {
-    do_dns_query_opts(state, name, true).await
+    do_dns_query_opts(state, name, true, None).await
 }
 
 async fn do_dns_query_opts(
     state: &SharedState,
     name: &str,
     allow_fake_ip: bool,
+    expected: Option<u64>,
 ) -> Result<ControlResponse> {
-    let mut changes = state.lock().await.dns_epoch.subscribe();
+    let mut changes = dns_subscription(state).await?;
     let epoch = *changes.borrow();
+    anyhow::ensure!(expected.is_none_or(|seen| seen == epoch), DnsPaused);
     tokio::select! {
         biased;
         _ = changes.changed() => Err(anyhow::Error::new(DnsPaused)),
@@ -2273,10 +2339,6 @@ async fn do_dns_query_inner(
     allow_fake_ip: bool,
     epoch: u64,
 ) -> Result<ControlResponse> {
-    anyhow::ensure!(
-        !state.lock().await.holding(),
-        "DNS paused while reconnecting"
-    );
     let started = Instant::now();
     let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
     if name.is_empty() {
@@ -2289,6 +2351,7 @@ async fn do_dns_query_inner(
     {
         let mut st = state.lock().await;
         anyhow::ensure!(*st.dns_epoch.borrow() == epoch, DnsPaused);
+        anyhow::ensure!(!st.dns_paused(), DnsPaused);
         if allow_fake_ip && let Some(hit) = fake_dns_answer(&st, &name) {
             st.delivery.remember(&name, &[hit.ip]);
             record_dns_hit(&mut st, &name, &hit);
@@ -2404,14 +2467,20 @@ async fn lookup_a_direct(
     name: &str,
     upstream_sa: std::net::SocketAddr,
     upstream: &str,
+    epoch: u64,
 ) -> Result<(std::net::Ipv4Addr, String)> {
-    let fallbacks = {
+    let (fallbacks, protector) = {
         let st = state.lock().await;
-        if st.system_dns.as_deref() == Some(upstream) {
+        anyhow::ensure!(
+            !st.dns_paused() && *st.dns_epoch.borrow() == epoch,
+            DnsPaused
+        );
+        let fallbacks = if st.system_dns.as_deref() == Some(upstream) {
             crate::system_dns::cached_fallbacks()
         } else {
             Vec::new()
-        }
+        };
+        (fallbacks, st.socket_protector.clone())
     };
     let fb_sa: Vec<std::net::SocketAddr> = fallbacks
         .iter()
@@ -2419,7 +2488,6 @@ async fn lookup_a_direct(
         .filter(|sa| *sa != upstream_sa)
         .take(1)
         .collect();
-    let protector = state.lock().await.socket_protector.clone();
     let (ip, used) = dns_stub::lookup_a_hedged_protected(
         upstream_sa,
         &fb_sa,
@@ -2452,7 +2520,7 @@ async fn dns_query_uncached(state: &SharedState, name: &str, epoch: u64) -> Resu
     let (route, connected, pump_up, embedded) = {
         let st = state.lock().await;
         anyhow::ensure!(*st.dns_epoch.borrow() == epoch, DnsPaused);
-        anyhow::ensure!(!st.holding(), "DNS paused while reconnecting");
+        anyhow::ensure!(!st.dns_paused(), DnsPaused);
         let route = dodo_core::resolve_dns_route_with(
             &st.config_doc,
             &st.rules,
@@ -2552,16 +2620,15 @@ async fn dns_query_uncached(state: &SharedState, name: &str, epoch: u64) -> Resu
                     }
                 }
             }
-        } else if connected {
+        } else {
+            // A stopped client does not own the OS resolver. Never repurpose
+            // the profile's tunnel upstream as a physical DNS resolver.
+            anyhow::ensure!(connected, "tunnel DNS unavailable while disconnected");
             let (res, via) = lookup_a_via_tunnel_upstream(state, name, &upstream).await?;
             (res.ip, via, res.cnames)
-        } else {
-            let (ip, via) = lookup_a_direct(state, name, upstream_sa, &upstream).await?;
-            effective_via_tunnel = false;
-            (ip, via, Vec::new())
         }
     } else {
-        let (ip, via) = lookup_a_direct(state, name, upstream_sa, &upstream).await?;
+        let (ip, via) = lookup_a_direct(state, name, upstream_sa, &upstream, epoch).await?;
         (ip, via, Vec::new())
     };
 
@@ -2620,7 +2687,7 @@ async fn dns_query_uncached(state: &SharedState, name: &str, epoch: u64) -> Resu
             && let Ok(direct_sa) = direct_srv.parse::<std::net::SocketAddr>()
             && let Ok(Ok((direct_ip, direct_via))) = tokio::time::timeout(
                 Duration::from_millis(600),
-                lookup_a_direct(state, name, direct_sa, &direct_srv),
+                lookup_a_direct(state, name, direct_sa, &direct_srv, epoch),
             )
             .await
         {
@@ -2642,7 +2709,6 @@ async fn dns_query_uncached(state: &SharedState, name: &str, epoch: u64) -> Resu
     let _ = notify_dns_answers_for_epoch(state, name, &[ip], Some(epoch)).await;
 
     let mut st = state.lock().await;
-    // TracePath also calls this directly, outside the cancellable DNS query wrapper.
     anyhow::ensure!(*st.dns_epoch.borrow() == epoch, DnsPaused);
     let exp = explain_dns_hit(&st, name, ip);
     let hit = CachedDns {
@@ -2720,6 +2786,7 @@ async fn notify_dns_answers_for_epoch(
         epoch.is_none_or(|expected| *st.dns_epoch.borrow() == expected),
         DnsPaused
     );
+    anyhow::ensure!(!st.dns_paused(), DnsPaused);
     st.delivery.remember(domain, parsed);
     #[cfg(unix)]
     {
@@ -2848,7 +2915,7 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
             })
         }
         TraceKind::Domain(name) => {
-            let (dns_route, domain_match, epoch) = {
+            let (dns_route, domain_match, mut changes) = {
                 let st = state.lock().await;
                 (
                     dodo_core::resolve_dns_route_with(
@@ -2858,10 +2925,15 @@ async fn do_trace_path(state: &SharedState, target: &str) -> Result<ControlRespo
                         st.system_dns.as_deref(),
                     ),
                     dodo_core::explain_domain_match(&st.rules, &name),
-                    *st.dns_epoch.borrow(),
+                    st.dns_epoch.subscribe(),
                 )
             };
-            let query = dns_query_uncached(state, &name, epoch).await;
+            let epoch = *changes.borrow();
+            let query = tokio::select! {
+                biased;
+                _ = changes.changed() => Err(anyhow::Error::new(DnsPaused)),
+                result = dns_query_uncached(state, &name, epoch) => result,
+            };
             let (ip, dns_via, dns_err) = match &query {
                 Ok(hit) => (Some(hit.ip), Some(hit.via.clone()), None),
                 Err(e) => (None, None, Some(format!("{e:#}"))),
@@ -3020,13 +3092,26 @@ async fn do_pin_domain(
     })
 }
 
+async fn guarded_stub_lookup(
+    state: &SharedState,
+    stub: SocketAddr,
+    domain: &str,
+) -> Result<std::net::Ipv4Addr> {
+    let mut changes = dns_subscription(state).await?;
+    tokio::select! {
+        biased;
+        _ = changes.changed() => Err(anyhow::Error::new(DnsPaused)),
+        result = dns_stub::lookup_a(stub, domain) => result,
+    }
+}
+
 async fn do_route_decide(state: &SharedState, domain: &str) -> Result<ControlResponse> {
     let stub = {
         let st = state.lock().await;
         st.dns_stub
     };
     let ip = if let Some(stub) = stub {
-        Some(dns_stub::lookup_a(stub, domain).await?)
+        Some(guarded_stub_lookup(state, stub, domain).await?)
     } else {
         None
     };
@@ -3059,7 +3144,7 @@ async fn do_route_probe(
         let st = state.lock().await;
         st.dns_stub.context("route_probe requires --dns-stub")?
     };
-    let ip = dns_stub::lookup_a(stub, domain).await?;
+    let ip = guarded_stub_lookup(state, stub, domain).await?;
     let outbound = {
         let st = state.lock().await;
         st.rules
@@ -3501,6 +3586,138 @@ mod trace_target_tests {
         st.tcp_connect_active = true;
         st.connect_host = true;
         std::sync::Arc::new(tokio::sync::Mutex::new(st))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn protected_desktop() -> (super::SharedState, tokio::net::UdpSocket) {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let state = dns_test_state(dodo_core::Mode::Global, upstream.local_addr().unwrap());
+        let (fd, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        {
+            let mut st = state.lock().await;
+            st.no_helper = false;
+            st.no_tun_pump = false;
+            st.apply_netcfg = true;
+            st.global_routes = true;
+            st.want_connected = true;
+            st.session_was_up = true;
+            st.tun_fd = Some(fd.into());
+            st.tun_name = Some("mock0".into());
+            st.dns_ifaces = Some(vec!["mock-iface".into()]);
+        }
+        (state, upstream)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn quick_disconnect_connect_keeps_dns_closed_across_the_recorded_gap() {
+        use super::{ControlRequest as Req, ControlResponse as Res, dispatch};
+        let (state, upstream) = protected_desktop().await;
+        let Res::DnsPolicy {
+            dns_epoch,
+            hold: false,
+            ..
+        } = dispatch(Req::GetDnsPolicy, &state).await.0
+        else {
+            panic!()
+        };
+        dispatch(Req::Disconnect, &state).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_millis(387)).await;
+        assert!(matches!(
+            dispatch(Req::GetDnsPolicy, &state).await.0,
+            Res::DnsPolicy { hold: true, .. }
+        ));
+        for observed in [Some(dns_epoch), None] {
+            let response = dispatch(
+                Req::DnsQuery {
+                    name: "gap.example".into(),
+                    dns_epoch: observed,
+                },
+                &state,
+            )
+            .await
+            .0;
+            assert!(matches!(response, Res::Error{code,..} if code=="hold"));
+        }
+        assert!(
+            super::do_resolve_dns(&state, "gap.example", true)
+                .await
+                .unwrap_err()
+                .is::<super::DnsPaused>()
+        );
+        tokio::time::advance(std::time::Duration::from_millis(805)).await;
+        state.lock().await.begin_connect();
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        let st = state.lock().await;
+        assert!(st.holding() && st.dns_paused() && st.tun_fd.is_some());
+        assert!(st.dns_cache.is_empty());
+        assert!(
+            matches!(upstream.try_recv(&mut [0;512]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn explicit_disconnect_restores_idle_dns_after_grace() {
+        let (state, _) = protected_desktop().await;
+        super::dispatch(super::ControlRequest::Disconnect, &state).await;
+        // The test uses no system helper or live networking.
+        state.lock().await.no_helper = true;
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        tokio::task::yield_now().await;
+        let st = state.lock().await;
+        assert!(!st.want_connected && !st.dns_paused());
+        assert!(st.tun_fd.is_none() && st.dns_ifaces.is_none() && !st.global_routes);
+    }
+
+    #[tokio::test]
+    async fn stale_stub_epoch_and_tunnel_to_direct_fallback_are_refused() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let state = dns_test_state(dodo_core::Mode::Global, upstream.local_addr().unwrap());
+        let epoch = *state.lock().await.dns_epoch.borrow();
+        state.lock().await.clear_transport();
+        let err = super::do_dns_query_opts(&state, "old.example", true, Some(epoch))
+            .await
+            .unwrap_err();
+        assert!(err.is::<super::DnsPaused>());
+        let mut packet = [0; 512];
+        tokio::select! {
+            received=upstream.recv(&mut packet)=>panic!("disconnected client sent {received:?}"),
+            result=super::do_dns_query(&state,"offline.example")=>assert!(result.is_err()),
+            _=tokio::time::sleep(std::time::Duration::from_secs(1))=>panic!("query stalled"),
+        }
+        assert!(state.lock().await.dns_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connecting_without_a_tun_does_not_send_proxy_dns() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let state = dns_test_state(dodo_core::Mode::Global, upstream.local_addr().unwrap());
+        {
+            let mut st = state.lock().await;
+            st.clear_transport();
+            st.want_connected = true;
+            assert!(!st.holding());
+        }
+        let mut packet = [0; 512];
+        tokio::select! {
+            biased;
+            received = upstream.recv(&mut packet) => panic!("PROXY query escaped during dial: {received:?}"),
+            result = super::do_dns_query(&state, "cold.example") => {
+                assert!(result.unwrap_err().is::<super::DnsPaused>());
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => panic!("DNS did not fail closed"),
+        }
+        assert!(matches!(
+            super::dispatch(super::ControlRequest::GetDnsPolicy, &state)
+                .await
+                .0,
+            super::ControlResponse::DnsPolicy { hold: true, .. }
+        ));
+        assert!(state.lock().await.dns_cache.is_empty());
     }
 
     #[tokio::test]

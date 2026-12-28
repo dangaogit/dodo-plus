@@ -206,13 +206,24 @@ pub async fn destroy_tun_async(helper_sock: PathBuf) {
     let _ = tokio::task::spawn_blocking(move || destroy_tun(&helper_sock)).await;
 }
 
+/// The VPN endpoint is already resolved. Pause system queries at the stub
+/// before dialing, including cold connects which do not yet own a TUN.
+#[cfg(target_os = "macos")]
+pub async fn guard_dns_for_dial(helper_sock: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        hijack_dns(&helper_sock, dns_ifaces(false), vec!["127.0.0.1".into()])
+    })
+    .await
+    .context("DNS preflight worker")?
+}
+
 pub async fn apply_netcfg_on_connect(
     helper_sock: PathBuf,
     tun_name: String,
     server_host: String,
 ) -> Result<(Vec<String>, String)> {
     tokio::task::spawn_blocking(move || {
-        let ifaces = dns_ifaces_for_tun(&tun_name);
+        let ifaces = dns_ifaces(tun_name == "mock0");
         hijack_dns(
             &helper_sock,
             ifaces.clone(),
@@ -304,7 +315,7 @@ pub async fn get_netcfg_async(helper_sock: PathBuf) -> Result<HelperResponse> {
         .context("get_netcfg join")?
 }
 
-fn dns_ifaces_for_tun(tun_name: &str) -> Vec<String> {
+fn dns_ifaces(mock: bool) -> Vec<String> {
     if let Ok(raw) = std::env::var("DODO_DNS_IFACES") {
         let list: Vec<String> = raw
             .split(',')
@@ -315,7 +326,7 @@ fn dns_ifaces_for_tun(tun_name: &str) -> Vec<String> {
             return list;
         }
     }
-    if tun_name == "mock0" {
+    if mock {
         vec!["mock-iface".into()]
     } else {
         vec!["Wi-Fi".into()]

@@ -217,6 +217,9 @@ pub enum ControlRequest {
     /// Full DNS A resolve for stub: pick outbound upstream, tunnel or direct, remember identity.
     DnsQuery {
         name: String,
+        /// Epoch observed by the DNS stub before dispatching this question.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_epoch: Option<u64>,
     },
     /// Stub policy check before local answers or external forwarding.
     GetDnsPolicy,
@@ -308,6 +311,8 @@ pub enum ControlResponse {
         via_tunnel: bool,
     },
     DnsPolicy {
+        #[serde(default)]
+        dns_epoch: u64,
         filter_aaaa: bool,
         hold: bool,
         /// A managed connection owns DNS routing independently of AAAA filtering.

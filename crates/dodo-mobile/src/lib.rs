@@ -364,7 +364,10 @@ impl MobileEngine {
     }
     pub fn resolve_dns(&self, host: String) -> Result<MobileProbeResult, MobileError> {
         let start = Instant::now();
-        let (resolved_ip, detail) = match self.request(Request::DnsQuery { name: host.clone() }) {
+        let (resolved_ip, detail) = match self.request(Request::DnsQuery {
+            name: host.clone(),
+            dns_epoch: None,
+        }) {
             Ok(Response::DnsQueryResult {
                 ips,
                 upstream,

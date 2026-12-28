@@ -57,7 +57,10 @@ fn dns_query_roundtrip() {
     let raw = r#"{"op":"dns_query","name":"www.google.com"}"#;
     let req: ControlRequest = serde_json::from_str(raw).unwrap();
     match req {
-        ControlRequest::DnsQuery { name } => assert_eq!(name, "www.google.com"),
+        ControlRequest::DnsQuery {
+            name,
+            dns_epoch: None,
+        } => assert_eq!(name, "www.google.com"),
         other => panic!("unexpected: {other:?}"),
     }
     let res = ControlResponse::DnsQueryResult {

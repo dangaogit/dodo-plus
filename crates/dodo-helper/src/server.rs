@@ -240,6 +240,32 @@ fn remember_owner(session: &Mutex<HelperSession>, pid: Option<u32>) {
     }
 }
 
+/// Keep the stub installed between this client's DNS preflight and TUN creation.
+/// Check the previous owner before recording the caller of CreateTun.
+fn prepare_tun_netcfg(
+    st: &mut NetcfgState,
+    session: &mut HelperSession,
+    peer_pid: Option<u32>,
+) -> Result<()> {
+    let pending_dns = peer_pid.is_some_and(|pid| pid != 0 && session.owner_pid == Some(pid))
+        && session.last_tun.is_none()
+        && session.tun_fd.is_none()
+        && st.routes.is_empty()
+        && !st.dns.is_empty()
+        && st
+            .dns
+            .values()
+            .all(|servers| netcfg::is_dodo_stub_dns(servers));
+    if !pending_dns && (!st.dns.is_empty() || !st.routes.is_empty()) {
+        info!("create_tun: dirty netcfg, reset_all first");
+        netcfg::reset_all(st)?;
+    }
+    if peer_pid.is_some() {
+        session.owner_pid = peer_pid;
+    }
+    Ok(())
+}
+
 fn resolve_expected_owner_uid(reown_uid: Option<u32>) -> Option<u32> {
     reown_uid
         .or_else(|| std::env::var("SUDO_UID").ok().and_then(|s| s.parse().ok()))
@@ -488,22 +514,20 @@ fn handle_conn(
                 write_response(&mut writer, &HelperResponse::Pong)?;
             }
             HelperRequest::CreateTun { mtu } => {
-                remember_owner(&session, peer_pid);
-                {
+                let prepared = {
                     let mut st = netcfg.lock().expect("netcfg lock");
-                    if !st.dns.is_empty() || !st.routes.is_empty() {
-                        info!("create_tun: dirty netcfg, reset_all first");
-                        if let Err(e) = netcfg::reset_all(&mut st) {
-                            write_response(
-                                &mut writer,
-                                &HelperResponse::Error {
-                                    code: "reset_netcfg_failed".into(),
-                                    message: e.to_string(),
-                                },
-                            )?;
-                            continue;
-                        }
-                    }
+                    let mut sess = session.lock().expect("session lock");
+                    prepare_tun_netcfg(&mut st, &mut sess, peer_pid)
+                };
+                if let Err(e) = prepared {
+                    write_response(
+                        &mut writer,
+                        &HelperResponse::Error {
+                            code: "reset_netcfg_failed".into(),
+                            message: e.to_string(),
+                        },
+                    )?;
+                    continue;
                 }
                 match create_tun(mock_tun) {
                     Ok((name, fd)) => {
@@ -924,6 +948,48 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn create_tun_preserves_same_client_dns_preflight_and_restore_snapshot() {
+        let mut st = NetcfgState::new(true);
+        netcfg::hijack_dns(&mut st, &["Wi-Fi".into()], &["127.0.0.1".into()]).unwrap();
+        st.prev_dns
+            .insert("Wi-Fi".into(), vec!["192.0.2.53".into()]);
+        let mut session = HelperSession {
+            owner_pid: Some(7),
+            ..Default::default()
+        };
+        prepare_tun_netcfg(&mut st, &mut session, Some(7)).unwrap();
+        assert_eq!(st.dns["Wi-Fi"], ["127.0.0.1"]);
+        assert_eq!(st.prev_dns["Wi-Fi"], ["192.0.2.53"]);
+        netcfg::reset_all(&mut st).unwrap();
+        assert!(st.dns.is_empty() && st.prev_dns.is_empty());
+    }
+
+    #[test]
+    fn create_tun_still_resets_unknown_foreign_and_dirty_capture() {
+        for (owner, peer, with_tun, with_route) in [
+            (None, None, false, false),
+            (Some(7), None, false, false),
+            (Some(7), Some(8), false, false),
+            (Some(7), Some(7), true, false),
+            (Some(7), Some(7), false, true),
+        ] {
+            let mut st = NetcfgState::new(true);
+            netcfg::hijack_dns(&mut st, &["Wi-Fi".into()], &["127.0.0.1".into()]).unwrap();
+            if with_route {
+                st.routes.push("192.0.2.1".into());
+            }
+            let mut session = HelperSession {
+                owner_pid: owner,
+                last_tun: with_tun.then(|| MOCK_TUN_NAME.into()),
+                ..Default::default()
+            };
+            prepare_tun_netcfg(&mut st, &mut session, peer).unwrap();
+            assert!(st.dns.is_empty() && st.prev_dns.is_empty() && st.routes.is_empty());
+            assert_eq!(session.owner_pid, peer.or(owner));
+        }
+    }
 
     #[test]
     fn mock_create_tun_protocol_smoke() {

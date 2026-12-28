@@ -32,6 +32,33 @@ On macOS, `app.dodoplus.dns-stub` runs as a LaunchDaemon listening on `127.0.0.1
 
 `dodo-client` connects to the configured `--dns-stub` endpoint (or `DODO_DNS_STUB`).
 
+## Connection changes on macOS
+
+With system DNS management and the kill switch enabled, the client first
+resolves its own VPN endpoint, then points the configured services at the
+loopback stub before dialing. The helper preserves that DNS-only snapshot
+when the same client creates the TUN. A failed first connection restores the
+previous network settings. During connection setup, teardown, or Holding,
+the stub returns SERVFAIL. The client never retries a failed tunnel DNS
+lookup against the same resolver over a physical socket.
+
+Disconnect stops the transport immediately. For a healthy managed macOS
+capture in Rule or Global mode, the client keeps the TUN and paused DNS for
+two seconds. Connect during that interval reuses capture. When the timer
+expires, the helper starts restoring the normal system resolvers and routes.
+A second Disconnect, shutdown, or changing the profile skips the wait.
+Dedicated Reconnect keeps protection through the redial.
+
+The stub passes the optional `dns_epoch` from `get_dns_policy` to
+`dns_query`. A stale request or reply fails closed, including an idle
+response that arrives after a new Connect. Older peers can omit the field.
+Update the client, helper and stub together to cover all transitions.
+
+This protects queries handled by Dodo and the configured system services.
+It does not cover bootstrap of a hostname-based VPN endpoint, queries
+already sent, independent application resolvers, or ordinary traffic after
+the user has fully disconnected.
+
 ## Verify
 
 ```bash

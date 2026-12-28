@@ -1,6 +1,59 @@
 //! Connection lifecycle and capture ownership.
 use super::*;
 
+// Allow the desktop's separate Disconnect and Connect commands to reuse a
+// healthy capture. Close the transport immediately. A second Disconnect,
+// profile replacement or shutdown always releases the capture immediately.
+const DNS_GRACE: Duration = Duration::from_secs(2);
+
+pub(super) fn begin_disconnect(state: &SharedState, st: &mut AppState) -> bool {
+    let grace = st.connected
+        && st.managed_dns()
+        && st.keep_capture()
+        && st.dns_ifaces.is_some()
+        && st.global_routes;
+    st.want_connected = false;
+    st.connect_revision = st.connect_revision.wrapping_add(1);
+    st.connect_cancel.notify_waiters();
+    st.session_was_up = false;
+    if !grace {
+        st.dns_transition = DnsTransition::Resetting;
+        st.invalidate_dns();
+        return false;
+    }
+    st.dns_transition = DnsTransition::Grace;
+    st.clear_transport();
+    let state = state.clone();
+    let revision = st.connect_revision;
+    tokio::spawn(async move {
+        tokio::time::sleep(DNS_GRACE).await;
+        finish_dns_grace(&state, Some(revision)).await;
+    });
+    true
+}
+
+pub(super) async fn finish_dns_grace(state: &SharedState, revision: Option<u64>) {
+    let lifecycle = {
+        let st = state.lock().await;
+        if st.dns_transition != DnsTransition::Grace {
+            return;
+        }
+        st.lifecycle.clone()
+    };
+    let _operation = lifecycle.lock().await;
+    {
+        let mut st = state.lock().await;
+        if st.dns_transition != DnsTransition::Grace
+            || st.want_connected
+            || revision.is_some_and(|rev| rev != st.connect_revision)
+        {
+            return;
+        }
+        st.dns_transition = DnsTransition::Resetting;
+    }
+    teardown_session_locked(state).await;
+}
+
 pub(super) async fn teardown_session(state: &SharedState) {
     let lifecycle = state.lock().await.lifecycle.clone();
     let _operation = lifecycle.lock().await;
@@ -8,6 +61,14 @@ pub(super) async fn teardown_session(state: &SharedState) {
 }
 
 async fn teardown_session_locked(state: &SharedState) {
+    state.lock().await.dns_transition = DnsTransition::Resetting;
+    release_session(state).await;
+    let mut st = state.lock().await;
+    st.dns_transition = DnsTransition::Normal;
+    st.invalidate_dns();
+}
+
+async fn release_session(state: &SharedState) {
     #[cfg(windows)]
     let pump = state.lock().await.clear_session();
     #[cfg(unix)]
@@ -221,7 +282,7 @@ pub(super) async fn do_reconnect(state: &SharedState) -> Result<ControlResponse>
         }
         st.connect_revision = st.connect_revision.wrapping_add(1);
         st.connect_cancel.notify_waiters();
-        st.want_connected = true;
+        st.begin_connect();
     }
     {
         let lifecycle = state.lock().await.lifecycle.clone();
@@ -338,6 +399,19 @@ pub(super) async fn do_connect(state: &SharedState) -> Result<ControlResponse> {
     if mode == dodo_core::profile::TransportMode::Quic {
         // Capture setup must not hold up cancellation or transport establishment.
         tokio::spawn(crate::network_evidence::observe_icmp(target.clone()));
+    }
+    // Do not cancel a blocking helper mutation halfway through: cleanup
+    // must run after it, never race an orphaned DNS hijack.
+    #[cfg(target_os = "macos")]
+    {
+        let preflight = {
+            let st = state.lock().await;
+            (st.managed_dns() && !st.connected && !st.holding()).then(|| st.helper_sock.clone())
+        };
+        if let Some(helper) = preflight {
+            ensure_system_dns(state).await;
+            helper_client::guard_dns_for_dial(helper).await?;
+        }
     }
     tokio::select! {
         biased;
@@ -762,6 +836,9 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                         route_dest = Some(dest);
                     }
                     Err(e) => {
+                        if state.lock().await.managed_dns() {
+                            return Err(e).context("apply protected DNS and server route");
+                        }
                         warn!(error = %e, "helper netcfg apply failed (continuing connect)");
                     }
                 }
@@ -941,7 +1018,6 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
             st.tunnel = Some(tunnel_streams);
             st.tun_fd = tun_fd;
         }
-        st.session_was_up = true;
         if (!user.is_empty() || session_tok.is_some())
             && peer_capacity.as_ref().is_some_and(|caps| {
                 caps.features
@@ -976,7 +1052,20 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         "[DODO-DIAG] connect stage"
     );
     if let Err(e) = sync_global_routes(state).await {
+        if state.lock().await.managed_dns() {
+            return Err(e).context("install DNS capture routes");
+        }
         warn!(error = %e, "global routes sync after connect failed");
+    }
+    // A failed initial route install must release the preflight DNS
+    // snapshot instead of entering Holding with an incomplete capture.
+    {
+        let mut st = state.lock().await;
+        anyhow::ensure!(
+            st.session_gen == session_id && st.want_connected && st.connect_revision == revision,
+            "connect cancelled"
+        );
+        st.session_was_up = true;
     }
     info!(
         session_gen = session_id,
