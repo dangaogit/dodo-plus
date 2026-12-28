@@ -66,6 +66,14 @@ if [[ ! -f /etc/dodo-plus/server.yaml ]]; then
   install -m 0640 -o root -g dodo "${EXAMPLE_YAML}" /etc/dodo-plus/server.yaml
 fi
 install -m 0644 "${UNIT_FILE}" /etc/systemd/system/dodo-server.service
+SYSCTL_FILE="${LINUX_DIR}/99-dodo-plus.conf"
+if [[ ! -f "${SYSCTL_FILE}" && -f "${ROOT}/99-dodo-plus.conf" ]]; then
+  SYSCTL_FILE="${ROOT}/99-dodo-plus.conf"
+fi
+if [[ -f "${SYSCTL_FILE}" && -d /etc/sysctl.d ]]; then
+  install -m 0644 "${SYSCTL_FILE}" /etc/sysctl.d/99-dodo-plus.conf
+  sysctl -p /etc/sysctl.d/99-dodo-plus.conf >/dev/null || echo "warn: some network settings were not applied" >&2
+fi
 chown -hR dodo:dodo /var/lib/dodo-plus /var/log/dodo-plus /run/dodo-plus
 chmod 0750 /var/lib/dodo-plus /var/log/dodo-plus /run/dodo-plus
 # Keep CA signing key restricted to root:root 0600 if present.

@@ -345,48 +345,106 @@ impl TunDevice {
             }
         }
     }
-    #[cfg(unix)]
-    async fn write_fd(&self, afd: &AsyncFd<OwnedFd>, l3: &[u8]) -> io::Result<()> {
-        let header = af_family_for_l3(l3)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
-            .to_be_bytes();
-        loop {
-            let mut guard = afd.writable().await?;
-            match guard.try_io(|inner| {
-                // Keep raw pointers inside the synchronous syscall closure so the
-                // future remains Send. Both slices stay alive through writev.
-                let n = if self.framing == TunFraming::RawL3 {
-                    unsafe { libc::write(inner.as_raw_fd(), l3.as_ptr().cast(), l3.len()) }
-                } else {
-                    let iov = [
-                        libc::iovec {
-                            iov_base: header.as_ptr().cast_mut().cast(),
-                            iov_len: header.len(),
-                        },
-                        libc::iovec {
-                            iov_base: l3.as_ptr().cast_mut().cast(),
-                            iov_len: l3.len(),
-                        },
-                    ];
-                    unsafe { libc::writev(inner.as_raw_fd(), iov.as_ptr(), 2) }
-                };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
+
+    /// Write a batch of L3 datagrams, amortizing readiness waits across all
+    /// consecutive packets that succeed before `WouldBlock`. Preserves packet order.
+    pub async fn write_l3_batch(&self, packets: &[Vec<u8>]) -> io::Result<()> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            match &self.source {
+                Source::Fixed(fd) => self.write_fd_batch(&fd.afd, packets).await,
+                Source::Platform(tx) => {
+                    let mut rx = tx.subscribe();
+                    let Some(fd) = rx.borrow_and_update().clone() else {
+                        return Ok(());
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => Ok(()),
+                        result = self.write_fd_batch(&fd.afd, packets) => result,
+                    }
                 }
-            }) {
-                Ok(Ok(n)) if n == self.framing.offset() + l3.len() => return Ok(()),
-                Ok(Ok(_)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "short TUN datagram write",
-                    ));
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => continue,
             }
         }
+        #[cfg(windows)]
+        {
+            for pkt in packets {
+                self.write_l3(pkt).await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    async fn write_fd_batch<P: AsRef<[u8]>>(
+        &self,
+        afd: &AsyncFd<OwnedFd>,
+        packets: &[P],
+    ) -> io::Result<()> {
+        let mut idx = 0;
+        let mut backoff_ms = 1;
+        while idx < packets.len() {
+            let mut guard = afd.writable().await?;
+            while idx < packets.len() {
+                let l3 = packets[idx].as_ref();
+                let header = af_family_for_l3(l3)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                    .to_be_bytes();
+                match guard.try_io(|inner| {
+                    let n = if self.framing == TunFraming::RawL3 {
+                        unsafe { libc::write(inner.as_raw_fd(), l3.as_ptr().cast(), l3.len()) }
+                    } else {
+                        let iov = [
+                            libc::iovec {
+                                iov_base: header.as_ptr().cast_mut().cast(),
+                                iov_len: header.len(),
+                            },
+                            libc::iovec {
+                                iov_base: l3.as_ptr().cast_mut().cast(),
+                                iov_len: l3.len(),
+                            },
+                        ];
+                        unsafe { libc::writev(inner.as_raw_fd(), iov.as_ptr(), 2) }
+                    };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                }) {
+                    Ok(Ok(n)) if n == self.framing.offset() + l3.len() => {
+                        idx += 1;
+                        backoff_ms = 1;
+                    }
+                    Ok(Ok(_)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "short TUN datagram write",
+                        ));
+                    }
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    // A full Darwin datagram queue can report ENOBUFS while
+                    // the fd is still writable. Retry this exact packet after
+                    // yielding, without waiting for a new readiness edge.
+                    Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                        drop(guard);
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(16);
+                        break;
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_would_block) => break,
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    async fn write_fd(&self, afd: &AsyncFd<OwnedFd>, l3: &[u8]) -> io::Result<()> {
+        self.write_fd_batch(afd, std::slice::from_ref(&l3)).await
     }
 }
 
@@ -449,6 +507,31 @@ mod tests {
         assert_eq!(packet.as_ptr(), expected);
         packet[1] = 9;
         assert_eq!(buf.raw[5], 9);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_write_preserves_datagram_order_and_headers() {
+        let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let tun = TunDevice::new(fd.into()).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let peer = tokio::net::UnixDatagram::from_std(peer).unwrap();
+        let packets: Vec<_> = (0..TUN_BATCH_PACKETS)
+            .map(|i| vec![0x45, i as u8, 1, 2])
+            .collect();
+        let receive = async {
+            for packet in &packets {
+                let mut raw = [0; 64];
+                let n = peer.recv(&mut raw).await?;
+                assert_eq!(&raw[..n], prefix_af_header(packet).unwrap());
+            }
+            Ok::<_, io::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::try_join!(tun.write_l3_batch(&packets), receive).unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(unix)]

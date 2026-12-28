@@ -97,13 +97,57 @@ impl Drop for ConnectSender {
     }
 }
 
+async fn splice_connect_socket(
+    pending: dodo_transport::PendingStream,
+    socket: tokio::net::TcpStream,
+) -> Result<()> {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut target = ConnectSocket {
+        socket,
+        complete: false,
+    };
+    target.socket.set_nodelay(true)?;
+    let (send, mut recv) =
+        tokio::time::timeout(Duration::from_secs(8), pending.respond(200, None)).await??;
+    let mut outbound = ConnectSender {
+        send,
+        complete: false,
+    };
+    {
+        let (mut read, mut write) = target.socket.split();
+        let upload = async {
+            let mut buf = vec![0u8; 32 * 1024];
+            while let Some(n) = recv.read(&mut buf).await? {
+                write.write_all(&buf[..n]).await?;
+            }
+            write.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let download = async {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let n = read.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                outbound.send.write_all(&buf[..n]).await?;
+            }
+            outbound.send.finish()?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(upload, download)?;
+    }
+    target.complete = true;
+    outbound.complete = true;
+    Ok(())
+}
+
 pub async fn connect_stream(
     pending: dodo_transport::PendingStream,
     dst: std::net::SocketAddrV4,
     runtime: std::sync::Arc<crate::capacity::ServerRuntime>,
 ) -> Result<()> {
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if !runtime.egress_policy.allows(dst) {
         let _ = pending.respond(502, Some("destination")).await?;
         return Ok(());
@@ -122,8 +166,20 @@ pub async fn connect_stream(
         let _ = pending.respond(503, Some("capacity")).await?;
         return Ok(());
     };
-    let connected =
-        tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(dst)).await;
+    dial_and_splice(pending, &[dst.into()]).await
+}
+
+// All candidates share one deadline. A long A record set must not multiply
+// the lifetime of the pending socket and memory reservations.
+async fn dial_and_splice(
+    pending: dodo_transport::PendingStream,
+    destinations: &[std::net::SocketAddr],
+) -> Result<()> {
+    let connected = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect(destinations),
+    )
+    .await;
     let socket = match connected {
         Ok(Ok(socket)) => socket,
         failed => {
@@ -136,44 +192,61 @@ pub async fn connect_stream(
             return Ok(());
         }
     };
-    let mut target = ConnectSocket {
-        socket,
-        complete: false,
+    splice_connect_socket(pending, socket).await
+}
+
+/// Domain-based CONNECT: resolves the domain on the server side after
+/// acquiring resource permits, validates every resolved IPv4 against
+/// `runtime.egress_policy` (blocking loopback/private/link-local/Fake-IP SSRF),
+/// and dials the first allowed IPv4.
+pub async fn connect_host_stream(
+    pending: dodo_transport::PendingStream,
+    target: dodo_transport::ConnectHost,
+    runtime: std::sync::Arc<crate::capacity::ServerRuntime>,
+) -> Result<()> {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    // Acquire resource permits BEFORE DNS lookup so unauthenticated or
+    // malicious hostnames cannot exhaust DNS or socket budgets.
+    let permits = (
+        runtime.tcp_connections.clone().try_acquire_owned(),
+        runtime.outbound_sockets.clone().try_acquire_owned(),
+        runtime
+            .outbound_memory
+            .clone()
+            .try_acquire_many_owned((dodo_core::capacity::CONNECT_FLOW_BYTES / 1024) as u32),
+    );
+    let (Ok(_tcp), Ok(_socket), Ok(_memory)) = permits else {
+        let _ = pending.respond(503, Some("capacity")).await?;
+        return Ok(());
     };
-    target.socket.set_nodelay(true)?;
-    let (send, mut recv) =
-        tokio::time::timeout(Duration::from_secs(8), pending.respond(200, None)).await??;
-    let mut outbound = ConnectSender {
-        send,
-        complete: false,
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((target.host(), target.port())),
+    )
+    .await;
+    let addrs: Vec<std::net::SocketAddrV4> = match resolved {
+        Ok(Ok(iter)) => iter
+            .filter_map(|addr| match addr {
+                SocketAddr::V4(v4) => Some(v4),
+                SocketAddr::V6(_) => None,
+            })
+            .collect(),
+        Ok(Err(_)) => {
+            let _ = pending.respond(502, Some("dns")).await?;
+            return Ok(());
+        }
+        Err(_) => {
+            let _ = pending.respond(502, Some("timeout")).await?;
+            return Ok(());
+        }
     };
-    {
-        let (mut read, mut write) = target.socket.split();
-        let upload = async {
-            let mut buf = [0; 16 * 1024];
-            while let Some(n) = recv.read(&mut buf).await? {
-                write.write_all(&buf[..n]).await?;
-            }
-            write.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let download = async {
-            let mut buf = [0; 16 * 1024];
-            loop {
-                let n = read.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                outbound.send.write_all(&buf[..n]).await?;
-            }
-            outbound.send.finish()?;
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(upload, download)?;
+    if addrs.is_empty() || addrs.iter().any(|&v4| !runtime.egress_policy.allows(v4)) {
+        let _ = pending.respond(502, Some("destination")).await?;
+        return Ok(());
     }
-    target.complete = true;
-    outbound.complete = true;
-    Ok(())
+    let destinations: Vec<_> = addrs.into_iter().map(SocketAddr::V4).collect();
+    dial_and_splice(pending, &destinations).await
 }
 
 /// Read length-prefixed tunnel frames and echo each encoded frame back.
@@ -992,5 +1065,63 @@ mod tests {
                 .is_err()
         );
         group_udp.close();
+    }
+
+    #[tokio::test]
+    async fn connect_host_stream_blocks_loopback_and_private_ssrf() {
+        use dodo_core::egress::EgressPolicy;
+        use dodo_transport::{ConnectError, ConnectHost, Limits, StreamKind};
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let spec = dodo_core::TlsSpec::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(
+            dodo_transport::dial_h2(
+                addr,
+                "localhost",
+                dodo_transport::client_tls(&spec).unwrap(),
+                Limits::default()
+            ),
+            async {
+                dodo_transport::accept_h2(
+                    listener.accept().await.unwrap().0,
+                    dodo_transport::server_tls(&spec).unwrap(),
+                    Limits::default(),
+                )
+                .await
+            }
+        );
+        let (client, server) = (client.unwrap(), server.unwrap());
+        let runtime = crate::capacity::ServerRuntime::with_egress(
+            dodo_core::capacity::ServerCapacity::default()
+                .resolve(&dodo_core::capacity::Resources::detect()),
+            EgressPolicy::server_public_only(),
+        );
+
+        for host in ["127.0.0.1", "localhost", "198.18.0.1", "10.0.0.1"] {
+            let target = ConnectHost::new(host, 80).unwrap();
+            let rt = runtime.clone();
+            let (opened, handled) = timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    client.open_stream(StreamKind::ConnectHost(target.clone())),
+                    async {
+                        let pending = server.accept_pending(StreamKind::Ip).await.unwrap();
+                        connect_host_stream(pending, target, rt).await
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            handled.unwrap();
+            let err = opened.unwrap_err();
+            let ce = err
+                .downcast_ref::<ConnectError>()
+                .expect("ConnectError on SSRF host");
+            assert_eq!(ce.status, 502, "host={host}");
+            assert_eq!(ce.reason.as_deref(), Some("destination"), "host={host}");
+        }
     }
 }

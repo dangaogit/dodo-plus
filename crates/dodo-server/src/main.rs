@@ -609,8 +609,9 @@ async fn main() -> Result<()> {
         None
     };
     let quic_runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-    let socket =
-        quic_runtime.wrap_udp_socket(std::net::UdpSocket::bind(listen).context("bind")?)?;
+    let raw_udp = std::net::UdpSocket::bind(listen).context("bind")?;
+    dodo_transport::tune_udp_socket_buffers(&raw_udp);
+    let socket = quic_runtime.wrap_udp_socket(raw_udp)?;
     info!(
         max_gso_segments = socket.max_transmit_segments(),
         "QUIC UDP socket capabilities"
@@ -647,6 +648,7 @@ async fn main() -> Result<()> {
         stream_window_bytes = runtime.limits.stream_window_bytes,
         connection_window_bytes = runtime.limits.connection_window_bytes,
         transport_reservation_bytes = runtime.limits.transport_reservation_bytes,
+        quic_reservation_bytes = runtime.limits.quic_reservation_bytes,
         stream_reservation_bytes = runtime.limits.stream_reservation_bytes,
         tcp_data_channels_per_client = runtime.limits.capabilities.max_tcp_channels,
         tcp_transport_connections_total = runtime.limits.max_transport_connections,
@@ -717,7 +719,7 @@ async fn main() -> Result<()> {
                     incoming.refuse();
                     continue;
                 };
-                let Ok(transport_permit) = transport_peers.clone().try_acquire_owned() else {
+                let Some(transport_permit) = runtime.try_transport(dodo_core::profile::TransportMode::Quic) else {
                     refused_quic = refused_quic.saturating_add(1);
                     incoming.refuse();
                     continue;
@@ -765,7 +767,7 @@ async fn main() -> Result<()> {
                     drop(stream);
                     continue;
                 };
-                let Ok(permit) = transport_peers.clone().try_acquire_owned() else {
+                let Some(permits) = runtime.try_transport(dodo_core::profile::TransportMode::TlsTcp) else {
                     refused_tcp = refused_tcp.saturating_add(1);
                     drop(stream);
                     continue;
@@ -792,7 +794,7 @@ async fn main() -> Result<()> {
                         )
                         .await
                         .context("pre-auth TCP/TLS/H2 handshake timeout")??;
-                        conn.retain_resource_permit(permit)?;
+                        for permit in permits { conn.retain_resource_permit(permit)?; }
                         session::handle_session_with_preauth(
                             conn,
                             datapath,

@@ -2,9 +2,11 @@
 
 ## 2026-10-20：可配置 TCP 数据通道
 
-新版本支持数据通道数预设/自定义，另有 1 条 DNS/控制保留连接。服务端 `capacity.max_tcp_channels` 为 0–64，默认 16，实际上限受 FD、内存、`max_clients` 与窗口约束；0 为单连接兼容模式。客户端自动最多 4 条，手动值不能超过协商上限，保存后重连生效。协议、资源公式与故障语义见 [ADR 0006](adr/0006-tcp-connection-group.md) 与 [数据面容量配置](datapath-capacity.md)。
+新版本支持数据通道数预设/自定义，另有 1 条 DNS/控制保留连接。服务端 `capacity.max_tcp_channels` 为 0–64，默认 16，实际上限受 FD、内存、`max_clients` 与窗口约束。0 为单连接兼容模式。客户端自动选择 4 条，启用 H2 Capsule 且 PING 耗时达到 200 ms 时尝试 8 条。自动和手动值都受资源与协商上限约束，保存后重连生效。协议、资源公式与故障语义见 [ADR 0006](adr/0006-tcp-connection-group.md) 与 [数据面容量配置](datapath-capacity.md)。
 
-下文“一会话一 TCP”是 M1/无池能力的兼容契约。池模式增加 `/dodo/v1/pool` 的 CREATE/REPLACE，以及成员在 ping 路径上的一次性 ATTACH。认证仅在主连接完成，成员共享生命周期及流数预算；数据成员接收窗口分摊，主连接保留 64 KiB connection 窗口。旧 QUIC 路径保留；当前 H3 默认行为见下节。
+下文“一会话一 TCP”是 M1/无池能力的兼容契约。池模式通过 `/dodo/v1/pool` 的 CREATE 建池、REPLACE 修复断开的成员。成员在 ping 路径上用一次性票据 ATTACH。认证仅在主连接完成，成员共享生命周期及流数预算。每条数据连接使用独立接收窗口，建池后主连接的目标接收窗口至多 256 KiB。
+
+协商 `pool_rotate_v1` 后，客户端按槽位错峰发送 `ROTATE <slot>`，基础间隔由 `DODO_H2_ROTATE_SECS` 设置，默认 1800 秒，0 关闭。ROTATE 仅签发一次性票据。收到 ATTACHED 后新流才切换到新成员，已有流在原成员上自然结束。启用共享 UDP 时，客户端重新打开共享通道，保留连接组 NAT。每个槽位最多同时排空一个旧成员。若仍在排空或物理配额不足，本次轮换可以失败，现有连接继续工作。主连接结束时关闭整组，包括排空中的成员。
 
 M1 支持手动选择 `quic` 或 `tls_tcp`。没有 `auto`、备用探测或运行中质量切换；传入 `auto` 会报配置错误。QUIC 默认使用 H3，`dodo/0` 仅作为兼容路径。传输选择与 `off / rule / global` 分流模式独立。
 
@@ -87,13 +89,13 @@ H2 和 H3 服务端可在初始 PONG 的能力表中声明 `path_probe_v1`。新
 
 服务端主动关闭使用私有 GOAWAY 原因 `0xd0d00000 | application_code`，其中 2 表示 kick、3 表示会话替换；客户端对这两种终止原因停止重连，直到用户再次连接。关闭 driver 最多等待 250 ms 刷新 GOAWAY，再保留 socket 250 ms，避免并行写入掩盖终止原因。
 
-HTTP/2 END_STREAM 对应写半关闭；RST_STREAM 取消单流；连接关闭取消该连接上的所有流。DATA 分块边界与 IP 帧边界无关。发送分块最多 16 KiB，先取得 credit 再写；接收按实际消费字节归还 credit，不复制到无界队列。连接由 Session 持有 driver，关闭或最后一个引用释放时终止 driver。
+HTTP/2 END_STREAM 对应写半关闭；RST_STREAM 取消单流；连接关闭取消该连接上的所有流。DATA 分块边界与 IP 帧边界无关。协商的帧上限为 64 KiB，Capsule 批次目标为 16 KiB，先取得 credit 再写；接收按实际消费字节归还 credit，不复制到无界队列。连接由 Session 持有 driver，关闭或最后一个引用释放时终止 driver。
 
 认证绑定物理 H2 连接，只支持直连或四层透传。不能直接放到会合并上游连接的七层反向代理/CDN 后方。真实 H2 不意味着流量不可识别。
 
 ## 容量、诊断与限制
 
-两种传输共用 CAPACITY v1、FlowMux 队列预算、服务端 TCP 出站 permits、会话上限和 registry。H2 并发上限最多 1024，业务流最多 1008；保留主流/控制余量。单流与连接窗口来自既有容量配置，库内每流发送缓冲上限 16 KiB（1024 流最多约 16 MiB 的额外待发副本）。头列表限制 8 KiB、待接收流队列不超过并发额度、reset 保留状态有界。
+两种传输共用 CAPACITY v1、FlowMux 队列预算、服务端 TCP 出站 permits、会话上限和 registry。H2 并发上限最多 1024，业务流最多 1008；保留主流/控制余量。单流与连接窗口来自既有容量配置，库内每流发送缓冲上限 64 KiB，CONNECT 复用两个 32 KiB 的发送缓冲区。头列表限制 8 KiB、待接收流队列不超过并发额度、reset 保留状态有界。
 
 `get_status.transport` 返回 `configured`、`active`（未连接为 null）、`state`；`get_prefs/set_prefs` 支持 `transport_mode`，并返回 `tcp_available`。老请求未携带新字段时不清空偏好。TCP 诊断保留流量、队列和连接 ID，QUIC 专属丢包/拥塞字段不伪造为 TCP 指标。
 
@@ -150,6 +152,22 @@ sessions use deferred admission after authentication and advertise `tcp_connect`
 on H3/H2. Client `transport.tcp_mode: auto|connect|packet` selects the negotiated
 path, requires support, or forces packet rollback. `dodo/0` stays packet-only.
 Status `transport.tcp_mode` reports the active path when the pump is installed.
+
+With `connect_host_v1` and TCP CONNECT enabled, the client can acknowledge a
+local SYN and send initial DATA before HTTP admission completes. It checks
+the HTTP status before delivering any response bytes. This operates inside
+an authenticated session and does not require TLS early data.
+
+For a known tunnel domain the client can answer DNS locally with a Fake-IP
+and use `POST /dodo/v1/connect-host?host=<name>&port=<port>`. The server
+reserves outbound capacity, resolves the name within three seconds and
+checks every IPv4 candidate against the egress policy. All dial attempts
+share another three seconds. Numeric destinations keep their original IP.
+UDP and ICMP echo use a background A lookup and per-flow translation.
+Unresolved synthetic destinations are dropped locally. Ordinary cached DNS
+answers are fresh for 60 seconds and can be served during background
+refresh until their age reaches 600 seconds. A session or policy change
+cancels the refresh.
 
 ### Datagram transport (P4)
 

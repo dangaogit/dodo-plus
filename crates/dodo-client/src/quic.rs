@@ -107,6 +107,7 @@ pub async fn dial_with_config(
         crate::direct_bind::udp_source(bind, protector.is_some()).as_ref(),
     )
     .context("client UDP bind")?;
+    dodo_transport::tune_udp_socket_buffers(&raw);
     use dodo_core::AsNativeSocket;
     if let Some(p) = protector {
         p.protect(raw.as_native_socket())?;

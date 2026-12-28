@@ -78,11 +78,12 @@ pub struct ServerRuntime {
     pub egress_policy: EgressPolicy,
     pub tcp_connections: Arc<Semaphore>,
     pub outbound_sockets: Arc<Semaphore>,
-    /// Shared weighted memory pool, in KiB: legacy TCP/UDP 1024, CONNECT 64.
+    /// Shared weighted memory pool, in KiB: weighted by socket type.
     pub outbound_memory: Arc<Semaphore>,
     pub dns_pending: Arc<Semaphore>,
     pub tunnel_streams: Arc<Semaphore>,
     pub transport_connections: Arc<Semaphore>,
+    transport_memory: Arc<Semaphore>,
     pub pools: std::sync::Mutex<crate::tcp_pool::Pools>,
     pub logical_sessions: Arc<Semaphore>,
     pub auth_failures: Mutex<LruMap<IpAddr, (u32, Instant)>>,
@@ -137,12 +138,40 @@ impl ServerRuntime {
             )),
             dns_pending: Arc::new(Semaphore::new(limits.max_dns_pending as usize)),
             tunnel_streams: Arc::new(Semaphore::new(limits.max_tunnel_streams as usize)),
+            transport_memory: Arc::new(Semaphore::new(
+                (limits.resources.transport_memory_bytes / 1024).min(Semaphore::MAX_PERMITS as u64)
+                    as usize,
+            )),
             transport_connections: Arc::new(Semaphore::new(
                 limits.max_transport_connections as usize,
             )),
             auth_failures: Mutex::new(LruMap::new(AUTH_FAIL_CACHE_CAPACITY)),
             limits,
         })
+    }
+
+    /// Acquire both resources before starting any handshake. Failed memory
+    /// admission returns the physical slot immediately.
+    pub fn try_transport(
+        &self,
+        mode: dodo_core::profile::TransportMode,
+    ) -> Option<[OwnedSemaphorePermit; 2]> {
+        use dodo_core::profile::TransportMode;
+        let bytes = match mode {
+            TransportMode::TlsTcp => self.limits.transport_reservation_bytes,
+            TransportMode::Quic => self.limits.quic_reservation_bytes,
+        };
+        let physical = self
+            .transport_connections
+            .clone()
+            .try_acquire_owned()
+            .ok()?;
+        let memory = self
+            .transport_memory
+            .clone()
+            .try_acquire_many_owned(bytes.div_ceil(1024) as u32)
+            .ok()?;
+        Some([physical, memory])
     }
 
     pub fn is_auth_rate_limited(&self, ip: IpAddr) -> bool {
@@ -287,6 +316,42 @@ mod tests {
         udp_b.shutdown_and_wait().await;
         assert_eq!(runtime.outbound_sockets.available_permits(), 1);
         assert_eq!(runtime.tcp_connections.available_permits(), 1);
+    }
+
+    #[test]
+    fn mixed_transports_share_memory_and_release_both_permits() {
+        use dodo_core::{capacity::*, profile::TransportMode::*};
+        let local = Resources {
+            memory_bytes: 1024 * MIB,
+            fd_soft: 65536,
+            fd_open: 32,
+        };
+        let runtime = super::ServerRuntime::with_clients(
+            ServerCapacity::default().resolve_for_clients(&local, 8),
+            8,
+        );
+        let mut live = Vec::new();
+        let mut used = 0;
+        for _ in 0..8 {
+            live.push(runtime.try_transport(Quic).unwrap());
+            used += runtime.limits.quic_reservation_bytes;
+        }
+        while let Some(p) = runtime.try_transport(TlsTcp) {
+            live.push(p);
+            used += runtime.limits.transport_reservation_bytes;
+        }
+        let budget = runtime.limits.resources.transport_memory_bytes;
+        assert!(used <= budget && used + runtime.limits.transport_reservation_bytes > budget);
+        assert!(runtime.transport_connections.available_permits() > 0);
+        drop(live);
+        assert_eq!(
+            runtime.transport_memory.available_permits() as u64 * 1024,
+            budget
+        );
+        assert_eq!(
+            runtime.transport_connections.available_permits(),
+            runtime.limits.max_transport_connections as usize
+        );
     }
 
     #[test]

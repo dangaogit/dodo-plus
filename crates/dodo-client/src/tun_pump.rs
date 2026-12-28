@@ -30,6 +30,7 @@ use crate::health::HealthCounters;
 #[cfg(all(test, unix))]
 use crate::packet_queue::PacketSender;
 use crate::packet_queue::{self, Packet};
+use crate::session_slot::{DatagramFlow, FakeUdpMap, is_fake_ip};
 use crate::tun_io::{TunBatch, TunDevice};
 use crate::tunnel::{self, TunnelStreams};
 
@@ -102,6 +103,9 @@ pub struct PumpOpts {
     /// Live QUIC connection for per-flow TUNNEL TCP streams (P1-1).
     pub quic: Option<dodo_transport::Connection>,
     pub tcp_connect: bool,
+    pub connect_host: bool,
+    pub fake_zone: Option<Arc<dodo_dns_stub::Zone>>,
+    pub fake_udp: Option<Arc<FakeUdpMap>>,
     pub sni_peek: bool,
 }
 
@@ -218,6 +222,8 @@ impl PumpSession {
         let conn = opts.quic.clone();
         let gc = flows.clone();
         let datagram_health = opts.health.clone();
+        let fake_udp = opts.fake_udp.clone().filter(|_| opts.connect_host);
+        let replies_map = fake_udp.clone();
         let worker = tokio::spawn(async move {
             let TunnelStreams {
                 send,
@@ -225,6 +231,8 @@ impl PumpSession {
                 recv_buf,
                 capsules: _,
             } = streams;
+            let fake_udp = replies_map;
+            let data_fake_udp = fake_udp.clone();
             let data = async {
                 if let Some((pool, first_slot, slots, receivers)) = data_io {
                     let mut workers = tokio::task::JoinSet::new();
@@ -244,6 +252,7 @@ impl PumpSession {
                                 tun.clone(),
                                 queue.clone(),
                                 traffic.clone(),
+                                data_fake_udp.clone(),
                             ));
                         }
                     } else {
@@ -255,6 +264,7 @@ impl PumpSession {
                                 rx,
                                 traffic.clone(),
                                 capsules,
+                                data_fake_udp.clone(),
                             ));
                         }
                     }
@@ -273,15 +283,17 @@ impl PumpSession {
                     std::future::pending::<()>().await
                 }
             };
+            let dgram_fake_udp = fake_udp.clone();
             let result = tokio::select! {
                 r = main_send_loop_framed(send, main_rx, traffic.up.clone(), capsules, !udp_datagram) => r,
-                r = quic_to_tun_framed(tun.clone(), recv, recv_buf, traffic.down.clone(), capsules) => r,
+                r = quic_to_tun_framed(tun.clone(), recv, recv_buf, traffic.down.clone(), capsules, fake_udp) => r,
                 r = async {
                     if udp_datagram {
                         let conn = conn.as_ref().expect("datagram connection");
                         loop {
                             let packet = conn.recv_datagram().await?;
                             if !matches!(packet.get(9), Some(1 | 17)) { continue; }
+                            let packet = translate_inbound(packet, dgram_fake_udp.as_deref());
                             tun.write_l3(&packet).await?;
                             datagram_health.udp_datagram_rx.fetch_add(1, Ordering::Relaxed);
                             traffic.down.fetch_add(packet.len() as u64, Ordering::Relaxed);
@@ -303,6 +315,9 @@ impl PumpSession {
                 .with_data_senders(data_tx)
                 .with_shared_udp(shared_udp)
                 .with_tcp_connect(opts.tcp_connect)
+                .with_connect_host(opts.connect_host)
+                .with_fake_zone(opts.fake_zone.clone())
+                .with_fake_udp(fake_udp)
                 .with_udp_datagram(udp_datagram)
                 .with_traffic(opts.traffic.clone()),
         );
@@ -448,6 +463,7 @@ async fn shared_udp_lane(
     tun: Arc<TunDevice>,
     queue: Arc<tokio::sync::Mutex<SharedUdpQueue>>,
     traffic: TrafficCounters,
+    fake_udp: Option<Arc<FakeUdpMap>>,
 ) {
     const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
     const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(4);
@@ -457,6 +473,7 @@ async fn shared_udp_lane(
             return;
         };
         let opened = tokio::select! {
+            _ = member.retired() => continue,
             r = member.open_stream(dodo_transport::StreamKind::UdpLane) => r.ok(),
             _ = member.closed() => None,
         };
@@ -481,9 +498,12 @@ async fn shared_udp_lane(
                 }
             };
             tokio::select! {
+                // Shared NAT belongs to the group. Reopen this persistent
+                // lane on the new member so the old HTTP/2 driver can drain.
+                _ = member.retired() => continue,
                 _ = member.closed() => {},
                 r = upload => { if r.is_ok() { return; } },
-                _ = quic_to_tun_framed(tun.clone(), recv, bytes::BytesMut::new(), traffic.down.clone(), true) => {},
+                _ = quic_to_tun_framed(tun.clone(), recv, bytes::BytesMut::new(), traffic.down.clone(), true, fake_udp.clone()) => {},
             }
             tokio::time::sleep(INITIAL_RETRY).await;
         } else {
@@ -502,6 +522,7 @@ async fn data_packet_loop(
     mut rx: mpsc::Receiver<Packet>,
     traffic: TrafficCounters,
     capsules: bool,
+    fake_udp: Option<Arc<FakeUdpMap>>,
 ) {
     // An idle shard needs no stream or server-side NAT. Reopen on the same
     // slot so failure or repair on one member leaves the other NATs intact.
@@ -573,7 +594,7 @@ async fn data_packet_loop(
         tokio::select! {
             _ = member.closed() => {},
             r = upload => { if r.is_ok() { return; } },
-            _ = quic_to_tun_framed(tun.clone(), recv, bytes::BytesMut::new(), traffic.down.clone(), capsules) => {},
+            _ = quic_to_tun_framed(tun.clone(), recv, bytes::BytesMut::new(), traffic.down.clone(), capsules, fake_udp.clone()) => {},
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         if pending.is_none() {
@@ -736,7 +757,8 @@ async fn tun_dispatch_slot(
             }
             let n = packet.len();
             let session = slot.snapshot();
-            if let Some((relay, _)) = &pending {
+            let synthetic = dodo_core::classify::ipv4_l3_dest(packet).is_some_and(is_fake_ip);
+            if !synthetic && let Some((relay, _)) = &pending {
                 if let Ok(p) = dodo_core::view_tcp_v4(packet) {
                     if relay.contains(&dodo_core::tcp_relay::FlowKey {
                         src: p.src,
@@ -749,9 +771,10 @@ async fn tun_dispatch_slot(
                     }
                 }
             }
-            let action = if pending
-                .as_ref()
-                .is_some_and(|(_, enabled)| enabled.load(Ordering::Relaxed))
+            let action = if !synthetic
+                && pending
+                    .as_ref()
+                    .is_some_and(|(_, enabled)| enabled.load(Ordering::Relaxed))
                 && delivery.should_peek_sni(packet)
             {
                 L3Action::TcpPending
@@ -767,6 +790,19 @@ async fn tun_dispatch_slot(
                     }),
                 )
             };
+            // OS DNS caches may outlive a mode switch, reconnect or downgrade.
+            // Synthetic addresses never enter DIRECT, SNI probing or legacy IP forwarding.
+            if synthetic
+                && (!matches!(action, L3Action::Tunnel)
+                    || !session
+                        .as_ref()
+                        .is_some_and(|s| s.connect_host && s.tcp_connect && s.fake_zone.is_some()))
+            {
+                if let Some(rst) = delivery::rst_tcp(packet) {
+                    let _ = direct_tx.try_send(rst);
+                }
+                continue;
+            }
             match action {
                 L3Action::TcpPending => {
                     if let Some((relay, _)) = &pending {
@@ -831,6 +867,9 @@ async fn tun_dispatch_slot(
                         } else if let Some(rst) = flow_mux::reset_for(packet) {
                             let _ = direct_tx.try_send(rst);
                         }
+                        continue;
+                    }
+                    if !translate_outbound(packet, synthetic, session.fake_udp.as_deref()) {
                         continue;
                     }
                     if session.udp_datagram && matches!(packet.get(9), Some(1 | 17)) {
@@ -903,11 +942,139 @@ async fn write_direct_replies(
     tun: Arc<TunDevice>,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> anyhow::Result<()> {
+    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(crate::tun_io::TUN_BATCH_PACKETS);
     loop {
-        let Some(pkt) = rx.recv().await else {
+        let Some(first) = rx.recv().await else {
             return Ok(());
         };
-        tun.write_l3(&pkt).await?;
+        batch.clear();
+        batch.push(first);
+        while batch.len() < crate::tun_io::TUN_BATCH_PACKETS {
+            match rx.try_recv() {
+                Ok(pkt) => batch.push(pkt),
+                Err(_) => break,
+            }
+        }
+        tun.write_l3_batch(&batch).await?;
+    }
+}
+
+fn datagram_flow(packet: &[u8], reply: bool) -> Option<DatagramFlow> {
+    let protocol = *packet.get(9)?;
+    if protocol == 17 {
+        let p = dodo_core::view_udp_v4(packet).ok()?;
+        let (local, remote, local_port, remote_port) = if reply {
+            (p.dst, p.src, p.dst_port, p.src_port)
+        } else {
+            (p.src, p.dst, p.src_port, p.dst_port)
+        };
+        return Some(DatagramFlow {
+            local,
+            remote,
+            local_port,
+            remote_port,
+            protocol,
+        });
+    }
+    if protocol != 1 {
+        return None;
+    }
+    let p = dodo_core::ipv4_icmp::parse_icmp_echo_v4(packet).ok()?;
+    if p.icmp_type != if reply { 0 } else { 8 } {
+        return None;
+    }
+    let (local, remote) = if reply {
+        (p.dst, p.src)
+    } else {
+        (p.src, p.dst)
+    };
+    Some(DatagramFlow {
+        local,
+        remote,
+        local_port: p.identifier,
+        remote_port: 0,
+        protocol,
+    })
+}
+
+// RFC 1624, applied to the changed IP address and (only on collision)
+// the local UDP port or ICMP echo identifier. Never enable a disabled UDP checksum.
+fn update_checksum(checksum: u16, old: u16, new: u16) -> u16 {
+    let mut sum = u32::from(!checksum) + u32::from(!old) + u32::from(new);
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn rewrite_datagram(packet: &mut [u8], flow: DatagramFlow, reply: bool) {
+    // datagram_flow has already validated the IP and transport header lengths.
+    let ihl = usize::from(packet[0] & 0xf) * 4;
+    let udp = flow.protocol == 17;
+    let address = if reply { 12 } else { 16 };
+    let port = ihl
+        + if !udp {
+            4
+        } else if reply {
+            2
+        } else {
+            0
+        };
+    let checksum = ihl + if udp { 6 } else { 2 };
+    let read = |at: usize| u16::from_be_bytes([packet[at], packet[at + 1]]);
+    let mut ip_sum = read(10);
+    let mut sum = read(checksum);
+    let enabled = !udp || sum != 0;
+    let old_port = read(port);
+    let old_addr = [read(address), read(address + 2)];
+    let octets = flow.remote.octets();
+    for (old, bytes) in old_addr.into_iter().zip(octets.chunks_exact(2)) {
+        let new = u16::from_be_bytes([bytes[0], bytes[1]]);
+        ip_sum = update_checksum(ip_sum, old, new);
+        if udp {
+            sum = update_checksum(sum, old, new);
+        }
+    }
+    packet[address..address + 4].copy_from_slice(&octets);
+    packet[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    packet[port..port + 2].copy_from_slice(&flow.local_port.to_be_bytes());
+    if enabled {
+        sum = update_checksum(sum, old_port, flow.local_port);
+        if udp && sum == 0 {
+            sum = 0xffff;
+        }
+        packet[checksum..checksum + 2].copy_from_slice(&sum.to_be_bytes());
+    }
+}
+
+fn translate_outbound(packet: &mut [u8], synthetic: bool, map: Option<&FakeUdpMap>) -> bool {
+    let Some(map) = map else {
+        return !synthetic;
+    };
+    let Some(flow) = datagram_flow(packet, false) else {
+        return !synthetic;
+    };
+    let Some(wire) = map.outbound(flow) else {
+        return false;
+    };
+    if wire != flow {
+        rewrite_datagram(packet, wire, false);
+    }
+    true
+}
+
+fn translate_inbound(packet: bytes::Bytes, map: Option<&FakeUdpMap>) -> bytes::Bytes {
+    if let Some(map) = map
+        && let Some(wire) = datagram_flow(&packet, true)
+        && let Some(flow) = map.inbound(wire)
+        && flow != wire
+    {
+        // Reuse uniquely owned datagrams. Framed replies can share storage.
+        let mut packet = bytes::BytesMut::from(packet);
+        rewrite_datagram(&mut packet, flow, true);
+        packet.freeze()
+    } else {
+        packet
     }
 }
 
@@ -917,6 +1084,7 @@ async fn quic_to_tun_framed(
     mut recv_buf: bytes::BytesMut,
     bytes_down: Arc<AtomicU64>,
     capsules: bool,
+    fake_udp: Option<Arc<FakeUdpMap>>,
 ) -> anyhow::Result<()> {
     loop {
         let (ty, body) = tunnel::read_one_frame_framed(&mut recv, &mut recv_buf, capsules).await?;
@@ -924,6 +1092,7 @@ async fn quic_to_tun_framed(
             warn!(frame_type = ty, "tun pump: ignore non-IP frame");
             continue;
         }
+        let body = translate_inbound(body, fake_udp.as_deref());
         tun.write_l3(&body).await?;
         bytes_down.fetch_add(body.len() as u64, Ordering::Relaxed);
     }
@@ -936,6 +1105,119 @@ mod proxy_tests {
     use crate::tun_io::prefix_af_header;
     use dodo_transport::{Connection, Limits, StreamKind};
     use std::time::Duration;
+
+    #[test]
+    fn fake_ip_replies_preserve_domain_and_numeric_flows_sharing_a_udp_socket() {
+        let map = FakeUdpMap::default();
+        let a = "198.18.0.2".parse().unwrap();
+        let b = "198.18.0.3".parse().unwrap();
+        let real = "203.0.113.55".parse().unwrap();
+        let local = "10.8.0.2".parse().unwrap();
+        let mut replies = vec![];
+        for (ip, port) in [(a, 40001), (b, 40001), (real, 40001), (a, 40002)] {
+            let request = UdpV4Packet {
+                src: local,
+                dst: ip,
+                src_port: port,
+                dst_port: 443,
+                payload: vec![7; 32],
+            };
+            let mut packet = build_udp_v4(&request).unwrap();
+            if is_fake_ip(ip) {
+                assert!(!translate_outbound(&mut packet, true, None));
+                map.insert(ip, real);
+            }
+            assert!(translate_outbound(&mut packet, is_fake_ip(ip), Some(&map)));
+            let wire = parse_udp_v4(&packet).unwrap();
+            assert_eq!(wire.dst, real);
+            assert_eq!(packet, build_udp_v4(&wire).unwrap(), "outgoing checksums");
+            let reply = UdpV4Packet {
+                src: real,
+                dst: local,
+                src_port: 443,
+                dst_port: wire.src_port,
+                payload: vec![8; 31],
+            };
+            replies.push((reply, ip, port));
+        }
+        for (reply, ip, port) in replies {
+            let packet = build_udp_v4(&reply).unwrap();
+            let restored = translate_inbound(packet.into(), Some(&map));
+            let expected = build_udp_v4(&UdpV4Packet {
+                src: ip,
+                dst_port: port,
+                ..reply
+            })
+            .unwrap();
+            assert_eq!(restored, expected, "source, destination port and checksums");
+        }
+    }
+
+    #[test]
+    fn fake_ip_echo_identifier_collisions_round_trip() {
+        use dodo_core::ipv4_icmp::{
+            IcmpEchoV4Packet, build_icmp_echo_v4, echo_reply_v4, parse_icmp_echo_v4,
+        };
+        let map = FakeUdpMap::default();
+        let real = Ipv4Addr::new(203, 0, 113, 55);
+        let mut replies = Vec::new();
+        for fake in [Ipv4Addr::new(198, 18, 0, 2), Ipv4Addr::new(198, 18, 0, 3)] {
+            map.insert(fake, real);
+            let mut req = build_icmp_echo_v4(&IcmpEchoV4Packet {
+                src: Ipv4Addr::new(10, 8, 0, 2),
+                dst: fake,
+                icmp_type: 8,
+                code: 0,
+                identifier: 123,
+                sequence: 4,
+                payload: vec![7; 9],
+            })
+            .unwrap();
+            assert!(translate_outbound(&mut req, true, Some(&map)));
+            assert_eq!(parse_icmp_echo_v4(&req).unwrap().dst, real);
+            replies.push((fake, echo_reply_v4(&req).unwrap().unwrap()));
+        }
+        for (fake, reply) in replies {
+            let restored = translate_inbound(reply.into(), Some(&map));
+            let pkt = parse_icmp_echo_v4(&restored).unwrap();
+            assert_eq!((pkt.src, pkt.identifier), (fake, 123));
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_ip_is_not_forwarded_to_a_legacy_tunnel() {
+        let (tun, peer) = tun_pair();
+        let cfg = dodo_core::Config::example();
+        let engine = dodo_core::RuleEngine::from_config(&cfg).unwrap();
+        let delivery = DeliveryHandle::from_parts(cfg, engine, None);
+        delivery.set_mode(dodo_core::Mode::Global);
+        let health = HealthCounters::default();
+        let (tx, mut forwarded) = packet_queue::channel(4, health.main_budget.clone(), "test");
+        let (direct, _rx) = mpsc::channel(4);
+        let pump = tokio::spawn(tun_dispatch_loop(
+            tun, tx, delivery, None, None, direct, None, health, None,
+        ));
+        for dst in ["198.18.0.2", "198.19.0.1", "203.0.113.55"] {
+            let packet = build_udp_v4(&UdpV4Packet {
+                src: "10.8.0.2".parse().unwrap(),
+                dst: dst.parse().unwrap(),
+                src_port: 40001,
+                dst_port: 443,
+                payload: vec![7],
+            })
+            .unwrap();
+            send_tun(&peer, &packet).await;
+        }
+        let pkt = tokio::time::timeout(Duration::from_secs(2), forwarded.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parse_udp_v4(&pkt.bytes).unwrap().dst,
+            Ipv4Addr::new(203, 0, 113, 55)
+        );
+        pump.abort();
+    }
 
     async fn h2_pair() -> (Connection, Connection) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -997,24 +1279,27 @@ mod proxy_tests {
                     ifindex: None,
                     quic: Some(conn.clone()),
                     tcp_connect: true,
+                    connect_host: false,
+                    fake_zone: None,
+                    fake_udp: None,
                     sni_peek: false,
                 },
             )
             .unwrap();
-            let connect = StreamKind::Connect("198.18.0.1:443".parse().unwrap());
-            let active_tcp = tokio::try_join!(conn.open_stream(connect), async {
-                let request = preferred_server.accept_pending(connect).await?;
+            let connect = StreamKind::Connect("203.0.113.1:443".parse().unwrap());
+            let active_tcp = tokio::try_join!(conn.open_stream(connect.clone()), async {
+                let request = preferred_server.accept_pending(connect.clone()).await?;
                 assert_eq!(request.kind(), connect);
                 request.respond(200, None).await
             })
             .unwrap();
 
             for (src_port, dst, dst_port) in [
-                (30000, "198.18.0.1", 5202),
-                (30001, "198.18.0.1", 5202),
-                (30000, "198.18.0.2", 5202),
-                (30000, "198.18.0.1", 5203),
-                (30000, "198.18.0.2", 53),
+                (30000, "203.0.113.1", 5202),
+                (30001, "203.0.113.1", 5202),
+                (30000, "203.0.113.2", 5202),
+                (30000, "203.0.113.1", 5203),
+                (30000, "203.0.113.2", 53),
             ] {
                 send_tun(
                     &peer,
@@ -1089,7 +1374,7 @@ mod proxy_tests {
             let packets = [30000, 30001].map(|src_port| {
                 build_udp_v4(&UdpV4Packet {
                     src: "10.8.0.2".parse().unwrap(),
-                    dst: "198.18.0.1".parse().unwrap(),
+                    dst: "203.0.113.1".parse().unwrap(),
                     src_port,
                     dst_port: 5202,
                     payload: vec![7; 64],
@@ -1110,6 +1395,7 @@ mod proxy_tests {
                     tun.clone(),
                     queue.clone(),
                     Default::default(),
+                    None,
                 ));
             }
 
@@ -1131,6 +1417,17 @@ mod proxy_tests {
                 assert_eq!(body.as_ref(), packet.as_slice());
             }
             assert_eq!(budget.available_permits(), 1024);
+            // Rotation must also wake a lane stalled on response headers
+            // and a lane waiting for more datagrams on an open stream.
+            let ((next_a, next_server_a), (next_b, next_server_b)) =
+                tokio::join!(h2_pair(), h2_pair());
+            pool.rotate_member(0, next_a);
+            pool.rotate_member(1, next_b);
+            let (_lane_a, _lane_b) = tokio::try_join!(
+                next_server_a.accept_stream(StreamKind::UdpLane),
+                next_server_b.accept_stream(StreamKind::UdpLane),
+            )
+            .unwrap();
             drop(held);
             workers.shutdown().await;
         })
@@ -1149,7 +1446,7 @@ mod proxy_tests {
         };
         let packet = build_udp_v4(&UdpV4Packet {
             src: "10.8.0.2".parse().unwrap(),
-            dst: "198.18.0.1".parse().unwrap(),
+            dst: "203.0.113.1".parse().unwrap(),
             src_port: 30000,
             dst_port: 5202,
             payload: vec![7; 64],
@@ -1168,7 +1465,7 @@ mod proxy_tests {
         };
         tokio::select! {
             r = tokio::time::timeout(Duration::from_secs(2), receive) => r.unwrap(),
-            _ = data_packet_loop(pool, None, tun, rx, Default::default(), false) => {
+            _ = data_packet_loop(pool, None, tun, rx, Default::default(), false, None) => {
                 panic!("legacy packet worker exited without choosing a healthy member");
             }
         }
@@ -1184,7 +1481,7 @@ mod proxy_tests {
         };
         let packet = build_udp_v4(&UdpV4Packet {
             src: "10.8.0.2".parse().unwrap(),
-            dst: "198.18.0.1".parse().unwrap(),
+            dst: "203.0.113.1".parse().unwrap(),
             src_port: 30000,
             dst_port: 5202,
             payload: vec![7; 64],
@@ -1195,7 +1492,15 @@ mod proxy_tests {
         assert_eq!(tx.try_send(&packet), packet_queue::SendOutcome::Queued);
 
         let (tun, _peer) = tun_pair();
-        let worker = data_packet_loop(pool.clone(), Some(0), tun, rx, Default::default(), true);
+        let worker = data_packet_loop(
+            pool.clone(),
+            Some(0),
+            tun,
+            rx,
+            Default::default(),
+            true,
+            None,
+        );
         tokio::pin!(worker);
         tokio::time::pause();
         for _ in 0..2 {
@@ -1242,6 +1547,7 @@ mod proxy_tests {
                         p = tunnel::read_one_frame_framed(&mut recv, &mut buffered, true) => (p.unwrap().1, false),
                     };
                     let p = dodo_core::parse_udp_v4(&packet).unwrap();
+                    assert_eq!(p.dst, Ipv4Addr::new(203,0,113,55));
                     let reply = dodo_core::build_udp_v4(&dodo_core::UdpV4Packet { src: p.dst, dst: p.src, src_port: p.dst_port, dst_port: p.src_port, payload: p.payload }).unwrap();
                     if datagram { server.send_datagram(reply.into()).unwrap(); }
                     else { tunnel::send_ip_frame_framed(&mut send, &reply, true, false).await.unwrap(); }
@@ -1256,14 +1562,18 @@ mod proxy_tests {
             let delivery = DeliveryHandle::from_parts(cfg.clone(), dodo_core::RuleEngine::from_config(&cfg).unwrap(), None);
             delivery.set_mode(dodo_core::Mode::Global);
             let health = HealthCounters::default();
+            let zone = Arc::new(dodo_dns_stub::Zone::with_fake_ip_base("198.18.0.0".parse().unwrap()));
+            let fake = zone.lookup_a("a.example").unwrap();
+            let map = Arc::new(FakeUdpMap::default());
+            map.insert(fake, Ipv4Addr::new(203,0,113,55));
             let (pump, _session) = spawn_capture(raw_tun.into(), streams, PumpOpts {
                 tun_framing: Default::default(), socket_protector: None, virtual_dns: None,
                 traffic: Default::default(), health: health.clone(), delivery, ifindex: None,
-                quic: Some(client), tcp_connect: true, sni_peek: false,
+                quic: Some(client), tcp_connect: true, connect_host: true, fake_zone: Some(zone), fake_udp: Some(map), sni_peek: false,
             }).unwrap();
             for (size, fragmented) in [(32, false), (1800, false), (1800, true)] {
                 let packet = dodo_core::build_udp_v4(&dodo_core::UdpV4Packet {
-                    src: "10.8.0.2".parse().unwrap(), dst: "198.18.0.1".parse().unwrap(), src_port: 40001, dst_port: 5202, payload: vec![7; size],
+                    src: "10.8.0.2".parse().unwrap(), dst: fake, src_port: 40001, dst_port: 5202, payload: vec![7; size],
                 }).unwrap();
                 if fragmented {
                     // Last fragment first: no transport header may be parsed yet.
@@ -1282,10 +1592,11 @@ mod proxy_tests {
                 let mut reply = [0; 8192];
                 let n = peer.recv(&mut reply).await.unwrap();
                 let response = dodo_core::parse_udp_v4(&reply[4..n]).unwrap();
+                assert_eq!(response.src, fake);
                 assert_eq!(response.payload, vec![7; size]);
             }
             let mut df = dodo_core::build_udp_v4(&dodo_core::UdpV4Packet {
-                src: "10.8.0.2".parse().unwrap(), dst: "198.18.0.1".parse().unwrap(), src_port: 40002, dst_port: 5202, payload: vec![9;1800],
+                src: "10.8.0.2".parse().unwrap(), dst: fake, src_port: 40002, dst_port: 5202, payload: vec![9;1800],
             }).unwrap();
             df[6] = 0x40;
             send_tun(&peer, &df).await;
@@ -1390,6 +1701,9 @@ mod proxy_tests {
                     ifindex: None,
                     quic: Some(client),
                     tcp_connect: true,
+                    connect_host: false,
+                    fake_zone: None,
+                    fake_udp: None,
                     sni_peek,
                 },
             )
@@ -1511,6 +1825,9 @@ mod proxy_tests {
             ifindex: Some(crate::direct_udp::tests::loopback_index()),
             quic: Some(conn1.clone()),
             tcp_connect: false,
+            connect_host: false,
+            fake_zone: None,
+            fake_udp: None,
             sni_peek: false,
         };
         let (send, recv) = conn1.open_bi().await.unwrap();

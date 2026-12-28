@@ -204,13 +204,11 @@ fn request_kind(request: &http::Request<()>) -> Option<StreamKind> {
             .and_then(|h| h.to_str().ok())
             == Some("reason-v1")
     {
-        return request
-            .uri()
-            .query()?
-            .strip_prefix("dst=")?
-            .parse::<SocketAddrV4>()
-            .ok()
-            .map(StreamKind::Connect);
+        let query = request.uri().query()?;
+        if let Some(dst) = query.strip_prefix("dst=") {
+            return dst.parse::<SocketAddrV4>().ok().map(StreamKind::Connect);
+        }
+        return parse_connect_host_query(query).map(StreamKind::ConnectHost);
     }
     StreamKind::from_request(request).filter(|kind| *kind != StreamKind::UdpLane)
 }
@@ -530,14 +528,18 @@ impl H3Session {
             }
         }
     }
-    pub(crate) async fn open(&self, kind: StreamKind) -> Result<(SendStream, RecvStream)> {
+    pub(crate) async fn open(
+        &self,
+        kind: StreamKind,
+        pipelined: bool,
+    ) -> Result<(SendStream, RecvStream)> {
         let sender = self
             .sender
             .as_ref()
             .context("server cannot initiate H3 request")?;
         // h3 0.0.8 Pseudo::request inserts :scheme/:path even for CONNECT.
         // Use the explicitly supported P9 fallback until that upstream bug is fixed.
-        let mut request = match kind {
+        let mut request = match &kind {
             StreamKind::Connect(dst) => http::Request::builder()
                 .method("POST")
                 .uri(format!("https://{}/dodo/v1/tcp?dst={dst}", self.authority))
@@ -556,10 +558,19 @@ impl H3Session {
         let stream = sender.send_request(request).await?;
         let id = stream.id().into_inner();
         let (mut send, mut recv) = stream.split();
+        if pipelined {
+            return Ok((
+                SendStream::H3(H3Send(SendInner::Client(send), None)),
+                RecvStream::H3 {
+                    stream: H3Recv::new_pending_response(RecvInner::Client(recv), kind),
+                    pending: Bytes::new(),
+                },
+            ));
+        }
         let response = recv.recv_response().await?;
         if response.status() != http::StatusCode::OK {
             send.stop_stream(Code::H3_REQUEST_CANCELLED);
-            return Err(response_error(kind, &response));
+            return Err(response_error(&kind, &response));
         }
         let (send_guard, recv_guard) = if kind == StreamKind::IpCapsule {
             ensure!(
@@ -583,6 +594,7 @@ impl H3Session {
             },
         ))
     }
+
     pub(crate) async fn accept_pending(&self, expected: StreamKind) -> Result<PendingStream> {
         let mut incoming = self.incoming.lock().await;
         loop {
@@ -591,7 +603,7 @@ impl H3Session {
                 reason = self.quic.closed() => bail!(reason),
             };
             let kind = request_kind(&request).context("invalid request")?;
-            if !kind.allowed_at(expected) {
+            if !kind.allowed_at(&expected) {
                 if !self.authenticated.load(Ordering::Acquire)
                     && self.preauth_unmatched.fetch_add(1, Ordering::Relaxed)
                         >= super::MAX_PREAUTH_UNMATCHED_REQUESTS
@@ -611,12 +623,13 @@ impl H3Session {
                 .await;
                 continue;
             }
+            let is_ip_capsule = kind == StreamKind::IpCapsule;
             return Ok(PendingStream {
                 kind,
                 inner: PendingInner::H3(PendingH3 {
                     stream,
-                    datagrams: (kind == StreamKind::IpCapsule).then(|| self.datagrams.clone()),
-                    offered_protection: kind == StreamKind::IpCapsule
+                    datagrams: is_ip_capsule.then(|| self.datagrams.clone()),
+                    offered_protection: is_ip_capsule
                         && opted_into_udp_protection(request.headers()),
                 }),
             });
@@ -741,6 +754,7 @@ impl H3Send {
 
 pub struct H3Recv {
     inner: RecvInner,
+    pending_response: Option<StreamKind>,
     ended: bool,
     error: Option<anyhow::Error>,
     datagram_guard: Option<Direction>,
@@ -765,9 +779,19 @@ impl H3Recv {
     fn new(inner: RecvInner, datagram_guard: Option<Direction>) -> Self {
         Self {
             inner,
+            pending_response: None,
             ended: false,
             error: None,
             datagram_guard,
+        }
+    }
+    fn new_pending_response(inner: RecvInner, kind: StreamKind) -> Self {
+        Self {
+            inner,
+            pending_response: Some(kind),
+            ended: false,
+            error: None,
+            datagram_guard: None,
         }
     }
     fn poll_data(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<Option<Bytes>>> {
@@ -788,6 +812,16 @@ impl H3Recv {
         out: &mut [u8],
         pending: &mut Bytes,
     ) -> Result<Option<usize>> {
+        // A cancelled first read must leave the response check pending.
+        if let Some(kind) = self.pending_response.as_ref()
+            && let RecvInner::Client(ref mut s) = self.inner
+        {
+            let response = s.recv_response().await?;
+            if response.status() != http::StatusCode::OK {
+                return Err(response_error(kind, &response));
+            }
+            self.pending_response = None;
+        }
         std::future::poll_fn(|cx| {
             if let Some(error) = self.error.take() {
                 return Poll::Ready(Err(error));

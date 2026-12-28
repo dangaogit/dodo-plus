@@ -1,19 +1,61 @@
 //! Authenticated members share their owner's lifetime and admission budget.
 use anyhow::{Context, Result, ensure};
-use dodo_transport::Connection;
+use dodo_transport::{Connection, H2Session};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
 
 use crate::{capacity::ServerRuntime, udp_pool::GroupUdp};
 
+// Each session task owns its physical connection. Pool bookkeeping must not
+// retain the socket permit once that task and its H2 driver have gone away.
+#[derive(Clone, Default)]
+struct Member {
+    current: Weak<H2Session>,
+    draining: Weak<H2Session>,
+}
+
+impl Member {
+    fn live(reference: &Weak<H2Session>) -> Option<Connection> {
+        reference
+            .upgrade()
+            .map(Connection::H2)
+            .filter(|c| c.close_reason().is_none())
+    }
+
+    fn attach(&mut self, connection: &Connection) -> Result<()> {
+        let Connection::H2(next) = connection else {
+            anyhow::bail!("pool member requires H2");
+        };
+        if Self::live(&self.current).is_some() {
+            // Bound parallel drains without cutting off a long download. A
+            // rejected new ATTACH leaves both existing connections intact.
+            ensure!(
+                Self::live(&self.draining).is_none(),
+                "member still draining"
+            );
+            self.draining = self.current.clone();
+        }
+        self.current = Arc::downgrade(next);
+        Ok(())
+    }
+
+    fn close(&self) {
+        for reference in [&self.current, &self.draining] {
+            if let Some(conn) = Self::live(reference) {
+                conn.close(0u32.into(), b"owner session closed");
+            }
+        }
+    }
+}
+
 pub struct Group {
     pub owner: Connection,
     pub streams: Arc<Semaphore>,
-    members: Mutex<Vec<Option<Connection>>>,
+    members: Mutex<Vec<Member>>,
     udp_enabled: bool,
     udp: Mutex<Option<Arc<GroupUdp>>>,
 }
@@ -44,8 +86,8 @@ impl Group {
         if let Some(udp) = self.udp.lock().unwrap().take() {
             udp.close();
         }
-        for member in self.members.lock().unwrap().iter().flatten() {
-            member.close(0u32.into(), b"owner session closed");
+        for member in self.members.lock().unwrap().iter() {
+            member.close();
         }
     }
 }
@@ -89,7 +131,7 @@ impl Pools {
         let group = Arc::new(Group {
             owner: owner.clone(),
             streams: Arc::new(Semaphore::new(streams)),
-            members: Mutex::new(vec![None; count]),
+            members: Mutex::new(vec![Member::default(); count]),
             udp_enabled,
             udp: Mutex::new(None),
         });
@@ -123,21 +165,32 @@ impl Pools {
             self.groups.contains_key(&ticket.group.owner.stable_id()),
             "pool ended"
         );
-        ticket.group.members.lock().unwrap()[ticket.slot] = Some(conn);
+        ticket.group.members.lock().unwrap()[ticket.slot].attach(&conn)?;
         Ok(ticket.group)
     }
     pub fn group(&self, id: usize) -> Option<Arc<Group>> {
         self.groups.get(&id).cloned()
     }
     pub fn replace_ticket(&mut self, id: usize, slot: usize) -> Result<String> {
+        self.issue_ticket(id, slot, true)
+    }
+
+    /// A ticket alone must not change live membership. The client keeps
+    /// using its old connection until the new ATTACH response arrives.
+    pub fn rotate_ticket(&mut self, id: usize, slot: usize) -> Result<String> {
+        self.issue_ticket(id, slot, false)
+    }
+
+    fn issue_ticket(&mut self, id: usize, slot: usize, replace: bool) -> Result<String> {
         let group = self.groups.get(&id).context("unknown pool")?.clone();
         ensure!(group.owner.close_reason().is_none(), "pool ended");
-        let members = group.members.lock().unwrap();
-        ensure!(slot < members.len(), "invalid member slot");
-        if let Some(old) = &members[slot] {
-            old.close(0u32.into(), b"member replaced");
+        {
+            let members = group.members.lock().unwrap();
+            let member = members.get(slot).context("invalid member slot")?;
+            if replace && let Some(old) = Member::live(&member.current) {
+                old.close(0u32.into(), b"member replaced");
+            }
         }
-        drop(members);
         self.tickets
             .retain(|_, t| !(t.group.owner.stable_id() == id && t.slot == slot));
         let token = uuid::Uuid::new_v4().to_string();
@@ -229,5 +282,123 @@ mod tests {
         assert!(pools.attach(&replacement, member).is_err());
         pools.remove(owner.stable_id());
         assert!(pools.tickets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_rotation_does_not_close_or_displace_the_old_member() {
+        let (_client, owner) = pair().await;
+        let (_peer, old) = pair().await;
+        let (_other_peer, candidate) = pair().await;
+        let mut pools = Pools::default();
+        let tickets = pools.create(owner.clone(), 1, 1, 4).unwrap();
+        let group = pools.attach(&tickets[0], old.clone()).unwrap();
+
+        tokio::time::pause();
+        let ticket = pools.rotate_ticket(owner.stable_id(), 0).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::task::yield_now().await;
+        pools.tickets.get_mut(&ticket).unwrap().expires = Instant::now();
+        assert!(pools.attach(&ticket, candidate).is_err());
+        assert!(old.close_reason().is_none());
+        let current = Member::live(&group.members.lock().unwrap()[0].current).unwrap();
+        assert_eq!(current.stable_id(), old.stable_id());
+    }
+
+    #[tokio::test]
+    async fn draining_releases_the_transport_slot_before_owner_shutdown() {
+        let (client, owner) = pair().await;
+        let (old_client, old) = pair().await;
+        let (new_client, new) = pair().await;
+        let permits = Arc::new(Semaphore::new(1));
+        old.retain_resource_permit(permits.clone().try_acquire_owned().unwrap())
+            .unwrap();
+        let mut pools = Pools::default();
+        let tickets = pools.create(owner.clone(), 1, 1, 4).unwrap();
+        pools.attach(&tickets[0], old.clone()).unwrap();
+        let pooled = Connection::pooled(client, vec![old_client]).unwrap();
+        let Connection::Pool(pool) = &pooled else {
+            unreachable!()
+        };
+        let ((mut cs, mut cr), (mut ss, mut sr)) =
+            tokio::try_join!(pooled.open_bi(), old.accept_bi()).unwrap();
+
+        let rotate = pools.rotate_ticket(owner.stable_id(), 0).unwrap();
+        pools.attach(&rotate, new.clone()).unwrap();
+        pool.rotate_member(0, new_client);
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(121)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert!(old.close_reason().is_none());
+        assert_eq!(permits.available_permits(), 0);
+        cs.write_all(b"still-alive").await.unwrap();
+        cs.finish().unwrap();
+        assert_eq!(sr.read_to_end(64).await.unwrap(), b"still-alive");
+        ss.write_all(b"done").await.unwrap();
+        ss.finish().unwrap();
+        assert_eq!(cr.read_to_end(64).await.unwrap(), b"done");
+        drop((cs, cr, ss, sr));
+        tokio::time::timeout(Duration::from_secs(2), old.closed())
+            .await
+            .unwrap();
+        drop(old);
+        let _released = tokio::time::timeout(Duration::from_secs(2), permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(owner.close_reason().is_none() && new.close_reason().is_none());
+    }
+
+    #[tokio::test]
+    async fn rotate_ticket_keeps_inflight_stream_alive_across_member_swap() {
+        let (_client, owner) = pair().await;
+        let (old_client, old_server) = pair().await;
+        let (new_client, new_server) = pair().await;
+        let mut pools = Pools::default();
+        let tickets = pools.create(owner.clone(), 1, 1, 4).unwrap();
+        pools.attach(&tickets[0], old_server.clone()).unwrap();
+
+        // Open an active stream on the old member before rotating.
+        let ((mut cs, mut cr), (mut ss, mut sr)) = tokio::try_join!(
+            old_client.open_stream(dodo_transport::StreamKind::Ip),
+            old_server.accept_stream(dodo_transport::StreamKind::Ip),
+        )
+        .unwrap();
+
+        // Rotate slot 0: old_server must remain open while new_server attaches.
+        let rotate_ticket = pools.rotate_ticket(owner.stable_id(), 0).unwrap();
+        assert!(old_server.close_reason().is_none());
+        pools.attach(&rotate_ticket, new_server.clone()).unwrap();
+        assert!(old_server.close_reason().is_none());
+        // A second rotation must not evict an active drain.
+        let (_other_client, other) = pair().await;
+        let again = pools.rotate_ticket(owner.stable_id(), 0).unwrap();
+        assert!(pools.attach(&again, other).is_err());
+        assert!(old_server.close_reason().is_none() && new_server.close_reason().is_none());
+
+        // In-flight stream on old member completes cleanly.
+        cs.write_all(b"still-alive").await.unwrap();
+        cs.finish().unwrap();
+        assert_eq!(sr.read_to_end(64).await.unwrap(), b"still-alive");
+        ss.write_all(b"ok").await.unwrap();
+        ss.finish().unwrap();
+        assert_eq!(cr.read_to_end(64).await.unwrap(), b"ok");
+
+        // New member accepts new streams immediately.
+        let ((mut ncs, _), (_, mut nsr)) = tokio::try_join!(
+            new_client.open_stream(dodo_transport::StreamKind::Ip),
+            new_server.accept_stream(dodo_transport::StreamKind::Ip),
+        )
+        .unwrap();
+        ncs.write_all(b"fresh").await.unwrap();
+        ncs.finish().unwrap();
+        assert_eq!(nsr.read_to_end(64).await.unwrap(), b"fresh");
+
+        // Closing pool owner closes both active and draining members.
+        pools.remove(owner.stable_id());
+        assert!(old_server.close_reason().is_some());
+        assert!(new_server.close_reason().is_some());
     }
 }

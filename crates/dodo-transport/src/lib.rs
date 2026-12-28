@@ -1,6 +1,8 @@
 //! Bounded QUIC and HTTP/2 over TLS sessions. Sessions own their drivers and allow bounded shutdown flushing.
 #[cfg(target_os = "linux")]
 mod h2_tcp;
+mod h2_writer;
+use h2_writer::{Data as H2Data, H2Writer};
 mod h3;
 mod protected_datagram;
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +21,32 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc, watch};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectHost {
+    pub host: String,
+    pub port: u16,
+}
+
+impl ConnectHost {
+    pub fn new(host: impl Into<String>, port: u16) -> Result<Self> {
+        let host = host.into().trim_end_matches('.').to_ascii_lowercase();
+        ensure!(
+            is_valid_connect_host(&host) && port != 0,
+            "invalid connect-host target"
+        );
+        Ok(Self { host, port })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamKind {
     Ping,
     Auth,
@@ -29,15 +56,81 @@ pub enum StreamKind {
     IpCapsule,
     UdpLane,
     Connect(SocketAddrV4),
+    ConnectHost(ConnectHost),
+}
+
+/// Best-effort UDP socket receive/send buffer expansion for QUIC/H3.
+/// Never call on TCP sockets — setting SO_RCVBUF/SO_SNDBUF on Linux disables
+/// kernel TCP window autotuning.
+pub fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
+    let sock_ref = socket2::SockRef::from(sock);
+    for &size in &[
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+    ] {
+        if sock_ref.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for &size in &[
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+    ] {
+        if sock_ref.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
 }
 
 /// Session peers advertising this feature accept a fresh, empty Ping request
 /// after authentication. Its HTTP response proves both directions still work.
 pub const PATH_PROBE_FEATURE: &str = "path_probe_v1";
 pub const CLOUD_RULES_FEATURE: &str = "cloud_rules_v1";
+pub const CONNECT_HOST_FEATURE: &str = "connect_host_v1";
+pub const POOL_ROTATE_FEATURE: &str = "pool_rotate_v1";
+
+pub(crate) fn is_valid_connect_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+}
+
+pub(crate) fn parse_connect_host_query(query: &str) -> Option<ConnectHost> {
+    let mut host = None;
+    let mut port = None;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        match k {
+            "host" if host.is_none() && is_valid_connect_host(v) => {
+                host = Some(v.to_ascii_lowercase());
+            }
+            "port" if port.is_none() => {
+                let p = v.parse::<u16>().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                port = Some(p);
+            }
+            _ => return None,
+        }
+    }
+    Some(ConnectHost {
+        host: host?,
+        port: port?,
+    })
+}
 
 impl StreamKind {
-    fn path(self) -> &'static str {
+    fn path(&self) -> &'static str {
         match self {
             Self::Ping => "/dodo/v1/ping",
             Self::Auth => "/dodo/v1/auth",
@@ -45,18 +138,19 @@ impl StreamKind {
             Self::Pool => "/dodo/v1/pool",
             Self::Ip | Self::IpCapsule => "/dodo/v1/ip",
             Self::UdpLane => "/dodo/v1/udp-pool",
+            Self::ConnectHost(_) => "/dodo/v1/connect-host",
             Self::Connect(_) => unreachable!("CONNECT uses authority form"),
         }
     }
-    fn requires_capsules(self) -> bool {
+    fn requires_capsules(&self) -> bool {
         matches!(self, Self::IpCapsule | Self::UdpLane)
     }
-    fn capsule_header(self, headers: &http::HeaderMap) -> bool {
+    fn capsule_header(&self, headers: &http::HeaderMap) -> bool {
         let mut values = headers.get_all("capsule-protocol").iter();
         values.next().is_some_and(|value| value == "?1")
-            && (self != Self::UdpLane || values.next().is_none())
+            && (*self != Self::UdpLane || values.next().is_none())
     }
-    fn request(self, authority: &str) -> Result<http::Request<()>> {
+    fn request(&self, authority: &str) -> Result<http::Request<()>> {
         let request = http::Request::builder();
         let request = if self.requires_capsules() {
             request.header("capsule-protocol", "?1")
@@ -65,6 +159,19 @@ impl StreamKind {
         };
         Ok(match self {
             Self::Connect(dst) => request.method("CONNECT").uri(dst.to_string()),
+            Self::ConnectHost(target) => {
+                ensure!(
+                    is_valid_connect_host(&target.host) && target.port != 0,
+                    "invalid connect-host target"
+                );
+                request
+                    .method("POST")
+                    .uri(format!(
+                        "https://{authority}/dodo/v1/connect-host?host={}&port={}",
+                        target.host, target.port
+                    ))
+                    .header("content-type", "application/octet-stream")
+            }
             _ => request
                 .method("POST")
                 .uri(format!("https://{authority}{}", self.path()))
@@ -100,6 +207,10 @@ impl StreamKind {
         {
             return None;
         }
+        if request.uri().path() == "/dodo/v1/connect-host" {
+            let target = parse_connect_host_query(request.uri().query()?)?;
+            return Some(Self::ConnectHost(target));
+        }
         let kind = Self::parse(request.uri().path())?;
         match kind {
             Self::Ip if kind.capsule_header(request.headers()) => Some(Self::IpCapsule),
@@ -111,15 +222,16 @@ impl StreamKind {
             _ => Some(kind),
         }
     }
-    fn allowed_at(self, expected: Self) -> bool {
+    fn allowed_at(&self, expected: &Self) -> bool {
         self == expected
-            || (expected == Self::Ip
+            || (*expected == Self::Ip
                 && matches!(
                     self,
                     Self::Ping
                         | Self::CloudRules
                         | Self::Pool
                         | Self::Connect(_)
+                        | Self::ConnectHost(_)
                         | Self::IpCapsule
                         | Self::UdpLane
                 ))
@@ -200,8 +312,8 @@ impl fmt::Display for ConnectError {
     }
 }
 impl std::error::Error for ConnectError {}
-fn response_error<B>(kind: StreamKind, response: &http::Response<B>) -> anyhow::Error {
-    if matches!(kind, StreamKind::Connect(_)) {
+fn response_error<B>(kind: &StreamKind, response: &http::Response<B>) -> anyhow::Error {
+    if matches!(kind, StreamKind::Connect(_) | StreamKind::ConnectHost(_)) {
         ConnectError {
             status: response.status().as_u16(),
             reason: response
@@ -223,12 +335,12 @@ pub struct PendingStream {
 }
 enum PendingInner {
     Quic(quinn::SendStream, quinn::RecvStream),
-    H2(h2::server::SendResponse<Bytes>, h2::RecvStream),
+    H2(h2::server::SendResponse<H2Data>, h2::RecvStream),
     H3(h3::PendingH3),
 }
 impl PendingStream {
     pub fn kind(&self) -> StreamKind {
-        self.kind
+        self.kind.clone()
     }
     pub async fn respond(
         self,
@@ -249,7 +361,14 @@ impl PendingStream {
                 Ok((SendStream::Quic(s), RecvStream::Quic(r)))
             }
             PendingInner::H2(mut s, r) => Ok((
-                SendStream::H2(s.send_response(response, status != 200)?),
+                SendStream::H2(H2Writer::new(
+                    s.send_response(response, status != 200)?,
+                    status == 200
+                        && matches!(
+                            self.kind,
+                            StreamKind::Connect(_) | StreamKind::ConnectHost(_)
+                        ),
+                )),
                 RecvStream::H2 {
                     stream: r,
                     pending: Bytes::new(),
@@ -320,11 +439,49 @@ impl ConnectionPool {
         let old = std::mem::replace(&mut self.data.write().unwrap()[slot], conn);
         old.close(0u32.into(), b"member replaced");
     }
+    /// Publish only after ATTACHED. Existing requests keep the old h2 driver
+    /// alive until their streams finish, even after the last pool handle drops.
+    pub fn rotate_member(&self, slot: usize, conn: Connection) {
+        let old = std::mem::replace(&mut self.data.write().unwrap()[slot], conn);
+        if let Connection::H2(session) = old {
+            session.retired.send_replace(true);
+            // The old driver still belongs to the session. Observe its
+            // completion without keeping its SendRequest alive ourselves.
+            let close = session.close.clone();
+            let mut done = close.subscribe();
+            let control = self.control.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = done.wait_for(Option::is_some) => {}
+                    reason = control.closed() => {
+                        close.send_if_modified(|value| {
+                            if value.is_some() {
+                                return false;
+                            }
+                            *value = Some(reason);
+                            true
+                        });
+                    }
+                }
+            });
+        }
+    }
     pub fn members(&self) -> Vec<Connection> {
         self.data.read().unwrap().clone()
     }
     pub fn member(&self, slot: usize) -> Option<Connection> {
         self.data.read().unwrap().get(slot).cloned()
+    }
+    fn next_member(&self) -> Result<Connection> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let data = self.data.read().unwrap();
+        // A stalled request must not hold references to unrelated retiring
+        // members, which would keep their SendRequests alive.
+        (0..data.len())
+            .map(|n| &data[start.wrapping_add(n) % data.len()])
+            .find(|c| c.close_reason().is_none())
+            .cloned()
+            .context("no healthy TCP data channels")
     }
 }
 impl From<quinn::Connection> for Connection {
@@ -341,14 +498,15 @@ impl fmt::Debug for Connection {
     }
 }
 
-type Accepted = (StreamKind, h2::server::SendResponse<Bytes>, h2::RecvStream);
+type Accepted = (StreamKind, h2::server::SendResponse<H2Data>, h2::RecvStream);
 pub struct H2Session {
     id: usize,
     peer: SocketAddr,
     authority: String,
-    sender: Option<Mutex<h2::client::SendRequest<Bytes>>>,
+    sender: Option<Mutex<h2::client::SendRequest<H2Data>>>,
     incoming: Mutex<mpsc::Receiver<Accepted>>,
     close: watch::Sender<Option<CloseReason>>,
+    retired: watch::Sender<bool>,
     driver: tokio::task::AbortHandle,
     receive_window: watch::Sender<u32>,
     resource_permits: Arc<std::sync::Mutex<Vec<tokio::sync::OwnedSemaphorePermit>>>,
@@ -365,12 +523,25 @@ struct H2DriverResources<T> {
 impl Drop for H2Session {
     fn drop(&mut self) {
         // An explicit close gives the driver a bounded chance to flush GOAWAY.
-        if self.close.borrow().is_none() {
+        // On rotation, dropping our SendRequest lets h2 gracefully close
+        // itself once all outstanding request handles and streams are gone.
+        if self.close.borrow().is_none() && !*self.retired.borrow() {
             self.driver.abort();
         }
     }
 }
 impl Connection {
+    /// Shared UDP lanes can move to a new physical member without losing
+    /// their group NAT. Ordinary byte streams stay on their original member.
+    pub async fn retired(&self) {
+        if let Self::H2(session) = self {
+            let mut rx = session.retired.subscribe();
+            let _ = rx.wait_for(|retired| *retired).await;
+        } else {
+            std::future::pending().await
+        }
+    }
+
     /// Retain a physical socket/memory slot until both the session and its H2
     /// driver have gone away, including the bounded GOAWAY flush on close.
     pub fn retain_resource_permit(&self, permit: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
@@ -568,13 +739,7 @@ impl Connection {
             StreamKind::Ip
         };
         if let Self::Pool(p) = self {
-            let start = p.next.fetch_add(1, Ordering::Relaxed);
-            let data = p.members();
-            let c = (0..data.len())
-                .map(|n| &data[(start.wrapping_add(n)) % data.len()])
-                .find(|c| c.close_reason().is_none())
-                .context("no healthy TCP data channels")?;
-            return c.open_stream(kind).await;
+            return p.next_member()?.open_stream(kind).await;
         }
         self.open_stream(kind).await
     }
@@ -585,28 +750,25 @@ impl Connection {
                     kind != StreamKind::UdpLane,
                     "UDP lane requires an attached H2 member"
                 );
-                if matches!(kind, StreamKind::Connect(_)) {
-                    let start = p.next.fetch_add(1, Ordering::Relaxed);
-                    let data = p.members();
-                    let c = (0..data.len())
-                        .map(|n| &data[start.wrapping_add(n) % data.len()])
-                        .find(|c| c.close_reason().is_none())
-                        .context("no healthy TCP data channels")?;
-                    Box::pin(c.open_stream(kind)).await
+                if matches!(kind, StreamKind::Connect(_) | StreamKind::ConnectHost(_)) {
+                    Box::pin(p.next_member()?.open_stream(kind)).await
                 } else {
                     Box::pin(p.control.open_stream(kind)).await
                 }
             }
             Self::H3(c) => {
                 ensure!(kind != StreamKind::UdpLane, "UDP lane requires H2");
-                c.open(kind).await
+                c.open(kind, false).await
             }
             Self::Quic(c) => {
                 ensure!(kind != StreamKind::UdpLane, "UDP lane requires H2");
                 ensure!(
                     !matches!(
                         kind,
-                        StreamKind::Connect(_) | StreamKind::IpCapsule | StreamKind::CloudRules
+                        StreamKind::Connect(_)
+                            | StreamKind::ConnectHost(_)
+                            | StreamKind::IpCapsule
+                            | StreamKind::CloudRules
                     ),
                     "legacy QUIC does not support CONNECT, IP capsules or cloud rules"
                 );
@@ -624,13 +786,16 @@ impl Connection {
                 let handle = sender.lock().await.clone();
                 let mut sender = handle.ready().await?;
                 let (response, send) = sender.send_request(request, false)?;
-                let mut send = SendStream::H2(send);
+                let mut send = SendStream::H2(H2Writer::new(
+                    send,
+                    matches!(kind, StreamKind::Connect(_) | StreamKind::ConnectHost(_)),
+                ));
                 // The server responds with headers immediately, before reading the streaming body.
                 let response =
                     tokio::select! { r = response => r?, reason = self.closed() => bail!(reason) };
                 if response.status() != http::StatusCode::OK {
                     let _ = send.reset(0u32.into());
-                    return Err(response_error(kind, &response));
+                    return Err(response_error(&kind, &response));
                 }
                 if kind.requires_capsules() {
                     ensure!(
@@ -648,11 +813,46 @@ impl Connection {
             }
         }
     }
+    /// Open a CONNECT / ConnectHost stream without waiting for the server's
+    /// 200 OK headers, allowing the client to pipeline initial TLS ClientHello
+    /// or HTTP request bytes in the same RTT.
+    pub async fn open_connect_pipelined(
+        &self,
+        kind: StreamKind,
+    ) -> Result<(SendStream, RecvStream)> {
+        ensure!(
+            matches!(kind, StreamKind::Connect(_) | StreamKind::ConnectHost(_)),
+            "pipelined open requires Connect or ConnectHost"
+        );
+        match self {
+            Self::Pool(p) => Box::pin(p.next_member()?.open_connect_pipelined(kind)).await,
+            Self::H3(c) => c.open(kind, true).await,
+            Self::Quic(_) => bail!("legacy QUIC does not support CONNECT"),
+            Self::H2(c) => {
+                ensure!(self.close_reason().is_none(), "session closed");
+                let sender = c
+                    .sender
+                    .as_ref()
+                    .context("server cannot initiate H2 requests")?;
+                let request = kind.request(&c.authority)?;
+                let handle = sender.lock().await.clone();
+                let mut sender = handle.ready().await?;
+                let (response, send) = sender.send_request(request, false)?;
+                Ok((
+                    SendStream::H2(H2Writer::new(send, true)),
+                    RecvStream::H2Pending {
+                        response: Box::pin(response),
+                        kind,
+                    },
+                ))
+            }
+        }
+    }
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream)> {
         self.accept_stream(StreamKind::Ip).await
     }
     pub async fn accept_stream(&self, expected: StreamKind) -> Result<(SendStream, RecvStream)> {
-        let (kind, send, recv) = self.accept_any(expected).await?;
+        let (kind, send, recv) = self.accept_any(expected.clone()).await?;
         if kind != expected {
             self.close(1u32.into(), b"invalid stream order");
             bail!("unexpected stream kind");
@@ -664,11 +864,11 @@ impl Connection {
         quic_kind: StreamKind,
     ) -> Result<(StreamKind, SendStream, RecvStream)> {
         loop {
-            let pending = self.accept_pending(quic_kind).await?;
+            let pending = self.accept_pending(quic_kind.clone()).await?;
             let kind = pending.kind();
             // Compatibility callers cannot accidentally acknowledge an outbound
             // CONNECT before the server has acquired permits and connected.
-            if matches!(kind, StreamKind::Connect(_))
+            if matches!(kind, StreamKind::Connect(_) | StreamKind::ConnectHost(_))
                 || (kind == StreamKind::Ping && quic_kind != StreamKind::Ping)
                 || (kind == StreamKind::UdpLane && quic_kind != StreamKind::UdpLane)
             {
@@ -691,7 +891,10 @@ impl Connection {
                 ensure!(
                     !matches!(
                         expected,
-                        StreamKind::Connect(_) | StreamKind::IpCapsule | StreamKind::CloudRules
+                        StreamKind::Connect(_)
+                            | StreamKind::ConnectHost(_)
+                            | StreamKind::IpCapsule
+                            | StreamKind::CloudRules
                     ),
                     "legacy QUIC does not support CONNECT, IP capsules or cloud rules"
                 );
@@ -705,7 +908,7 @@ impl Connection {
                 let mut incoming = c.incoming.lock().await;
                 loop {
                     let (kind, mut response, recv) = tokio::select! { r = incoming.recv() => r.context("H2 accept closed")?, reason = self.closed() => bail!(reason) };
-                    if kind.allowed_at(expected) {
+                    if kind.allowed_at(&expected) {
                         return Ok(PendingStream {
                             kind,
                             inner: PendingInner::H2(response, recv),
@@ -722,7 +925,7 @@ impl Connection {
                     if let Ok(mut stream) = response.send_response(headers, body.is_empty())
                         && !body.is_empty()
                     {
-                        let _ = stream.send_data(body, true);
+                        let _ = stream.send_data(H2Data::Owned(body), true);
                     }
                 }
             }
@@ -734,10 +937,11 @@ impl Connection {
 pub enum SendStream {
     Quic(quinn::SendStream),
     H3(h3::H3Send),
-    H2(h2::SendStream<Bytes>),
+    H2(H2Writer),
 }
 
 const H2_WRITE_CHUNK: usize = 16 * 1024;
+pub const H2_STREAM_WRITE_CHUNK: usize = 64 * 1024;
 pub const H2_PACKET_BATCH_LIMIT: usize = 16;
 
 /// Already-framed IP capsules for one bounded H2 write. A single large capsule
@@ -807,15 +1011,7 @@ impl SendStream {
             }
             Self::H2(s) => {
                 while !data.is_empty() {
-                    s.reserve_capacity(data.len().min(H2_WRITE_CHUNK));
-                    let n = std::future::poll_fn(|cx| s.poll_capacity(cx))
-                        .await
-                        .context("H2 send closed")??;
-                    let n = n.min(data.len()).min(H2_WRITE_CHUNK);
-                    if n == 0 {
-                        continue;
-                    }
-                    s.send_data(Bytes::copy_from_slice(&data[..n]), false)?;
+                    let n = std::future::poll_fn(|cx| s.poll_write(cx, data)).await?;
                     data = &data[n..];
                 }
             }
@@ -827,26 +1023,38 @@ impl SendStream {
         match self {
             Self::Quic(s) => s.write_chunk(data).await?,
             Self::H3(s) => s.write_bytes(data).await?,
-            Self::H2(s) => {
+            Self::H2(writer) => {
+                let s = &mut writer.stream;
                 while !data.is_empty() {
-                    s.reserve_capacity(data.len().min(H2_WRITE_CHUNK));
+                    s.reserve_capacity(data.len().min(H2_STREAM_WRITE_CHUNK));
                     let capacity = std::future::poll_fn(|cx| s.poll_capacity(cx))
                         .await
                         .context("H2 send closed")??;
-                    let len = capacity.min(data.len()).min(H2_WRITE_CHUNK);
+                    let len = capacity.min(data.len()).min(H2_STREAM_WRITE_CHUNK);
                     if len != 0 {
-                        s.send_data(data.split_to(len), false)?;
+                        s.send_data(H2Data::Owned(data.split_to(len)), false)?;
                     }
                 }
             }
         }
         Ok(())
     }
+    /// CONNECT streams recycle two DATA buffers and poll without a boxed future.
+    pub fn poll_write_h2(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> Option<std::task::Poll<Result<usize>>> {
+        match self {
+            Self::H2(writer) => Some(writer.poll_write(cx, data)),
+            _ => None,
+        }
+    }
     pub fn finish(&mut self) -> Result<()> {
         match self {
             Self::Quic(s) => s.finish()?,
             Self::H3(s) => s.finish()?,
-            Self::H2(s) => s.send_data(Bytes::new(), true)?,
+            Self::H2(s) => s.stream.send_data(H2Data::Owned(Bytes::new()), true)?,
         };
         Ok(())
     }
@@ -854,12 +1062,11 @@ impl SendStream {
         match self {
             Self::Quic(s) => s.reset(code)?,
             Self::H3(s) => s.reset(),
-            Self::H2(s) => s.send_reset(h2::Reason::CANCEL),
+            Self::H2(s) => s.stream.send_reset(h2::Reason::CANCEL),
         };
         Ok(())
     }
 }
-#[derive(Debug)]
 pub enum RecvStream {
     Quic(quinn::RecvStream),
     H3 {
@@ -870,6 +1077,28 @@ pub enum RecvStream {
         stream: h2::RecvStream,
         pending: Bytes,
     },
+    H2Pending {
+        response: std::pin::Pin<Box<h2::client::ResponseFuture>>,
+        kind: StreamKind,
+    },
+}
+impl fmt::Debug for RecvStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Quic(s) => f.debug_tuple("Quic").field(s).finish(),
+            Self::H3 { pending, .. } => f
+                .debug_struct("H3")
+                .field("pending", &pending.len())
+                .finish(),
+            Self::H2 { pending, .. } => f
+                .debug_struct("H2")
+                .field("pending", &pending.len())
+                .finish(),
+            Self::H2Pending { kind, .. } => {
+                f.debug_struct("H2Pending").field("kind", kind).finish()
+            }
+        }
+    }
 }
 impl RecvStream {
     /// Cancel unread bytes. H2 cancellation is connection-wide for both stream
@@ -880,12 +1109,74 @@ impl RecvStream {
                 let _ = s.stop(0u32.into());
             }
             Self::H3 { stream, .. } => stream.stop(),
-            Self::H2 { .. } => {}
+            Self::H2 { .. } | Self::H2Pending { .. } => {}
         }
+    }
+    /// Direct non-allocating poll read fast-path for H2 streams (including pipelined
+    /// `H2Pending`). Returns `None` for non-H2 transports.
+    pub fn poll_read_h2(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        out: &mut [u8],
+    ) -> Option<std::task::Poll<Result<Option<usize>>>> {
+        use std::future::Future;
+        if !matches!(self, Self::H2 { .. } | Self::H2Pending { .. }) {
+            return None;
+        }
+        if out.is_empty() {
+            return Some(std::task::Poll::Ready(Ok(Some(0))));
+        }
+        if let Self::H2Pending { response, kind } = self {
+            match response.as_mut().poll(cx) {
+                std::task::Poll::Pending => return Some(std::task::Poll::Pending),
+                std::task::Poll::Ready(Err(e)) => {
+                    return Some(std::task::Poll::Ready(Err(e.into())));
+                }
+                std::task::Poll::Ready(Ok(resp)) => {
+                    if resp.status() != http::StatusCode::OK {
+                        return Some(std::task::Poll::Ready(Err(response_error(kind, &resp))));
+                    }
+                    *self = Self::H2 {
+                        stream: resp.into_body(),
+                        pending: Bytes::new(),
+                    };
+                }
+            }
+        }
+        let Self::H2 { stream, pending } = self else {
+            unreachable!();
+        };
+        while pending.is_empty() {
+            match stream.poll_data(cx) {
+                std::task::Poll::Pending => return Some(std::task::Poll::Pending),
+                std::task::Poll::Ready(None) => return Some(std::task::Poll::Ready(Ok(None))),
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    return Some(std::task::Poll::Ready(Err(e.into())));
+                }
+                std::task::Poll::Ready(Some(Ok(data))) => *pending = data,
+            }
+        }
+        let n = out.len().min(pending.len());
+        out[..n].copy_from_slice(&pending[..n]);
+        pending.advance(n);
+        if let Err(e) = stream.flow_control().release_capacity(n) {
+            return Some(std::task::Poll::Ready(Err(e.into())));
+        }
+        Some(std::task::Poll::Ready(Ok(Some(n))))
     }
     pub async fn read(&mut self, out: &mut [u8]) -> Result<Option<usize>> {
         if out.is_empty() {
             return Ok(Some(0));
+        }
+        if let Self::H2Pending { response, kind } = self {
+            let resp = response.as_mut().await?;
+            if resp.status() != http::StatusCode::OK {
+                return Err(response_error(kind, &resp));
+            }
+            *self = Self::H2 {
+                stream: resp.into_body(),
+                pending: Bytes::new(),
+            };
         }
         match self {
             Self::Quic(s) => Ok(s.read(out).await?),
@@ -903,6 +1194,7 @@ impl RecvStream {
                 stream.flow_control().release_capacity(n)?;
                 Ok(Some(n))
             }
+            Self::H2Pending { .. } => unreachable!(),
         }
     }
     pub async fn read_exact(&mut self, mut out: &mut [u8]) -> Result<()> {
@@ -1121,7 +1413,8 @@ pub async fn dial_h2_with_protector(
         .initial_connection_window_size(limits.connection_window)
         .data_frame_budget(limits.data_frame_budget)
         .max_concurrent_streams(limits.max_streams)
-        .max_send_buffer_size(16 * 1024)
+        .max_frame_size(64 * 1024)
+        .max_send_buffer_size(dodo_core::capacity::H2_SEND_BUFFER_BYTES)
         .max_header_list_size(8192)
         .max_concurrent_reset_streams(64)
         .max_local_error_reset_streams(Some(64))
@@ -1165,6 +1458,7 @@ pub async fn dial_h2_with_protector(
         sender: Some(Mutex::new(sender)),
         incoming: Mutex::new(rx),
         close,
+        retired: watch::channel(false).0,
         driver: task.abort_handle(),
         receive_window,
         resource_permits,
@@ -1273,7 +1567,8 @@ pub async fn accept_h2(
         .initial_connection_window_size(limits.connection_window)
         .data_frame_budget(limits.data_frame_budget)
         .max_concurrent_streams(limits.max_streams)
-        .max_send_buffer_size(16 * 1024)
+        .max_frame_size(64 * 1024)
+        .max_send_buffer_size(dodo_core::capacity::H2_SEND_BUFFER_BYTES)
         .max_header_list_size(8192)
         .max_concurrent_reset_streams(64)
         .max_local_error_reset_streams(Some(64))
@@ -1341,7 +1636,7 @@ pub async fn accept_h2(
                     if let Ok(mut stream) = respond.send_response(headers, body.is_empty())
                         && !body.is_empty()
                     {
-                        let _ = stream.send_data(body, true);
+                        let _ = stream.send_data(H2Data::Owned(body), true);
                     }
                     continue;
                 }
@@ -1361,7 +1656,7 @@ pub async fn accept_h2(
                     if let Ok(mut stream) = respond.send_response(headers, body.is_empty())
                         && !body.is_empty()
                     {
-                        let _ = stream.send_data(body, true);
+                        let _ = stream.send_data(H2Data::Owned(body), true);
                     }
                     continue;
                 }
@@ -1392,6 +1687,7 @@ pub async fn accept_h2(
         sender: None,
         incoming: Mutex::new(rx),
         close,
+        retired: watch::channel(false).0,
         driver: task.abort_handle(),
         receive_window,
         resource_permits,
@@ -1421,12 +1717,12 @@ mod tests {
         assert_eq!(request.method(), http::Method::POST);
         assert_eq!(request.uri().path(), "/dodo/v1/cloud-rules");
         assert!(!request.headers().contains_key("capsule-protocol"));
-        assert_eq!(StreamKind::from_request(&request), Some(kind));
-        assert!(!kind.allowed_at(StreamKind::Ping));
-        assert!(!kind.allowed_at(StreamKind::Auth));
-        assert!(!kind.allowed_at(StreamKind::Pool));
-        assert!(kind.allowed_at(StreamKind::Ip));
-        assert!(kind.allowed_at(kind));
+        assert_eq!(StreamKind::from_request(&request), Some(kind.clone()));
+        assert!(!kind.allowed_at(&StreamKind::Ping));
+        assert!(!kind.allowed_at(&StreamKind::Auth));
+        assert!(!kind.allowed_at(&StreamKind::Pool));
+        assert!(kind.allowed_at(&StreamKind::Ip));
+        assert!(kind.allowed_at(&kind));
     }
 
     #[test]
@@ -1488,7 +1784,8 @@ mod tests {
                     StreamKind::Ip
                 };
                 let (c, s) =
-                    tokio::try_join!(client.open_stream(kind), server.accept_stream(kind)).unwrap();
+                    tokio::try_join!(client.open_stream(kind.clone()), server.accept_stream(kind))
+                        .unwrap();
                 let (mut send, _recv) = c;
                 let (_send, mut recv) = s;
                 let body = Bytes::from(vec![0x45; 65535]);
@@ -1761,7 +2058,9 @@ mod tests {
         let (_send, _recv) = accepted.unwrap();
         // h2 0.4.19 separately limits empty non-final DATA to 100 per connection.
         for _ in 0..101 {
-            send.send_data(Bytes::new(), false).unwrap();
+            send.stream
+                .send_data(H2Data::Owned(Bytes::new()), false)
+                .unwrap();
         }
         let reason = tokio::time::timeout(Duration::from_secs(2), server.closed())
             .await
@@ -2384,6 +2683,47 @@ mod tests {
             cs.reset(0u32.into())?;
             assert!(sr.read(&mut [0; 1]).await.is_err());
 
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn h2_connect_host_and_pipelined_open_roundtrip() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = pair(Limits::default()).await;
+            let target = ConnectHost::new("Example.COM.", 443)?;
+            assert_eq!(target.host(), "example.com");
+            assert_eq!(target.port(), 443);
+
+            // Pipelined open writes request body before server responds with 200 OK.
+            let (mut cs, mut cr) = client
+                .open_connect_pipelined(StreamKind::ConnectHost(target.clone()))
+                .await?;
+            cs.write_all(b"pipelined-hello").await?;
+            cs.finish()?;
+
+            let pending = server.accept_pending(StreamKind::Ip).await?;
+            assert_eq!(pending.kind(), StreamKind::ConnectHost(target));
+            let (mut ss, mut sr) = pending.respond(200, None).await?;
+            assert_eq!(sr.read_to_end(128).await?, b"pipelined-hello");
+            ss.write_all(b"server-reply").await?;
+            ss.finish()?;
+            assert_eq!(cr.read_to_end(128).await?, b"server-reply");
+
+            // Pipelined rejection surfaces ConnectError on first read.
+            let (_cs2, mut cr2) = client
+                .open_connect_pipelined(StreamKind::ConnectHost(ConnectHost::new(
+                    "blocked.test",
+                    80,
+                )?))
+                .await?;
+            let pending2 = server.accept_pending(StreamKind::Ip).await?;
+            let _ = pending2.respond(502, Some("destination")).await?;
+            let err = cr2.read(&mut [0u8; 8]).await.unwrap_err();
+            let ce = err.downcast_ref::<ConnectError>().expect("ConnectError");
+            assert_eq!(ce.status, 502);
+            assert_eq!(ce.reason.as_deref(), Some("destination"));
             Ok(())
         })
         .await?

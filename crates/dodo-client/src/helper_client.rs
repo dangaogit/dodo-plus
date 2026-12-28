@@ -381,12 +381,15 @@ mod mock_pair_tests {
                 ifindex: None,
                 quic: None,
                 tcp_connect: false,
+                connect_host: false,
+                fake_zone: None,
+                fake_udp: None,
                 sni_peek: false,
             },
         );
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             let query = dodo_core::UdpV4Packet {
-                src: "10.8.0.2".parse().unwrap(), dst: "198.18.0.1".parse().unwrap(),
+                src: "10.8.0.2".parse().unwrap(), dst: "203.0.113.1".parse().unwrap(),
                 src_port: 31000, dst_port: 53,
                 payload: b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04test\x07invalid\x00\x00\x01\x00\x01".to_vec(),
             };

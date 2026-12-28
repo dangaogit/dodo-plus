@@ -2,46 +2,8 @@ use anyhow::Result;
 use dodo_transport::{Connection, Limits, StreamKind};
 use std::{sync::Arc, time::Duration};
 
-mod allocations {
-    use std::{
-        alloc::{GlobalAlloc, Layout, System},
-        cell::Cell,
-    };
-    thread_local! {
-        static ENABLED: Cell<bool> = const { Cell::new(false) };
-        static COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-    pub struct Allocator;
-    fn record() {
-        if ENABLED.try_with(Cell::get).unwrap_or(false) {
-            COUNT.with(|c| c.set(c.get() + 1));
-        }
-    }
-    unsafe impl GlobalAlloc for Allocator {
-        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-            record();
-            unsafe { System.alloc(l) }
-        }
-        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-            record();
-            unsafe { System.alloc_zeroed(l) }
-        }
-        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-            record();
-            unsafe { System.realloc(p, l, n) }
-        }
-        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-            unsafe { System.dealloc(p, l) }
-        }
-    }
-    pub fn measure<T>(call: impl FnOnce() -> T) -> (T, usize) {
-        COUNT.set(0);
-        ENABLED.set(true);
-        let value = call();
-        ENABLED.set(false);
-        (value, COUNT.get())
-    }
-}
+#[path = "support/allocations.rs"]
+mod allocations;
 #[global_allocator]
 static ALLOCATOR: allocations::Allocator = allocations::Allocator;
 
@@ -262,7 +224,8 @@ async fn h3_roundtrip_ping_auth_ip() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (_ce, _se, c, s) = pair().await?;
         for kind in [StreamKind::Ping, StreamKind::Auth, StreamKind::Ip] {
-            let (client, server) = tokio::try_join!(c.open_stream(kind), s.accept_stream(kind))?;
+            let (client, server) =
+                tokio::try_join!(c.open_stream(kind.clone()), s.accept_stream(kind))?;
             let (mut cs, mut cr) = client;
             let (mut ss, mut sr) = server;
             let data = vec![0x5a; 1024 * 1024];
@@ -626,6 +589,46 @@ async fn h3_missing_dodo_header_returns_404_and_caps_unmatched_at_16() -> Result
         );
         let _ = closed_rx.await;
         Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn h3_pipeline_validates_response_after_cancelled_read() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_ce, _se, client, server) = pair().await?;
+        let kind = StreamKind::ConnectHost(dodo_transport::ConnectHost::new("example.test", 443)?);
+        for status in [200, 502] {
+            let (mut tx, mut rx) = client.open_connect_pipelined(kind.clone()).await?;
+            tx.write_all(b"first flight").await?;
+            tx.finish()?;
+            let pending = server.accept_pending(StreamKind::Ip).await?;
+            assert_eq!(pending.kind(), kind);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), rx.read(&mut [0; 8]))
+                    .await
+                    .is_err()
+            );
+            let (mut reply, mut body) = pending
+                .respond(status, (status == 502).then_some("refused"))
+                .await?;
+            if status == 200 {
+                assert_eq!(body.read_to_end(64).await?, b"first flight");
+                reply.write_all(b"ok").await?;
+                reply.finish()?;
+                assert_eq!(rx.read_to_end(64).await?, b"ok");
+            } else {
+                let error = rx.read(&mut [0; 8]).await.unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<dodo_transport::ConnectError>()
+                        .unwrap()
+                        .status,
+                    502
+                );
+            }
+        }
+        Ok(())
     })
     .await?
 }

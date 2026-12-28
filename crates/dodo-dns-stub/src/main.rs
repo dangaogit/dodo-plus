@@ -316,7 +316,11 @@ async fn serve_one(
 }
 
 /// Before returning A answers to the OS, ask the client to pave PROXY host routes.
+/// Only active when legacy compat `DODO_DNS_PAVE=1` is set.
 async fn maybe_notify_pave(control_sock: Option<&PathBuf>, query: &[u8], resp: &[u8]) {
+    if std::env::var("DODO_DNS_PAVE").ok().as_deref() != Some("1") {
+        return;
+    }
     let Some(path) = control_sock else {
         return;
     };
@@ -347,14 +351,21 @@ fn active_console_uid() -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata("/dev/console").ok()?;
-        let uid = meta.uid();
-        if uid == 0 { None } else { Some(uid) }
+        // The foreground user can change while a pooled connection stays open.
+        std::fs::metadata("/dev/console")
+            .ok()
+            .map(|m| m.uid())
+            .filter(|&uid| uid != 0)
     }
     #[cfg(not(target_os = "macos"))]
     {
         None
     }
+}
+
+fn current_control_identity() -> (u32, Option<u32>) {
+    let uid = unsafe { libc::geteuid() } as u32;
+    (uid, if uid == 0 { active_console_uid() } else { None })
 }
 
 fn is_allowed_control_peer(peer_uid: u32, euid: u32, console_uid: Option<u32>) -> bool {
@@ -367,14 +378,17 @@ fn is_allowed_control_peer(peer_uid: u32, euid: u32, console_uid: Option<u32>) -
     false
 }
 
+struct ControlConnection {
+    peer_uid: u32,
+    reader: tokio::io::BufReader<tokio::net::UnixStream>,
+}
+
 async fn connect_verified_control_sock(
     control_sock: &std::path::Path,
-) -> std::io::Result<tokio::net::UnixStream> {
+) -> std::io::Result<ControlConnection> {
     let stream = tokio::net::UnixStream::connect(control_sock).await?;
-    let cred = stream.peer_cred()?;
-    let peer_uid = cred.uid() as u32;
-    let euid = unsafe { libc::geteuid() } as u32;
-    let console_uid = active_console_uid();
+    let peer_uid = stream.peer_cred()?.uid() as u32;
+    let (euid, console_uid) = current_control_identity();
     if !is_allowed_control_peer(peer_uid, euid, console_uid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -384,44 +398,112 @@ async fn connect_verified_control_sock(
             ),
         ));
     }
-    Ok(stream)
+    Ok(ControlConnection {
+        peer_uid,
+        reader: tokio::io::BufReader::new(stream),
+    })
 }
 
-async fn read_control_line_bounded(stream: tokio::net::UnixStream) -> Result<String> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+const MAX_POOLED_CONTROL_CONNS: usize = 8;
+type ControlPool = std::collections::HashMap<PathBuf, Vec<ControlConnection>>;
+
+fn control_pool() -> &'static Mutex<ControlPool> {
+    static CONTROL_POOL: std::sync::OnceLock<Mutex<ControlPool>> = std::sync::OnceLock::new();
+    CONTROL_POOL.get_or_init(|| Mutex::new(ControlPool::new()))
+}
+
+fn take_pooled_control_conn(
+    control_sock: &std::path::Path,
+    (euid, console_uid): (u32, Option<u32>),
+) -> Option<ControlConnection> {
+    let mut pool = control_pool().lock().unwrap();
+    let conns = pool.get_mut(control_sock)?;
+    conns.retain(|conn| is_allowed_control_peer(conn.peer_uid, euid, console_uid));
+    conns.pop()
+}
+
+fn return_pooled_control_conn(control_sock: &std::path::Path, conn: ControlConnection) {
+    let mut pool = control_pool().lock().unwrap();
+    let entry = pool.entry(control_sock.to_path_buf()).or_default();
+    if entry.len() < MAX_POOLED_CONTROL_CONNS {
+        entry.push(conn);
+    }
+}
+
+async fn read_control_line_on(
+    reader: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+) -> std::io::Result<Result<String>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     const MAX_CONTROL_REPLY: usize = 256 * 1024;
-    let mut reader = BufReader::new(stream).take((MAX_CONTROL_REPLY + 1) as u64);
     let mut buf = Vec::new();
     let n = reader
+        .take((MAX_CONTROL_REPLY + 1) as u64)
         .read_until(b'\n', &mut buf)
-        .await
-        .context("read control reply")?;
+        .await?;
     if n == 0 {
-        bail!("control socket closed without reply");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "control socket closed without reply",
+        ));
     }
     if buf.len() > MAX_CONTROL_REPLY {
-        bail!("control reply exceeded {MAX_CONTROL_REPLY} bytes");
+        return Ok(Err(anyhow::anyhow!(
+            "control reply exceeded {MAX_CONTROL_REPLY} bytes"
+        )));
     }
-    String::from_utf8(buf).context("control reply utf-8")
+    Ok(String::from_utf8(buf).context("control reply utf-8"))
+}
+
+/// Send one newline-terminated JSON request over a pooled verified UnixStream.
+/// If a pooled connection was closed by the peer (e.g. client restart or
+/// one-shot test listener), retries once with a fresh connection.
+async fn control_rpc(
+    control_sock: &std::path::Path,
+    req_line: &[u8],
+) -> std::io::Result<Result<String>> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(mut conn) = take_pooled_control_conn(control_sock, current_control_identity()) {
+        if conn.reader.get_mut().write_all(req_line).await.is_ok() {
+            match read_control_line_on(&mut conn.reader).await {
+                Ok(res) => {
+                    if res.is_ok() {
+                        return_pooled_control_conn(control_sock, conn);
+                    }
+                    return Ok(res);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    // Stale pooled connection; fall through to fresh connect.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let mut conn = connect_verified_control_sock(control_sock).await?;
+    conn.reader.get_mut().write_all(req_line).await?;
+    let res = read_control_line_on(&mut conn.reader).await?;
+    if res.is_ok() {
+        return_pooled_control_conn(control_sock, conn);
+    }
+    Ok(res)
 }
 
 async fn notify_dns_answers(control_sock: &PathBuf, domain: &str, ips: &[String]) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut stream = connect_verified_control_sock(control_sock)
-        .await
-        .with_context(|| format!("connect control {}", control_sock.display()))?;
     let req = serde_json::json!({
         "op": "notify_dns_answers",
         "domain": domain,
         "ips": ips,
     });
     let line = format!("{req}\n");
-    stream
-        .write_all(line.as_bytes())
+    let resp = control_rpc(control_sock, line.as_bytes())
         .await
-        .context("write notify")?;
-    let resp = read_control_line_bounded(stream).await?;
+        .with_context(|| format!("control rpc {}", control_sock.display()))??;
     let v: serde_json::Value = serde_json::from_str(resp.trim()).context("parse notify reply")?;
     if v.get("op").and_then(|o| o.as_str()) == Some("error") {
         let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("?");
@@ -459,10 +541,10 @@ struct DnsPolicy {
 }
 
 async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> {
-    use tokio::io::AsyncWriteExt;
     timeout(Duration::from_secs(1), async {
-        let mut stream = match connect_verified_control_sock(control_sock).await {
-            Ok(stream) => stream,
+        let reply = match control_rpc(control_sock, b"{\"op\":\"get_dns_policy\"}\n").await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) => return Err(e),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -478,8 +560,6 @@ async fn client_dns_policy(control_sock: &PathBuf) -> Result<Option<DnsPolicy>> 
             }
             Err(e) => return Err(e.into()),
         };
-        stream.write_all(b"{\"op\":\"get_dns_policy\"}\n").await?;
-        let reply = read_control_line_bounded(stream).await?;
         let value: serde_json::Value = serde_json::from_str(&reply)?;
         anyhow::ensure!(value["op"] == "dns_policy", "unsupported DNS policy reply");
         let filter_aaaa = value["filter_aaaa"]
@@ -520,17 +600,10 @@ async fn client_dns_query(control_sock: &PathBuf, name: &str) -> Result<ClientDn
 }
 
 async fn client_dns_query_inner(control_sock: &PathBuf, name: &str) -> Result<ClientDnsAnswer> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut stream = connect_verified_control_sock(control_sock)
-        .await
-        .with_context(|| format!("connect control {}", control_sock.display()))?;
     let req = serde_json::json!({ "op": "dns_query", "name": name });
-    stream
-        .write_all(format!("{req}\n").as_bytes())
+    let resp = control_rpc(control_sock, format!("{req}\n").as_bytes())
         .await
-        .context("write dns_query")?;
-    let resp = read_control_line_bounded(stream).await?;
+        .with_context(|| format!("connect control {}", control_sock.display()))??;
     let v: serde_json::Value = serde_json::from_str(resp.trim()).context("parse dns_query")?;
     if v.get("op").and_then(|o| o.as_str()) == Some("error") {
         let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("?");
@@ -809,6 +882,33 @@ mod tests {
         assert_eq!(response[3] & 15, 0);
         policy.await.unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_stream_is_discarded_when_console_user_changes() {
+        let path = std::path::Path::new("mock-console-switch");
+        let (stream, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let conn = ControlConnection {
+            peer_uid: 501,
+            reader: tokio::io::BufReader::new(stream),
+        };
+        let before = if cfg!(target_os = "macos") {
+            (0, Some(501))
+        } else {
+            (501, None)
+        };
+        let after = if cfg!(target_os = "macos") {
+            (0, Some(502))
+        } else {
+            (502, None)
+        };
+        return_pooled_control_conn(path, conn);
+        let reused = take_pooled_control_conn(path, before).unwrap();
+        return_pooled_control_conn(path, reused);
+        assert!(take_pooled_control_conn(path, after).is_none());
+        assert!(take_pooled_control_conn(path, before).is_none());
+        use tokio::io::AsyncReadExt;
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
     }
 
     #[test]

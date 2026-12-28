@@ -54,6 +54,7 @@ pub(super) struct Platform {
     underlying: Vec<String>,
     active: Option<(TunRequest, VirtualDns)>,
     tcp_connect: bool,
+    connect_host: bool,
     pub parked: Option<TunnelStreams>,
     mtu: u32,
 }
@@ -145,6 +146,7 @@ impl EmbeddedClient {
             underlying: vec![],
             active: None,
             tcp_connect: false,
+            connect_host: false,
             parked: None,
             mtu: dodo_core::tun_mtu(),
         });
@@ -347,6 +349,9 @@ fn opts(st: &AppState, dns: VirtualDns) -> tun_pump::PumpOpts {
         ifindex: None,
         quic: st.connection.clone(),
         tcp_connect: st.platform.as_ref().unwrap().tcp_connect,
+        connect_host: st.platform.as_ref().unwrap().connect_host,
+        fake_zone: Some(st.fake_zone.clone()),
+        fake_udp: Some(st.fake_udp.clone()),
         sni_peek: st
             .profile_yaml
             .as_deref()
@@ -417,10 +422,12 @@ pub(super) fn install(
     st: &mut AppState,
     streams: TunnelStreams,
     tcp: bool,
+    connect_host: bool,
     datagrams: bool,
 ) -> Result<()> {
     let platform = st.platform.as_mut().unwrap();
     platform.tcp_connect = tcp;
+    platform.connect_host = connect_host;
 
     platform.mtu = dodo_core::tun_mtu::datagram_mtu(
         dodo_core::tun_mtu(),
@@ -526,9 +533,7 @@ pub(super) async fn network_changed(
         let platform = st.platform.as_mut().unwrap();
         let handover = handover || platform.underlying != prefixes;
         platform.underlying = prefixes;
-        st.dns_epoch.send_modify(|e| *e = e.wrapping_add(1));
-        st.dns_cache.clear();
-        st.dns_neg.clear();
+        st.invalidate_dns();
         if !handover || !st.want_connected || !st.session_was_up {
             return Ok(());
         }
@@ -591,6 +596,7 @@ pub(super) fn attach(
         underlying: vec![],
         active: None,
         tcp_connect: false,
+        connect_host: false,
         parked: None,
         mtu: dodo_core::tun_mtu(),
     });

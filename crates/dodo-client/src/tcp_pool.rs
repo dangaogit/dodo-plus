@@ -36,6 +36,15 @@ impl Drop for Building {
     }
 }
 
+const DEFAULT_ROTATE_SECS: u64 = 1800;
+
+fn rotate_interval_secs() -> u64 {
+    std::env::var("DODO_H2_ROTATE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ROTATE_SECS)
+}
+
 pub async fn connect(
     control: Connection,
     peer: SocketAddr,
@@ -44,6 +53,20 @@ pub async fn connect(
     limits: Limits,
     count: u32,
     protector: Option<Arc<dyn dodo_core::SocketProtector>>,
+) -> Result<Connection> {
+    connect_with_rotation(control, peer, name, tls, limits, count, protector, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_with_rotation(
+    control: Connection,
+    peer: SocketAddr,
+    name: &str,
+    tls: Arc<rustls::ClientConfig>,
+    limits: Limits,
+    count: u32,
+    protector: Option<Arc<dyn dodo_core::SocketProtector>>,
+    pool_rotate: bool,
 ) -> Result<Connection> {
     let mut building = Building(vec![control.clone()]);
     let (mut send, mut recv) = control.open_stream(StreamKind::Pool).await?;
@@ -58,29 +81,31 @@ pub async fn connect(
         .split_whitespace()
         .collect();
     ensure!(tickets.len() == count as usize, "server pool size mismatch");
+    control.set_receive_window(limits.connection_window.min(256 * 1024));
+    let name = name.to_owned();
+    let dial = async move |ticket: &str| -> Result<Connection> {
+        let c = dodo_transport::dial_h2_with_protector(
+            peer,
+            &name,
+            tls.clone(),
+            limits,
+            protector.as_deref(),
+        )
+        .await?;
+        let mut guard = Building(vec![c.clone()]);
+        let (mut send, mut recv) = c.open_stream(StreamKind::Ping).await?;
+        send.write_all(format!("ATTACH {ticket}\n").as_bytes())
+            .await?;
+        send.finish()?;
+        ensure!(
+            recv.read_to_end(1024).await? == b"ATTACHED\n",
+            "TCP member attach rejected"
+        );
+        guard.0.clear();
+        Ok(c)
+    };
     // Bounded, concurrent handshake waves; no per-packet or unbounded tasks.
     for wave in tickets.chunks(2) {
-        let dial = |ticket: &str| {
-            let tls = tls.clone();
-            let ticket = ticket.to_owned();
-            let protector = protector.as_deref();
-            async move {
-                let c = dodo_transport::dial_h2_with_protector(peer, name, tls, limits, protector)
-                    .await?;
-                let guard = Building(vec![c.clone()]);
-                let (mut send, mut recv) = c.open_stream(StreamKind::Ping).await?;
-                send.write_all(format!("ATTACH {ticket}\n").as_bytes())
-                    .await?;
-                send.finish()?;
-                ensure!(
-                    recv.read_to_end(1024).await? == b"ATTACHED\n",
-                    "TCP member attach rejected"
-                );
-                let mut guard = guard;
-                guard.0.clear();
-                Ok::<_, anyhow::Error>(c)
-            }
-        };
         let (a, b) = tokio::join!(dial(wave[0]), async {
             if wave.len() == 2 {
                 dial(wave[1]).await.map(Some)
@@ -102,66 +127,69 @@ pub async fn connect(
     building.0.clear();
     if let Connection::Pool(pool) = &result {
         let handshake_slots = Arc::new(tokio::sync::Semaphore::new(2));
+        let rotate_secs = if pool_rotate {
+            rotate_interval_secs()
+        } else {
+            0
+        };
         for (slot, mut current) in pool.members().into_iter().enumerate() {
             let weak = Arc::downgrade(pool);
             let control = control.clone();
-            let name = name.to_owned();
-            let tls = tls.clone();
+            let dial = dial.clone();
             let handshake_slots = handshake_slots.clone();
-            let protector = protector.clone();
             tokio::spawn(async move {
+                let stagger = Duration::from_secs(rotate_secs.saturating_add((slot as u64) * 37));
                 loop {
-                    tokio::select! { _ = control.closed() => break, _ = current.closed() => {} }
-                    let mut delay = 1;
+                    let rotate = tokio::select! {
+                        _ = control.closed() => break,
+                        _ = current.closed() => false,
+                        _ = tokio::time::sleep(stagger), if rotate_secs > 0 => true,
+                    };
+                    let command = if rotate { "ROTATE" } else { "REPLACE" };
+                    let mut delay = if rotate { 0 } else { 1 };
                     loop {
-                        let repair = async {
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                delay * 1000 + (slot as u64 * 137) % 500,
-                            ))
-                            .await;
+                        let attach = async {
+                            if delay != 0 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    delay * 1000 + (slot as u64 * 137) % 500,
+                                ))
+                                .await;
+                            }
                             let _slot = handshake_slots.acquire().await?;
                             let (mut send, mut recv) =
                                 control.open_stream(StreamKind::Pool).await?;
-                            send.write_all(format!("REPLACE {slot}\n").as_bytes())
+                            send.write_all(format!("{command} {slot}\n").as_bytes())
                                 .await?;
                             send.finish()?;
                             let reply = recv.read_to_end(1024).await?;
                             let ticket = std::str::from_utf8(&reply)?
                                 .trim()
                                 .strip_prefix("POOL ")
-                                .context("replacement ticket rejected")?;
-                            let c = dodo_transport::dial_h2_with_protector(
-                                peer,
-                                &name,
-                                tls.clone(),
-                                limits,
-                                protector.as_deref(),
-                            )
-                            .await?;
-                            let mut guard = Building(vec![c.clone()]);
-                            let (mut send, mut recv) = c.open_stream(StreamKind::Ping).await?;
-                            send.write_all(format!("ATTACH {ticket}\n").as_bytes())
-                                .await?;
-                            send.finish()?;
-                            ensure!(
-                                recv.read_to_end(1024).await? == b"ATTACHED\n",
-                                "replacement rejected"
-                            );
-                            guard.0.clear();
-                            Ok::<_, anyhow::Error>(c)
+                                .context("pool ticket rejected")?;
+                            dial(ticket).await
                         };
+                        let deadline = Duration::from_secs(if rotate { 20 } else { delay + 15 });
                         let result = tokio::select! {
                             _ = control.closed() => return,
-                            r = tokio::time::timeout(std::time::Duration::from_secs(delay + 15), repair) => r,
+                            r = tokio::time::timeout(deadline, attach) => r,
                         };
                         if let Ok(Ok(c)) = result {
-                            if let Some(pool) = weak.upgrade() {
+                            let Some(pool) = weak.upgrade() else {
+                                c.close(0u32.into(), b"pool dropped");
+                                return;
+                            };
+                            if rotate {
+                                pool.rotate_member(slot, c.clone());
+                            } else {
                                 pool.replace(slot, c.clone());
-                                current = c;
-                                break;
                             }
-                            c.close(0u32.into(), b"pool dropped");
-                            return;
+                            current = c;
+                            break;
+                        }
+                        // Rotation is optional. On failure keep the old member
+                        // and its active streams until the next scheduled try.
+                        if rotate {
+                            break;
                         }
                         delay = (delay * 2).min(30);
                     }

@@ -530,6 +530,12 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
             .as_ref()
             .map_or(&[], |p| p.features.as_slice()),
     )?;
+    let connect_host = tcp_connect
+        && peer_capacity.as_ref().is_some_and(|p| {
+            p.features
+                .iter()
+                .any(|f| f == dodo_transport::CONNECT_HOST_FEATURE)
+        });
     let capacity_limits = crate::tcp_pool::resolve_limits(
         &capacity,
         &resources,
@@ -606,29 +612,34 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                 .as_deref()
                 .or_else(|| camouflage.sni_hint())
                 .unwrap_or("localhost");
+            let pool_rotate = peer_capacity.as_ref().is_some_and(|peer| {
+                peer.features
+                    .iter()
+                    .any(|f| f == dodo_transport::POOL_ROTATE_FEATURE)
+            });
             // Each two-member wave has an independent handshake allowance.
             quic::await_stage_for(
                 Duration::from_secs(8 * (1 + capacity_limits.tcp_channels.div_ceil(2)) as u64),
                 "tcp_pool",
                 server,
-                crate::tcp_pool::connect(
+                crate::tcp_pool::connect_with_rotation(
                     conn,
                     server,
                     name,
                     dodo_transport::client_tls(&tls)?,
                     dodo_transport::Limits {
                         max_streams: capacity_limits.transport_streams,
-                        stream_window: capacity_limits.stream_window_bytes.min(
-                            capacity_limits.connection_window_bytes / capacity_limits.tcp_channels,
-                        ),
-                        connection_window: capacity_limits.connection_window_bytes
-                            / capacity_limits.tcp_channels,
+                        stream_window: capacity_limits
+                            .stream_window_bytes
+                            .min(capacity_limits.connection_window_bytes),
+                        connection_window: capacity_limits.connection_window_bytes,
                         data_frame_budget: dodo_transport::Limits::data_frame_budget_for_window(
-                            capacity_limits.connection_window_bytes / capacity_limits.tcp_channels,
+                            capacity_limits.connection_window_bytes,
                         ),
                     },
                     capacity_limits.tcp_channels,
                     protector.clone(),
+                    pool_rotate,
                 ),
             )
             .await?
@@ -849,7 +860,11 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         st.tun_name = tun_name;
         st.dns_ifaces = dns_ifaces;
         st.route_dest = route_dest;
+        // A disconnected DNS query could have started while waiting for the old pump.
+        st.invalidate_dns();
         st.connected = true;
+        st.tcp_connect_active = tcp_connect;
+        st.connect_host = connect_host;
         st.want_connected = true;
         st.last_dns_diagnostic = None;
         if let Some(peer) = st.server.and_then(server_v4) {
@@ -865,7 +880,14 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         st.health.classify_no_domain = st.delivery.classify_no_domain.clone();
         if platform {
             st.tunnel = probe_streams;
-            embedded::install(state, &mut st, tunnel_streams, tcp_connect, udp_datagram)?;
+            embedded::install(
+                state,
+                &mut st,
+                tunnel_streams,
+                tcp_connect,
+                connect_host,
+                udp_datagram,
+            )?;
             tokio::spawn(crate::control_server::warm_embedded_tunnel_dns(
                 state.clone(),
             ));
@@ -883,6 +905,9 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                     ifindex: crate::direct_bind::physical_ifindex().ok(),
                     quic: Some(conn.clone()),
                     tcp_connect,
+                    connect_host,
+                    fake_zone: Some(st.fake_zone.clone()),
+                    fake_udp: Some(st.fake_udp.clone()),
                     sni_peek: st
                         .profile_yaml
                         .as_deref()
@@ -1178,8 +1203,6 @@ impl AppState {
     /// caller can `await` it (utun FD closes only after the pump task drops).
     pub(super) fn clear_session(&mut self) -> Option<JoinHandle<()>> {
         self.clear_transport();
-        self.dns_cache.clear();
-        self.dns_neg.clear();
         let pump = self.pump.take().map(|h| {
             h.abort();
             h
@@ -1221,8 +1244,7 @@ impl AppState {
         if let Some(p) = &mut self.platform {
             p.parked = None;
         }
-        self.dns_epoch
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        self.invalidate_dns();
         if let Some(conn) = self.connection.as_ref() {
             crate::diagnostics::log_snapshot(
                 "teardown",
@@ -1246,14 +1268,12 @@ impl AppState {
         }
         self.tunnel_dns = None;
         self.connected = false;
+        self.tcp_connect_active = false;
+        self.connect_host = false;
         if let Some(conn) = self.connection.take() {
             conn.close(0u32.into(), b"disconnect");
         }
         self.endpoint = None;
-        if !self.want_connected {
-            self.dns_cache.clear();
-            self.dns_neg.clear();
-        }
         self.session_gen = self.session_gen.wrapping_add(1);
     }
 }

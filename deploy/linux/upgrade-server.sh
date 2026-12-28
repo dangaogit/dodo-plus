@@ -129,6 +129,13 @@ if [[ -x "${TARGET_BIN}" ]]; then
   OLD_VER="$("${TARGET_BIN}" --version 2>/dev/null | tr -d '\r' || echo "unknown")"
 fi
 
+SYSCTL_SRC="${LINUX_DIR}/99-dodo-plus.conf"
+if [[ "${MODE}" == "worker" ]]; then
+  SYSCTL_SRC="$0.conf"
+elif [[ ! -f "${SYSCTL_SRC}" ]]; then
+  SYSCTL_SRC="${ROOT}/99-dodo-plus.conf"
+fi
+
 if [[ "${MODE}" == "detach" ]]; then
   UNIT_NAME="dodo-server-upgrade-$(date -u '+%Y%m%d%H%M%S')-$$"
   # Copy staged binary into /usr/local/bin/.dodo-server.pending.<unit> before
@@ -138,6 +145,9 @@ if [[ "${MODE}" == "detach" ]]; then
   SCRIPT_COPY="${PREFIX}/bin/.dodo-server-upgrade.${UNIT_NAME}.sh"
   install -m 0700 -o root -g root "$0" "${SCRIPT_COPY}"
 
+  if [[ -f "${SYSCTL_SRC}" ]]; then
+    install -m 0644 -o root -g root "${SYSCTL_SRC}" "${SCRIPT_COPY}.conf"
+  fi
   log "PREFLIGHT_OK mode=detach unit=${UNIT_NAME} old='${OLD_VER}' new='${NEW_VER}'"
   if command -v systemd-run >/dev/null 2>&1; then
     systemd-run \
@@ -145,10 +155,10 @@ if [[ "${MODE}" == "detach" ]]; then
       --unit="${UNIT_NAME}" \
       --collect \
       --quiet \
-      /bin/bash -c "sleep 0.5; \"${SCRIPT_COPY}\" --_worker --bin \"${PENDING_BIN}\" --profile \"${PROFILE}\" --admin-sock \"${ADMIN_SOCK}\" --service \"${SERVICE}\" --log \"${LOG_FILE}\"; rc=\$?; rm -f \"${PENDING_BIN}\" \"${SCRIPT_COPY}\"; exit \$rc"
+      /bin/bash -c "sleep 0.5; \"${SCRIPT_COPY}\" --_worker --bin \"${PENDING_BIN}\" --profile \"${PROFILE}\" --admin-sock \"${ADMIN_SOCK}\" --service \"${SERVICE}\" --log \"${LOG_FILE}\"; rc=\$?; rm -f \"${PENDING_BIN}\" \"${SCRIPT_COPY}\" \"${SCRIPT_COPY}.conf\"; exit \$rc"
     echo "ok: launched detached systemd unit ${UNIT_NAME} (log: ${LOG_FILE})"
   else
-    setsid nohup /bin/bash -c "sleep 0.5; \"${SCRIPT_COPY}\" --_worker --bin \"${PENDING_BIN}\" --profile \"${PROFILE}\" --admin-sock \"${ADMIN_SOCK}\" --service \"${SERVICE}\" --log \"${LOG_FILE}\"; rc=\$?; rm -f \"${PENDING_BIN}\" \"${SCRIPT_COPY}\"; exit \$rc" \
+    setsid nohup /bin/bash -c "sleep 0.5; \"${SCRIPT_COPY}\" --_worker --bin \"${PENDING_BIN}\" --profile \"${PROFILE}\" --admin-sock \"${ADMIN_SOCK}\" --service \"${SERVICE}\" --log \"${LOG_FILE}\"; rc=\$?; rm -f \"${PENDING_BIN}\" \"${SCRIPT_COPY}\" \"${SCRIPT_COPY}.conf\"; exit \$rc" \
       </dev/null >>"${LOG_FILE}" 2>&1 &
     echo "ok: launched detached background worker pid=$! (log: ${LOG_FILE})"
   fi
@@ -156,6 +166,11 @@ if [[ "${MODE}" == "detach" ]]; then
 fi
 
 # Worker / foreground execution: atomic swap -> restart -> healthcheck -> auto-rollback.
+if [[ -f "${SYSCTL_SRC}" && -d /etc/sysctl.d ]]; then
+  install -m 0644 "${SYSCTL_SRC}" /etc/sysctl.d/99-dodo-plus.conf
+  sysctl -p /etc/sysctl.d/99-dodo-plus.conf >/dev/null || log "WARN some network settings were not applied"
+fi
+
 STAMP="$(date -u '+%Y%m%d-%H%M%S')"
 BACKUP_BIN=""
 if [[ -f "${TARGET_BIN}" ]]; then

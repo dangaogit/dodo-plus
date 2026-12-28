@@ -82,6 +82,7 @@ if command -v file >/dev/null; then
   fi
 fi
 
+cp deploy/linux/99-dodo-plus.conf "${STAGING}/deploy/linux/"
 cp deploy/linux/install-server.sh "${STAGING}/deploy/linux/"
 cp deploy/linux/upgrade-server.sh "${STAGING}/deploy/linux/"
 cp deploy/linux/dodo-server.service "${STAGING}/deploy/linux/"
@@ -104,6 +105,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 export DODO_SERVER_BIN="${DODO_SERVER_BIN:-${HERE}/bin/dodo-server}"
 for f in \
   "${HERE}/bin/dodo-server" \
+  "${HERE}/deploy/linux/99-dodo-plus.conf" \
   "${HERE}/deploy/linux/install-server.sh" \
   "${HERE}/deploy/linux/server.example.yaml" \
   "${HERE}/deploy/linux/dodo-server.service"
@@ -128,6 +130,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 export DODO_SERVER_BIN="${DODO_SERVER_BIN:-${HERE}/bin/dodo-server}"
 for f in \
   "${HERE}/bin/dodo-server" \
+  "${HERE}/deploy/linux/99-dodo-plus.conf" \
   "${HERE}/deploy/linux/upgrade-server.sh"
 do
   if [[ ! -e "$f" ]]; then

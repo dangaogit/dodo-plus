@@ -96,8 +96,28 @@ impl AsyncRead for Reader {
         cancelled(&mut this.cancel, cx)?;
         if this.start == this.end && !this.eof {
             if this.pending.is_none() {
+                if let Some(recv) = this.recv.as_mut() {
+                    let dst = out.initialize_unfilled();
+                    if let Some(poll) = recv.stream.poll_read_h2(cx, dst) {
+                        return match poll {
+                            Poll::Pending => Poll::Pending,
+                            Poll::Ready(Ok(Some(n))) => {
+                                out.advance(n);
+                                this.counter.fetch_add(n as u64, Ordering::Relaxed);
+                                Poll::Ready(Ok(()))
+                            }
+                            Poll::Ready(Ok(None)) => {
+                                recv.closed.fetch_or(1, Ordering::AcqRel);
+                                this.eof = true;
+                                Poll::Ready(Ok(()))
+                            }
+                            Poll::Ready(Err(e)) => Poll::Ready(Err(io_error(e))),
+                        };
+                    }
+                }
                 let mut recv = this.recv.take().expect("receive half");
                 let mut buffer = std::mem::take(&mut this.buffer);
+                buffer.resize(64 * 1024, 0);
                 this.pending = Some(Box::pin(async move {
                     let result = recv
                         .stream
@@ -170,7 +190,19 @@ impl AsyncWrite for Writer {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let len = data.len().min(16 * 1024);
+        if let Some(send) = this.send.as_mut() {
+            if let Some(poll) = send.stream.poll_write_h2(cx, data) {
+                return match poll {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(len)) => {
+                        this.counter.fetch_add(len as u64, Ordering::Relaxed);
+                        Poll::Ready(Ok(len))
+                    }
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(io_error(e))),
+                };
+            }
+        }
+        let len = data.len().min(64 * 1024);
         let bytes = bytes::Bytes::copy_from_slice(&data[..len]);
         let mut send = this.send.take().expect("send half");
         this.pending = Some(Box::pin(async move {
@@ -227,7 +259,7 @@ pub(crate) fn halves_counted(
                 closed: closed.clone(),
             }),
             pending: None,
-            buffer: vec![0; 16 * 1024],
+            buffer: Vec::new(),
             start: 0,
             end: 0,
             eof: false,

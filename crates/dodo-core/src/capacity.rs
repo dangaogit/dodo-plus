@@ -21,9 +21,11 @@ pub const MAX_PROXY_FLOWS: u32 = MAX_BIDI - CONTROL_STREAMS;
 pub const OUTBOUND_SOCKET_BYTES: u64 = MIB;
 /// Realistic per-UDP-NAT-socket reservation (no 512 KiB smoltcp TCP buffers).
 pub const UDP_SOCKET_BYTES: u64 = 128 * 1024;
-/// CONNECT's two 16 KiB splice buffers plus task/adapter state. Transport
-/// receive/send windows are already reserved at the physical connection level.
-pub const CONNECT_FLOW_BYTES: u64 = 64 * 1024;
+/// H2 applies this limit per stream, independently of the connection window.
+pub const H2_SEND_BUFFER_BYTES: usize = 64 * 1024;
+/// Two 32 KiB splice buffers, bounded H2 send queue and task/adapter state.
+pub const CONNECT_FLOW_BYTES: u64 = 96 * 1024 + H2_SEND_BUFFER_BYTES as u64;
+pub const QUIC_DATAGRAM_BUFFER_BYTES: usize = 1024 * 1024;
 pub const DNS_PENDING_BYTES: u64 = 1024;
 /// Decode buffer, one packet/encoded reply in flight, H2 send staging and relay
 /// bookkeeping. Reply channel slots are reserved separately at maximum IP size.
@@ -44,8 +46,8 @@ impl ResourceBudget {
         let memory_envelope_bytes = local.memory_bytes / 2;
         Self {
             memory_envelope_bytes,
-            transport_memory_bytes: memory_envelope_bytes / 4,
-            outbound_memory_bytes: memory_envelope_bytes / 2,
+            transport_memory_bytes: memory_envelope_bytes * 3 / 8,
+            outbound_memory_bytes: memory_envelope_bytes * 3 / 8,
             stream_memory_bytes: memory_envelope_bytes / 4,
             fd_headroom: (local.fd_soft.saturating_mul(4) / 5)
                 .saturating_sub(local.fd_open)
@@ -60,14 +62,19 @@ pub fn h2_frame_reservation(window: u32) -> u64 {
     (u64::from(window) / 2).clamp(32 * 1024, 2 * MIB)
 }
 
-/// Receive bytes + connection send bytes + short-frame overhead + TLS/QUIC
-/// bookkeeping, including metadata for all accepted-but-unhandled streams.
+/// H2 send staging is charged separately to the CONNECT or packet stream.
+fn h2_reservation(window: u32, max_streams: u32) -> u64 {
+    u64::from(window) + h2_frame_reservation(window) + 256 * 1024 + u64::from(max_streams) * 1024
+}
+
+/// QUIC has independent connection-wide send and receive windows plus two
+/// datagram queues. Also used as a conservative common client reservation.
 pub fn transport_reservation(window: u32, max_streams: u32) -> u64 {
     2 * u64::from(window)
-        // QUIC send/receive buffers, bounded fragment reassembly and delayed copies.
-        + h2_frame_reservation(window).max(2 * MIB + 160 * 1024)
+        + 2 * QUIC_DATAGRAM_BUFFER_BYTES as u64
+        + 160 * 1024
         + 256 * 1024
-        + u64::from(max_streams) * 16 * 1024
+        + u64::from(max_streams) * 1024
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +233,7 @@ pub struct ServerLimits {
     pub max_tunnel_streams: u32,
     pub resources: ResourceBudget,
     pub transport_reservation_bytes: u64,
+    pub quic_reservation_bytes: u64,
     pub stream_reservation_bytes: u64,
     pub capabilities: ServerCapabilities,
     pub max_tcp_connections: u32,
@@ -281,24 +289,48 @@ impl ServerCapacity {
             (resources.stream_memory_bytes / stream_reservation_bytes).min(16384) as u32;
         let effective_bidi = requested_bidi;
         let owner_slots = (clients.max(1) as u64).saturating_add(2);
-        // Reserve datagram buffers before stream metadata. On small cgroups,
-        // reduce the advertised stream ceiling as well as the receive window.
+        // Reserve a healthy receive window floor before allocating stream
+        // metadata so 1 GiB hosts do not starve connection windows to 64 KiB.
+        let floor_window = if resources.transport_memory_bytes / owner_slots
+            >= transport_reservation((2 * MIB) as u32, CONTROL_STREAMS)
+        {
+            (2 * MIB) as u32
+        } else {
+            64 * 1024
+        };
         let metadata_slots = (resources.transport_memory_bytes / owner_slots)
-            .saturating_sub(transport_reservation(64 * 1024, 0))
-            / (16 * 1024);
-        let effective_bidi = effective_bidi.min(metadata_slots.min(u64::from(MAX_BIDI)) as u32);
+            .saturating_sub(transport_reservation(floor_window, 0))
+            / 1024;
+        let mut effective_bidi = effective_bidi.min(metadata_slots.min(u64::from(MAX_BIDI)) as u32);
+        if clients >= 16 && local.memory_bytes < 2 * 1024 * MIB {
+            effective_bidi = effective_bidi.min(max_tunnel_streams);
+        }
+        let target_pool_channels = self.max_tcp_channels.unwrap_or(16).min(4);
+        let desired_pool_slots = (clients.max(1) as u64)
+            .saturating_mul(1 + u64::from(target_pool_channels))
+            .saturating_add(2);
+        let slot_divisor = if self.connection_window_mib.is_none()
+            && target_pool_channels > 0
+            && resources.transport_memory_bytes / desired_pool_slots
+                >= h2_reservation((2 * MIB) as u32, effective_bidi)
+        {
+            desired_pool_slots
+        } else {
+            owner_slots
+        };
         let mut connection_window = u64::from(self.connection_window_mib.unwrap_or(16)) * MIB;
         connection_window = connection_window.clamp(64 * 1024, 64 * MIB);
         // At most 1024 iterations, only during startup. The final role's full
         // window and DATA overhead are reserved even during authentication.
         while connection_window > 64 * 1024
-            && transport_reservation(connection_window as u32, effective_bidi)
-                > resources.transport_memory_bytes / owner_slots
+            && (h2_reservation(connection_window as u32, effective_bidi)
+                > resources.transport_memory_bytes / slot_divisor
+                || transport_reservation(connection_window as u32, effective_bidi)
+                    > resources.transport_memory_bytes / owner_slots)
         {
             connection_window = connection_window.saturating_sub(64 * 1024).max(64 * 1024);
         }
-        let transport_reservation_bytes =
-            transport_reservation(connection_window as u32, effective_bidi);
+        let transport_reservation_bytes = h2_reservation(connection_window as u32, effective_bidi);
         let transport_fd_share = resources.fd_headroom / 8;
         let transport_cap = transport_fd_share
             .min(resources.transport_memory_bytes / transport_reservation_bytes)
@@ -334,6 +366,7 @@ impl ServerCapacity {
             max_tunnel_streams,
             resources,
             transport_reservation_bytes,
+            quic_reservation_bytes: transport_reservation(connection_window as u32, effective_bidi),
             stream_reservation_bytes,
             capabilities: ServerCapabilities {
                 max_tcp_channels: self
@@ -425,13 +458,23 @@ impl ClientCapacity {
             .main_budget_mib
             .map_or(MIB, |n| u64::from(n) * MIB)
             .clamp(MIB, (memory / 128).clamp(MIB, 16 * MIB)) as u32;
+        let auto_stream_window = if memory >= 4 * 1024 * MIB {
+            8 * MIB
+        } else {
+            4 * MIB
+        };
+        let auto_connection_window = if memory >= 4 * 1024 * MIB {
+            32 * MIB
+        } else {
+            16 * MIB
+        };
         let stream_window_bytes =
             self.stream_window_kib
-                .map_or(4 * MIB, |n| u64::from(n) * 1024)
+                .map_or(auto_stream_window, |n| u64::from(n) * 1024)
                 .clamp(64 * 1024, (memory / 128).clamp(64 * 1024, 16 * MIB)) as u32;
         let connection_window_bytes =
             self.connection_window_mib
-                .map_or(16 * MIB, |n| u64::from(n) * MIB)
+                .map_or(auto_connection_window, |n| u64::from(n) * MIB)
                 .clamp(MIB, (memory / 32).clamp(MIB, 64 * MIB)) as u32;
         // Reply slots carry complete raw IP packets, so reserve their worst
         // case even for small DNS packets. The remaining outbound partition is
@@ -681,6 +724,37 @@ mod tests {
         assert!(limits.max_tunnel_streams > 100);
         assert_eq!(limits.reply_queue_packets, 8);
         assert!(limits.capabilities.max_proxy_flows <= limits.max_tunnel_streams.saturating_sub(1));
+    }
+
+    #[test]
+    fn one_gib_eight_client_server_retains_multi_mib_windows_and_tcp_pool() {
+        let local = Resources {
+            memory_bytes: 1024 * MIB,
+            fd_soft: 65536,
+            fd_open: 32,
+        };
+        let limits = ServerCapacity::default().resolve_for_clients(&local, 8);
+        assert!(
+            limits.quic_reservation_bytes
+                >= 2 * u64::from(limits.connection_window_bytes)
+                    + 2 * QUIC_DATAGRAM_BUFFER_BYTES as u64
+        );
+        assert!(limits.quic_reservation_bytes * 10 <= limits.resources.transport_memory_bytes);
+        assert!(
+            limits.connection_window_bytes >= (2 * MIB) as u32,
+            "1 GiB / 8-client server must not collapse window to 64 KiB: {}",
+            limits.connection_window_bytes
+        );
+        assert!(
+            limits.stream_window_bytes >= (2 * MIB) as u32,
+            "stream window too small: {}",
+            limits.stream_window_bytes
+        );
+        assert!(
+            limits.max_transport_connections >= 8 * 5 + 2,
+            "must admit 8 clients with 4 H2 data channels each: {}",
+            limits.max_transport_connections
+        );
     }
 
     #[test]

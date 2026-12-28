@@ -46,7 +46,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(8);
 // single flow to about 1.5Mbit/s at the incident's 177ms RTT.
 const INGRESS_PACKETS: usize = 64;
 const TCP_BUFFER: usize = 256 * 1024;
-const SPLICE_BUFFER: usize = 8 * 1024;
+const SPLICE_BUFFER: usize = 64 * 1024;
 #[cfg(test)]
 const DEFAULT_WINDOW: u16 = 65535;
 
@@ -122,10 +122,15 @@ pub type EgressWriter = Box<dyn AsyncWrite + Send + Unpin>;
 pub type ConnectFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<EgressStream>> + Send + 'a>>;
 
-/// Byte-oriented egress seam. The opener resolves only after the remote target
-/// accepted CONNECT, so smoltcp cannot acknowledge SYN before target admission.
+/// By default the relay waits for remote admission before acknowledging SYN.
+/// A pipelined opener permits the local handshake immediately and checks
+/// remote admission on the first read, allowing the first write to overlap it.
 pub trait TunnelOpener: Send + Sync {
     fn connect(&self, destination: SocketAddrV4) -> ConnectFuture<'_>;
+
+    fn connect_pipelined(&self, _destination: SocketAddrV4) -> Option<ConnectFuture<'_>> {
+        None
+    }
 }
 
 pub struct EgressStream {
@@ -725,13 +730,17 @@ async fn run_flow(
         Egress::Deferred(route) => Some(route.clone()),
         _ => None,
     };
-    let mut stream = if deferred.is_some() {
+    let pipelined = match (&egress, dest) {
+        (Egress::Tunnel(opener), SocketAddr::V4(v4)) => opener.connect_pipelined(v4),
+        _ => None,
+    };
+    let mut stream = if deferred.is_some() || pipelined.is_some() {
         None
     } else {
         let connect = tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(()),
-            result = timeout(CONNECT_TIMEOUT, connect_egress(dest, egress)) => result,
+            result = timeout(CONNECT_TIMEOUT, connect_egress(dest, egress.clone())) => result,
         };
         match connect {
             Ok(Ok(stream)) => Some(stream),
@@ -777,8 +786,30 @@ async fn run_flow(
     socket.listen((key.dst, key.dport))?;
     let mut sockets = SocketSet::new(vec![]);
     let handle = sockets.add(socket);
-    let mut from_target = [0; SPLICE_BUFFER];
-    let mut to_target = [0; SPLICE_BUFFER];
+    if let Some(pipelined_fut) = pipelined {
+        // Complete the local SYN -> SYN-ACK immediately while opening the
+        // pipelined tunnel stream so the client's first payload (e.g. TLS
+        // ClientHello) can be pipelined in the same RTT.
+        iface.poll(StackInstant::ZERO, &mut device, &mut sockets);
+        let connect = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = timeout(CONNECT_TIMEOUT, pipelined_fut) => result,
+        };
+        match connect {
+            Ok(Ok(opened)) => stream = Some(opened),
+            failure => {
+                if let Ok(Err(error)) = &failure {
+                    debug!(%dest, %error, "pipelined TCP tunnel connect failed");
+                }
+                sockets.get_mut::<tcp::Socket>(handle).abort();
+                iface.poll(stack_now(origin), &mut device, &mut sockets);
+                return Ok(());
+            }
+        }
+    }
+    let mut from_target = vec![0u8; SPLICE_BUFFER];
+    let mut to_target = vec![0u8; SPLICE_BUFFER];
     let (mut write_start, mut write_end) = (0, 0);
     let mut target_eof = false;
     let mut target_write_closed = false;

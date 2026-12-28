@@ -328,7 +328,7 @@ pub async fn handle_session_with_preauth(
                 "TCP attach required"
             );
             let group = runtime.pools.lock().unwrap().attach(ticket, conn.clone())?;
-            conn.set_receive_window(runtime.limits.connection_window_bytes / group.member_count());
+            conn.set_receive_window(runtime.limits.connection_window_bytes);
             send.write_all(b"ATTACHED\n").await?;
             send.finish()?;
             Some(group)
@@ -350,6 +350,7 @@ pub async fn handle_session_with_preauth(
                     .features
                     .push(dodo_transport::PATH_PROBE_FEATURE.into());
                 capabilities.features.push(dodo_transport::CLOUD_RULES_FEATURE.into());
+                capabilities.features.push(dodo_transport::CONNECT_HOST_FEATURE.into());
                 capabilities.features.push("tcp_connect".into());
                 if mode == DatapathMode::Udp {
                     capabilities.features.push("udp_datagram".into());
@@ -357,6 +358,11 @@ pub async fn handle_session_with_preauth(
             }
             if udp_pool_supported {
                 capabilities.features.push(UDP_POOL_FEATURE.into());
+            }
+            if conn.protocol() == "h2" {
+                capabilities
+                    .features
+                    .push(dodo_transport::POOL_ROTATE_FEATURE.into());
             }
             // Old readers explicitly reject version 2, despite accepting unknown fields.
             // H3 identifies an upgraded peer; legacy QUIC and H2 keep a v1 envelope.
@@ -419,6 +425,8 @@ pub async fn handle_session_with_preauth(
 
     authenticated.store(true, Ordering::Release);
     conn.mark_authenticated();
+    // Keep the initial H2 credit until CREATE or the first data stream
+    // establishes the role. Already advertised credit cannot be retracted.
     drop(preauth.take());
 
     struct EvidenceTask(tokio::task::JoinHandle<()>);
@@ -563,6 +571,29 @@ pub async fn handle_session_with_preauth(
                     });
                     continue;
                 }
+                if let StreamKind::ConnectHost(target) = kind {
+                    let group = member
+                        .clone()
+                        .or_else(|| runtime.pools.lock().unwrap().group(conn.stable_id()));
+                    if member.is_none() && group.is_none() {
+                        conn.set_receive_window(runtime.limits.connection_window_bytes);
+                    }
+                    let budget = group.as_ref().map_or(&local_streams, |g| &g.streams);
+                    let Ok(permit) = budget.clone().try_acquire_owned() else {
+                        let _ = pending.respond(503, Some("capacity")).await;
+                        continue;
+                    };
+                    let runtime = runtime.clone();
+                    streams.spawn(async move {
+                        let _permit = permit;
+                        if let Err(e) =
+                            datapath::connect_host_stream(pending, target, runtime).await
+                        {
+                            warn!(error = %e, "CONNECT-HOST stream failed");
+                        }
+                    });
+                    continue;
+                }
                 if kind == StreamKind::Pool
                     && member.is_none()
                     && conn.mode() == dodo_core::profile::TransportMode::TlsTcp
@@ -575,6 +606,10 @@ pub async fn handle_session_with_preauth(
                             anyhow::ensure!(
                                 streams.is_empty(),
                                 "create pool before opening data streams"
+                            );
+                            // Control connection only carries DNS/control once data members attach.
+                            conn.set_receive_window(
+                                runtime.limits.connection_window_bytes.min(256 * 1024),
                             );
                             runtime.pools.lock().unwrap().create_with_udp(
                                 conn.clone(),
@@ -590,6 +625,14 @@ pub async fn handle_session_with_preauth(
                                     .lock()
                                     .unwrap()
                                     .replace_ticket(conn.stable_id(), slot.parse()?)?,
+                            ]
+                        } else if let Some(slot) = text.trim().strip_prefix("ROTATE ") {
+                            vec![
+                                runtime
+                                    .pools
+                                    .lock()
+                                    .unwrap()
+                                    .rotate_ticket(conn.stable_id(), slot.parse()?)?,
                             ]
                         } else {
                             anyhow::bail!("invalid pool request")
@@ -630,8 +673,8 @@ pub async fn handle_session_with_preauth(
                     continue;
                 };
                 let runtime = runtime.clone();
-                let datagrams =
-                    (conn.protocol() == "h3" && kind == StreamKind::IpCapsule).then(|| conn.clone());
+                let datagrams = (conn.protocol() == "h3" && kind == StreamKind::IpCapsule)
+                    .then(|| conn.clone());
                 let maintenance = sweeper
                     .get_or_insert_with(dodo_core::sweep::SessionSweeper::new)
                     .clone();
@@ -1155,7 +1198,7 @@ mod tests {
             assert_eq!(runtime.tcp_connections.available_permits(), tcp_before - 1);
             assert_eq!(
                 runtime.outbound_memory.available_permits(),
-                weighted_before - 64
+                weighted_before - (dodo_core::capacity::CONNECT_FLOW_BYTES / 1024) as usize
             );
             assert_eq!(runtime.tunnel_streams.available_permits(), memory_before);
             assert_eq!(
@@ -1787,7 +1830,10 @@ mod tests {
         };
         let (mut css_send, mut css_recv) = c.open_stream(StreamKind::Connect(dst)).await.unwrap();
         let (mut origin, _) = listener.accept().await.unwrap();
-        css_send.write_all(b"GET /static/main.css\r\n\r\n").await.unwrap();
+        css_send
+            .write_all(b"GET /static/main.css\r\n\r\n")
+            .await
+            .unwrap();
 
         // Simulate virtual_dns::lookup_a cancelling an in-flight 400ms H3
         // POST /dodo/v1/ip hedge stream right after HEADERS are queued.
@@ -1815,10 +1861,7 @@ mod tests {
         origin.write_all(b"body{color:#fff}").await.unwrap();
         origin.shutdown().await.unwrap();
         css_send.finish().unwrap();
-        assert_eq!(
-            css_recv.read_to_end(64).await.unwrap(),
-            b"body{color:#fff}"
-        );
+        assert_eq!(css_recv.read_to_end(64).await.unwrap(), b"body{color:#fff}");
         c.close(0u32.into(), b"done");
     }
 
