@@ -11,6 +11,18 @@ pub(crate) fn resolve_limits(
     capsules: bool,
     ping_elapsed: Duration,
 ) -> ClientLimits {
+    // Elastic owners establish only the stable prefix before login completes.
+    // The authenticated SHARE response, not pre-auth PING latency, widens it.
+    if protocol == "h2"
+        && capacity.tcp_channels.is_none()
+        && peer.is_some_and(|p| {
+            p.features
+                .iter()
+                .any(|f| f == dodo_transport::POOL_FAIR_FEATURE)
+        })
+    {
+        return capacity.resolve(resources, peer);
+    }
     // The control PING waits for H2 response headers before sending its body,
     // so it takes about two RTTs on an idle connection. Keep the ordinary
     // four-channel automatic setting below roughly 100 ms RTT.
@@ -37,6 +49,57 @@ impl Drop for Building {
 }
 
 const DEFAULT_ROTATE_SECS: u64 = 1800;
+const SHARE_POLL: Duration = Duration::from_secs(5);
+
+pub(crate) struct FairShare {
+    max_total: usize,
+    physical_slots: usize,
+}
+
+pub(crate) fn fair_share(
+    capacity: &ClientCapacity,
+    resources: &Resources,
+    peer: Option<&ServerCapabilities>,
+    tcp_connect: bool,
+    base: u32,
+) -> Option<FairShare> {
+    let peer = peer?;
+    if !tcp_connect
+        || base != 4
+        || capacity.tcp_channels.is_some()
+        || !peer
+            .features
+            .iter()
+            .any(|f| f == dodo_transport::POOL_FAIR_FEATURE)
+    {
+        return None;
+    }
+    // PONG only grants the fixed pool. Reapply all local bounds to the
+    // largest possible SHARE grant before attempting any optional dials.
+    let mut expanded = peer.clone();
+    expanded.max_tcp_channels = 8;
+    let mut desired = capacity.clone();
+    desired.tcp_channels = Some(8);
+    let limits = desired.resolve(resources, Some(&expanded));
+    (limits.tcp_channels > base).then_some(FairShare {
+        max_total: limits.tcp_channels as usize,
+        physical_slots: limits.transport_connections.saturating_sub(1) as usize,
+    })
+}
+
+async fn query_share(control: &Connection, current: usize) -> Result<(usize, Option<String>)> {
+    let (mut send, mut recv) = control.open_stream(StreamKind::Pool).await?;
+    send.write_all(format!("SHARE {current}\n").as_bytes())
+        .await?;
+    send.finish()?;
+    let reply = recv.read_to_end(1024).await?;
+    let mut fields = std::str::from_utf8(&reply)?.split_ascii_whitespace();
+    ensure!(fields.next() == Some("SHARE"), "unexpected pool reply");
+    let target = fields.next().context("missing pool target")?.parse()?;
+    let ticket = fields.next().map(str::to_owned);
+    ensure!(fields.next().is_none(), "unexpected pool ticket count");
+    Ok((target, ticket))
+}
 
 fn rotate_interval_secs() -> u64 {
     std::env::var("DODO_H2_ROTATE_SECS")
@@ -68,6 +131,32 @@ pub async fn connect_with_rotation(
     protector: Option<Arc<dyn dodo_core::SocketProtector>>,
     pool_rotate: bool,
 ) -> Result<Connection> {
+    connect_with_policy(
+        control,
+        peer,
+        name,
+        tls,
+        limits,
+        count,
+        protector,
+        pool_rotate,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_with_policy(
+    control: Connection,
+    peer: SocketAddr,
+    name: &str,
+    tls: Arc<rustls::ClientConfig>,
+    limits: Limits,
+    count: u32,
+    protector: Option<Arc<dyn dodo_core::SocketProtector>>,
+    pool_rotate: bool,
+    share: Option<FairShare>,
+) -> Result<Connection> {
     let mut building = Building(vec![control.clone()]);
     let (mut send, mut recv) = control.open_stream(StreamKind::Pool).await?;
     send.write_all(format!("CREATE {count}\n").as_bytes())
@@ -83,7 +172,16 @@ pub async fn connect_with_rotation(
     ensure!(tickets.len() == count as usize, "server pool size mismatch");
     control.set_receive_window(limits.connection_window.min(256 * 1024));
     let name = name.to_owned();
+    // A retiring member may still own live streams. Its physical slot stays
+    // charged until the H2 driver exits, including during growth and rotation.
+    let physical = share
+        .as_ref()
+        .map(|s| Arc::new(tokio::sync::Semaphore::new(s.physical_slots)));
     let dial = async move |ticket: &str| -> Result<Connection> {
+        let permit = physical
+            .as_ref()
+            .map(|slots| slots.clone().try_acquire_owned())
+            .transpose()?;
         let c = dodo_transport::dial_h2_with_protector(
             peer,
             &name,
@@ -93,6 +191,9 @@ pub async fn connect_with_rotation(
         )
         .await?;
         let mut guard = Building(vec![c.clone()]);
+        if let Some(permit) = permit {
+            c.retain_resource_permit(permit)?;
+        }
         let (mut send, mut recv) = c.open_stream(StreamKind::Ping).await?;
         send.write_all(format!("ATTACH {ticket}\n").as_bytes())
             .await?;
@@ -196,6 +297,64 @@ pub async fn connect_with_rotation(
                 }
             });
         }
+        if let Some(share) = share {
+            // Extras carry CONNECT only. Keep the fixed members, UDP lanes,
+            // and their repair loops independent of optional capacity.
+            let weak = Arc::downgrade(pool);
+            let base = count as usize;
+            tokio::spawn(async move {
+                let mut last_rotation = tokio::time::Instant::now();
+                let mut rotation_interval = Duration::from_secs(rotate_secs);
+                loop {
+                    let current = {
+                        let Some(pool) = weak.upgrade() else { return };
+                        pool.prune_extras();
+                        base + pool.extra_count()
+                    };
+                    let adjust = async {
+                        let (target, ticket) = query_share(&control, current).await?;
+                        let target = target.min(share.max_total);
+                        if target < current {
+                            if let Some(pool) = weak.upgrade() {
+                                pool.trim_extras(target.saturating_sub(base));
+                            }
+                        } else if target > current {
+                            if let Some(ticket) = ticket {
+                                let _slot = handshake_slots.acquire().await?;
+                                let c = dial(&ticket).await?;
+                                if let Some(pool) = weak.upgrade() {
+                                    pool.push_extra(c);
+                                    return Ok(true);
+                                }
+                                c.close(0u32.into(), b"pool dropped");
+                            }
+                        } else if rotate_secs > 0
+                            && current > base
+                            && last_rotation.elapsed() >= rotation_interval
+                        {
+                            if let Some(pool) = weak.upgrade() {
+                                pool.retire_oldest_extra();
+                                last_rotation = tokio::time::Instant::now();
+                                rotation_interval =
+                                    Duration::from_secs(rotate_secs) / (current - base) as u32;
+                                return Ok(true);
+                            }
+                        }
+                        Ok::<_, anyhow::Error>(false)
+                    };
+                    tokio::select! {
+                        _ = control.closed() => return,
+                        result = tokio::time::timeout(Duration::from_secs(20), adjust) => {
+                            if matches!(result, Ok(Ok(true))) { continue; }
+                        }
+                    }
+                    tokio::select! {
+                        _ = control.closed() => return,
+                        _ = tokio::time::sleep(SHARE_POLL) => {}
+                    }
+                }
+            });
+        }
     }
     Ok(result)
 }
@@ -203,6 +362,114 @@ pub async fn connect_with_rotation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fair_share_requires_auto_connect_and_local_room() {
+        let resources = Resources {
+            memory_bytes: 8 << 30,
+            fd_soft: 8192,
+            fd_open: 32,
+        };
+        let mut peer = dodo_core::capacity::ServerCapacity::default()
+            .resolve(&resources)
+            .capabilities;
+        peer.max_tcp_channels = 4;
+        let mut capacity = ClientCapacity::default();
+        assert!(fair_share(&capacity, &resources, Some(&peer), true, 4).is_none());
+        peer.features.push(dodo_transport::POOL_FAIR_FEATURE.into());
+        assert!(fair_share(&capacity, &resources, Some(&peer), false, 4).is_none());
+        let grant = fair_share(&capacity, &resources, Some(&peer), true, 4).unwrap();
+        assert_eq!(grant.max_total, 8);
+        assert!(grant.max_total <= grant.physical_slots);
+        for limited in [
+            Resources {
+                memory_bytes: 1 << 30,
+                ..resources
+            },
+            Resources {
+                fd_soft: 126,
+                ..resources
+            },
+        ] {
+            assert!(fair_share(&capacity, &limited, Some(&peer), true, 4).is_none());
+        }
+        capacity.tcp_channels = Some(4);
+        assert!(fair_share(&capacity, &resources, Some(&peer), true, 4).is_none());
+    }
+
+    #[tokio::test]
+    async fn elastic_members_grow_and_drain_without_replacing_base() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let spec = dodo_core::TlsSpec::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let tls = dodo_transport::server_tls(&spec)?;
+        let server = async {
+            let accept = async || {
+                dodo_transport::accept_h2(
+                    listener.accept().await?.0,
+                    tls.clone(),
+                    Limits::default(),
+                )
+                .await
+            };
+            let owner = accept().await?;
+            let reply = async |request: &str, response: &str| -> Result<()> {
+                let (mut send, mut recv) = owner.accept_stream(StreamKind::Pool).await?;
+                assert_eq!(recv.read_to_end(1024).await?, request.as_bytes());
+                send.write_all(response.as_bytes()).await?;
+                send.finish()
+            };
+            let attach = async |ticket: &str| -> Result<Connection> {
+                let member = accept().await?;
+                let (mut send, mut recv) = member.accept_stream(StreamKind::Ping).await?;
+                assert_eq!(
+                    recv.read_to_end(1024).await?,
+                    format!("ATTACH {ticket}\n").as_bytes()
+                );
+                send.write_all(b"ATTACHED\n").await?;
+                send.finish()?;
+                Ok(member)
+            };
+            reply("CREATE 1\n", "POOL base\n").await?;
+            let base = attach("base").await?;
+            reply("SHARE 1\n", "SHARE 3 first\n").await?;
+            let first = attach("first").await?;
+            reply("SHARE 2\n", "SHARE 3 second\n").await?;
+            let second = attach("second").await?;
+            reply("SHARE 3\n", "SHARE 1\n").await?;
+            tokio::join!(first.closed(), second.closed());
+            Ok::<_, anyhow::Error>((owner, base))
+        };
+        let client = async {
+            let tls = dodo_transport::client_tls(&spec)?;
+            let control =
+                dodo_transport::dial_h2(addr, "localhost", tls.clone(), Limits::default()).await?;
+            connect_with_policy(
+                control,
+                addr,
+                "localhost",
+                tls,
+                Limits::default(),
+                1,
+                None,
+                false,
+                Some(FairShare {
+                    max_total: 3,
+                    physical_slots: 3,
+                }),
+            )
+            .await
+        };
+        let ((owner, base), pooled) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
+        assert_eq!(pooled.data_channels(), 1);
+        assert!(owner.close_reason().is_none() && base.close_reason().is_none());
+        pooled.close(0u32.into(), b"done");
+        Ok(())
+    }
 
     #[test]
     fn slow_h2_capsule_pool_only_widens_automatic_capacity_within_limits() {

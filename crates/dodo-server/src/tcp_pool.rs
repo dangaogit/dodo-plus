@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use dodo_transport::{Connection, H2Session};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -55,7 +55,9 @@ impl Member {
 pub struct Group {
     pub owner: Connection,
     pub streams: Arc<Semaphore>,
+    pub connects: Arc<AtomicUsize>,
     members: Mutex<Vec<Member>>,
+    extras: Mutex<Vec<Weak<H2Session>>>,
     udp_enabled: bool,
     udp: Mutex<Option<Arc<GroupUdp>>>,
 }
@@ -63,6 +65,15 @@ impl Group {
     pub fn member_count(&self) -> u32 {
         self.members.lock().unwrap().len() as u32
     }
+    pub fn is_extra(&self, conn: &Connection) -> bool {
+        self.extras
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Member::live)
+            .any(|c| c.stable_id() == conn.stable_id())
+    }
+
     pub fn udp_enabled(&self) -> bool {
         self.udp_enabled
     }
@@ -86,6 +97,9 @@ impl Group {
         if let Some(udp) = self.udp.lock().unwrap().take() {
             udp.close();
         }
+        for conn in self.extras.lock().unwrap().iter().filter_map(Member::live) {
+            conn.close(0u32.into(), b"owner session closed");
+        }
         for member in self.members.lock().unwrap().iter() {
             member.close();
         }
@@ -93,7 +107,7 @@ impl Group {
 }
 struct Ticket {
     group: Arc<Group>,
-    slot: usize,
+    slot: Option<usize>,
     expires: Instant,
 }
 #[derive(Default)]
@@ -109,7 +123,14 @@ impl Pools {
         max: usize,
         streams: usize,
     ) -> Result<Vec<String>> {
-        self.create_with_udp(owner, count, max, streams, false)
+        self.create_with_udp(
+            owner,
+            count,
+            max,
+            streams,
+            false,
+            Arc::new(AtomicUsize::new(0)),
+        )
     }
 
     pub fn create_with_udp(
@@ -119,6 +140,7 @@ impl Pools {
         max: usize,
         streams: usize,
         udp_enabled: bool,
+        connects: Arc<AtomicUsize>,
     ) -> Result<Vec<String>> {
         ensure!(
             count > 0 && count <= max,
@@ -131,6 +153,8 @@ impl Pools {
         let group = Arc::new(Group {
             owner: owner.clone(),
             streams: Arc::new(Semaphore::new(streams)),
+            connects,
+            extras: Mutex::new(Vec::new()),
             members: Mutex::new(vec![Member::default(); count]),
             udp_enabled,
             udp: Mutex::new(None),
@@ -142,7 +166,7 @@ impl Pools {
                     token.clone(),
                     Ticket {
                         group: group.clone(),
-                        slot,
+                        slot: Some(slot),
                         expires: Instant::now() + Duration::from_secs(300),
                     },
                 );
@@ -152,7 +176,57 @@ impl Pools {
         self.groups.insert(owner.stable_id(), group);
         Ok(tickets)
     }
+    /// One short-lived offer per owner. Issuing an offer never changes
+    /// membership, and the target is checked again after the TLS handshake.
+    pub fn share(
+        &mut self,
+        id: usize,
+        reported: usize,
+        runtime: &ServerRuntime,
+        online: usize,
+    ) -> Result<String> {
+        let group = self.groups.get(&id).context("unknown pool")?.clone();
+        let base = group.member_count() as usize;
+        ensure!(
+            runtime.elastic_enabled() && base == crate::capacity::BASE_CHANNELS,
+            "ineligible pool"
+        );
+        let target = runtime.channel_target(online);
+        self.tickets
+            .retain(|_, t| t.slot.is_some() || t.group.owner.stable_id() != id);
+        let mut extras = group.extras.lock().unwrap();
+        extras.retain(|weak| Member::live(weak).is_some());
+        let live = base + extras.len();
+        drop(extras);
+        // Draining streams still hold their reservation. Do not issue more
+        // tickets for the same capacity until the old driver has gone away.
+        if reported >= target || live >= target || reported != live {
+            return Ok(format!("SHARE {target}\n"));
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        self.tickets.insert(
+            token.clone(),
+            Ticket {
+                group,
+                slot: None,
+                expires: Instant::now() + Duration::from_secs(30),
+            },
+        );
+        Ok(format!("SHARE {target} {token}\n"))
+    }
+
+    #[cfg(test)]
     pub fn attach(&mut self, token: &str, conn: Connection) -> Result<Arc<Group>> {
+        self.attach_with_budget(token, conn, None, 0)
+    }
+
+    pub fn attach_with_budget(
+        &mut self,
+        token: &str,
+        conn: Connection,
+        runtime: Option<&ServerRuntime>,
+        online: usize,
+    ) -> Result<Arc<Group>> {
         let ticket = self
             .tickets
             .remove(token)
@@ -165,7 +239,39 @@ impl Pools {
             self.groups.contains_key(&ticket.group.owner.stable_id()),
             "pool ended"
         );
-        ticket.group.members.lock().unwrap()[ticket.slot].attach(&conn)?;
+        if let Some(slot) = ticket.slot {
+            let mut members = ticket.group.members.lock().unwrap();
+            let member = &mut members[slot];
+            // Limit simultaneous outstanding rotations to the two reserved
+            // handshakes, even when every old member has a long download.
+            if let Some(runtime) = runtime.filter(|r| r.elastic_enabled())
+                && let Some(old) = Member::live(&member.current)
+            {
+                let permit = runtime.rotation_drains.clone().try_acquire_owned()?;
+                member.attach(&conn)?;
+                old.retain_resource_permit(permit)?;
+            } else {
+                member.attach(&conn)?;
+            }
+        } else {
+            let runtime = runtime.context("missing pool budget")?;
+            let Connection::H2(session) = &conn else {
+                anyhow::bail!("elastic member requires H2")
+            };
+            let base = ticket.group.member_count() as usize;
+            let mut extra = ticket.group.extras.lock().unwrap();
+            extra.retain(|weak| Member::live(weak).is_some());
+            ensure!(
+                base + extra.len() < runtime.channel_target(online),
+                "share reduced"
+            );
+            if base + extra.len() >= runtime.limits.capabilities.max_tcp_channels as usize {
+                conn.reassign_h2_budget(
+                    runtime.extra_budget().context("elastic pool at capacity")?,
+                )?;
+            }
+            extra.push(Arc::downgrade(session));
+        }
         Ok(ticket.group)
     }
     pub fn group(&self, id: usize) -> Option<Arc<Group>> {
@@ -192,13 +298,13 @@ impl Pools {
             }
         }
         self.tickets
-            .retain(|_, t| !(t.group.owner.stable_id() == id && t.slot == slot));
+            .retain(|_, t| !(t.group.owner.stable_id() == id && t.slot == Some(slot)));
         let token = uuid::Uuid::new_v4().to_string();
         self.tickets.insert(
             token.clone(),
             Ticket {
                 group,
-                slot,
+                slot: Some(slot),
                 expires: Instant::now() + Duration::from_secs(30),
             },
         );

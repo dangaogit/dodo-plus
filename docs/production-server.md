@@ -51,9 +51,15 @@ Then place TLS files (keeping `ca.key` at `/etc/dodo-plus/ca.key` with `0600 roo
 sudo systemctl start dodo-server
 ```
 
-Unit: [`deploy/linux/dodo-server.service`](../deploy/linux/dodo-server.service) (`--require-session --max-clients 32`)  
+Unit: [`deploy/linux/dodo-server.service`](../deploy/linux/dodo-server.service) (`--require-session --max-clients 8`)
 Profile: [`deploy/linux/server.example.yaml`](../deploy/linux/server.example.yaml)  
 Packager: [`scripts/package-linux-amd64.sh`](../scripts/package-linux-amd64.sh)
+
+New installations default to eight concurrent authenticated sessions. Automatic
+H2 clients can share additional TCP members at low occupancy. See the
+[allocation table](datapath-capacity.md#four-active-clients-eight-authenticated-sessions).
+Existing systemd units and drop-ins retain explicit `--max-clients` arguments
+when upgrading the binary. An explicit value other than eight keeps the static policy.
 
 ## Observability
 

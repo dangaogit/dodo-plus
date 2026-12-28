@@ -20,7 +20,10 @@ def main():
     parser.add_argument('--bin-dir', type=Path, default=Path(__file__).resolve().parents[1] / 'target/debug')
     parser.add_argument('--cycles', type=int, default=10)
     parser.add_argument('--legacy', action='store_true', help='disable server pool capability and verify single-connection fallback')
+    parser.add_argument('--fair', action='store_true', help='exercise the default 4/8 policy with nine isolated clients')
     args = parser.parse_args()
+    if args.fair and args.legacy:
+        parser.error('--fair requires a pool')
     root = args.artifacts.resolve()
     root.mkdir(parents=True, exist_ok=True)
     procs, files, sockets = [], [], []
@@ -89,9 +92,16 @@ def main():
             'auth': {'require_session': True, 'users': [{'name': 'alice', 'password_hash': password_hash}], 'tokens': ['m1-test-token']},
             'datapath': 'udp', 'sni': 'localhost', 'capacity': {'max_tcp_channels': 0 if args.legacy else 8},
         }
+        if args.fair:
+            server_profile['auth']['users'].extend(
+                {'name': f'peer{i}', 'password_hash': password_hash} for i in range(2, 10))
         sp = root / 'server.json'
         sp.write_text(json.dumps(server_profile))
-        server = spawn('server', [args.bin_dir / 'dodo-server', '--profile', sp, '--allow-local-egress', '--admin-sock', root / 'admin.sock'])
+        server_cmd = [args.bin_dir / 'dodo-server', '--profile', sp, '--allow-local-egress', '--admin-sock', root / 'admin.sock']
+        if not args.fair:
+            # Exercise the original static pool contract separately.
+            server_cmd.extend(['--max-clients', '32'])
+        server = spawn('server', server_cmd)
         wait_socket(root / 'admin.sock', server)
         profile = {
             'kind': 'client', 'remote': f'127.0.0.1:{blackhole.getsockname()[1]}',
@@ -116,6 +126,53 @@ def main():
         assert status['transport']['active'] == 'tls_tcp', status
         assert 'alice' in admin('list')
         print('PASS: verified CA + AUTH and active TCP status')
+
+        if args.fair:
+            controls = [control]
+            generations = [status['session_gen']]
+
+            def wait_channels(expected):
+                deadline = time.monotonic() + 16
+                while True:
+                    snapshots = [request(path, {'op': 'get_status'}) for path in controls]
+                    assert [x['session_gen'] for x in snapshots] == generations, 'unexpected reconnect'
+                    assert all(x['connected'] and x['transport']['reserved_channels'] == 1 for x in snapshots)
+                    channels = [x['transport']['data_channels'] for x in snapshots]
+                    if channels == [expected] * len(controls):
+                        break
+                    assert time.monotonic() < deadline, (expected, channels)
+                    time.sleep(.1)
+                assert int(admin('count')) == len(controls)
+                print(f'PASS: {len(controls)} owners, data channels {channels}', flush=True)
+
+            wait_channels(8)
+            for i in range(2, 10):
+                base = root / f'peer{i}'
+                base.mkdir(exist_ok=True)
+                (base / 'prefs.json').write_text(json.dumps({'flush_dns_on_start': False}))
+                src = base / 'client.json'
+                src.write_text(json.dumps({**profile, 'auth': {'username': f'peer{i}', 'password': 'testpass'}}))
+                path = base / 'c.sock'
+                proc = spawn(f'peer{i}', [args.bin_dir / 'dodo-client', '--profile', src,
+                                         '--no-helper', '--no-tun-pump', '--control-sock', path], base)
+                wait_socket(path, proc)
+                response = request(path, {'op': 'connect'})
+                if i == 9:
+                    assert response['op'] == 'error' and int(admin('count')) == 8, response
+                    stop(proc)
+                    print('PASS: ninth owner rejected')
+                    break
+                assert response.get('connected'), response
+                controls.append(path)
+                generations.append(request(path, {'op': 'get_status'})['session_gen'])
+                if i >= 4:
+                    wait_channels(32 // i)
+            while len(controls) > 4:
+                assert not request(controls.pop(), {'op': 'disconnect'})['connected']
+                generations.pop()
+            wait_channels(8)
+            print('PASS: four remaining owners expanded without reconnecting')
+            return
 
         if args.legacy:
             assert status['transport']['data_channels'] == 0 and status['transport']['reserved_channels'] == 0

@@ -1,10 +1,28 @@
 # Datapath capacity
 
-Client `capacity.tcp_channels` is null for automatic sizing or an integer 1–64, excluding one reserved DNS/control connection. Automatic mode targets up to four data members. An H2 session that negotiates UDP Capsules and measures at least 200 ms for the control PING exchange targets up to eight. This exchange includes stream opening and takes roughly two network round trips on an idle connection. Server `capacity.max_tcp_channels` accepts 0–64 (default 16, with 0 disabling pooling). Peer capacity, local file descriptors, memory, receive windows and `--max-clients` constrain the actual ceiling. Explicit values exceeding peer or local capacity are rejected. Physical TCP sockets and logical sessions have separate admission limits, and members share the existing stream allowance. See [ADR 0006](adr/0006-tcp-connection-group.md) and [transport protocol](transport-protocol.md).
+Client `capacity.tcp_channels` is null for automatic sizing or an integer 1–64, excluding one reserved DNS/control connection. Automatic mode establishes up to four fixed data members. Without elastic sharing, an H2 session that negotiates UDP Capsules and measures at least 200 ms for the control PING exchange targets up to eight. This exchange includes stream opening and takes roughly two network round trips on an idle connection. Server `capacity.max_tcp_channels` accepts 0–64 (default 16, with 0 disabling pooling). Peer capacity, local file descriptors, memory, receive windows and `--max-clients` constrain the actual ceiling. Explicit values exceeding peer or local capacity are rejected. Physical TCP sockets and logical sessions have separate admission limits, and members share the existing stream allowance. See [ADR 0006](adr/0006-tcp-connection-group.md) and [transport protocol](transport-protocol.md).
 
 With UDP Capsules and TCP CONNECT enabled, pools of four or more members leave the first data member available for the preferred first CONNECT stream without competing ordinary UDP traffic. With negotiated `udp_pool_v1`, ready data members share one bounded UDP queue and one NAT per authenticated group. The group reservation covers its reply queue and first active lane. Each additional active lane acquires another process stream permit. For older Capsule peers each UDP endpoint stays on a stable data member. Each such shard reserves up to eight packet slots and can borrow from the remaining queue budget. Both modes count queued and in-flight packets toward the same cap. TCP CONNECT can use every data member.
 
 The implementation ceiling is **1024 concurrent QUIC bidirectional streams per connection**, with **1008 PROXY TCP flow slots** and 16 slots reserved for the main tunnel, authentication and control. This is an admission ceiling, not a throughput guarantee. Active and pending-open flows both count. QUIC still enforces the peer's actual stream credit.
+
+## Four active clients, eight authenticated sessions
+
+The default `--max-clients 8` policy counts authenticated owners across H2 and QUIC. Attached data sockets never add users. The ninth distinct login is rejected. Reconnecting with the same account still replaces the old session. Explicit values other than eight retain static pool sizing.
+
+When both endpoints support `pool_fair_v1`, automatic H2 CONNECT uses four fixed members and adds TCP-only connections when local and server resources allow. The target is `floor(32 / max(4, online))`, capped by the configured channel limit. Manual channel counts and older clients use the fixed pool contract. Control/DNS and UDP lanes stay on their original paths. Inspect `get_status.transport.data_channels` for the live count and `datapath.capacity.tcp_channels` for the fixed member count.
+
+| Authenticated owners | Target data channels per automatic H2 pool | CONNECT admission per owner with 1214 global slots |
+|---:|---:|---:|
+| 1–4 | 8 | May borrow unused slots, subject to the negotiated stream ceiling |
+| 5 | 6 | 242 |
+| 6 | 5 | 202 |
+| 7 | 4 | 173 |
+| 8 | 4 | 151 |
+
+From the fifth owner onward, new CONNECT and ConnectHost attempts share a per-owner ceiling of `max(1, floor(max_tcp_connections / online))`. Pending and active connections count across the control socket and all attached or draining members. Over-quota owners keep existing streams. The next attempt sees the latest owner count. Global TCP, socket and memory permits can still run out first. These are admission limits, with no per-user bandwidth guarantee. UDP NAT and legacy packet traffic keep their shared process budgets.
+
+For a 1055 MiB server with 42 standard transport slots, 40 cover the eight control connections and their four fixed members each. Two slots provide rotation headroom. Extra members beyond the static share exchange their handshake reservations for spare FDs and whole packet-stream memory permits. A 4.625 MiB H2 connection borrows six 896 KiB permits, including while it drains. Sixteen extras leave 54 of the 150 packet-stream reservations for other uses. Growth can fail under pressure without disturbing the fixed pool. A host whose static pool already supports eight channels uses its normal transport reservations.
 
 ## Client settings
 
@@ -74,6 +92,7 @@ Ordinary established PROXY flows are **never collected merely for being idle**. 
 cargo test -p dodo-core -p dodo-client -p dodo-server -p dodo-bridge
 cargo build -p dodo-client -p dodo-server
 python3 scripts/verify-capacity.py
+python3 scripts/verify-tls-tcp.py --fair  # nine loopback clients, no TUN or helper
 # Optional full TCP egress acceptance; needs nofile >=4096:
 cargo test -p dodo-server tcp_egress_at_1008_live_streams -- --ignored
 ```

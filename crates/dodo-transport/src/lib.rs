@@ -91,6 +91,7 @@ pub fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
 pub const PATH_PROBE_FEATURE: &str = "path_probe_v1";
 pub const CLOUD_RULES_FEATURE: &str = "cloud_rules_v1";
 pub const CONNECT_HOST_FEATURE: &str = "connect_host_v1";
+pub const POOL_FAIR_FEATURE: &str = "pool_fair_v1";
 pub const POOL_ROTATE_FEATURE: &str = "pool_rotate_v1";
 
 pub(crate) fn is_valid_connect_host(host: &str) -> bool {
@@ -413,6 +414,9 @@ pub enum Connection {
 
 pub struct ConnectionPool {
     control: Connection,
+    // The prefix has stable slot numbers for UDP lanes and REPLACE. Only
+    // CONNECT uses the elastic tail, which can drain independently.
+    base_count: usize,
     data: std::sync::RwLock<Vec<Connection>>,
     next: AtomicUsize,
     shared_udp: AtomicBool,
@@ -443,6 +447,10 @@ impl ConnectionPool {
     /// alive until their streams finish, even after the last pool handle drops.
     pub fn rotate_member(&self, slot: usize, conn: Connection) {
         let old = std::mem::replace(&mut self.data.write().unwrap()[slot], conn);
+        self.retire(old);
+    }
+
+    fn retire(&self, old: Connection) {
         if let Connection::H2(session) = old {
             session.retired.send_replace(true);
             // The old driver still belongs to the session. Observe its
@@ -466,15 +474,56 @@ impl ConnectionPool {
             });
         }
     }
+    pub fn extra_count(&self) -> usize {
+        self.data.read().unwrap().len() - self.base_count
+    }
+
+    pub fn push_extra(&self, conn: Connection) {
+        self.data.write().unwrap().push(conn);
+    }
+
+    pub fn trim_extras(&self, keep: usize) {
+        let mut data = self.data.write().unwrap();
+        let first = self.base_count.saturating_add(keep);
+        if first < data.len() {
+            for old in data.drain(first..) {
+                self.retire(old);
+            }
+        }
+    }
+
+    pub fn retire_oldest_extra(&self) {
+        let mut data = self.data.write().unwrap();
+        if data.len() > self.base_count {
+            self.retire(data.remove(self.base_count));
+        }
+    }
+
+    pub fn prune_extras(&self) {
+        let mut data = self.data.write().unwrap();
+        for i in (self.base_count..data.len()).rev() {
+            if data[i].close_reason().is_some() {
+                data.remove(i);
+            }
+        }
+    }
+
     pub fn members(&self) -> Vec<Connection> {
-        self.data.read().unwrap().clone()
+        self.data.read().unwrap()[..self.base_count].to_vec()
     }
     pub fn member(&self, slot: usize) -> Option<Connection> {
-        self.data.read().unwrap().get(slot).cloned()
+        self.data.read().unwrap()[..self.base_count]
+            .get(slot)
+            .cloned()
     }
-    fn next_member(&self) -> Result<Connection> {
+    fn next_member(&self, connect: bool) -> Result<Connection> {
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         let data = self.data.read().unwrap();
+        let data = if connect {
+            &data[..]
+        } else {
+            &data[..self.base_count]
+        };
         // A stalled request must not hold references to unrelated retiring
         // members, which would keep their SendRequests alive.
         (0..data.len())
@@ -554,6 +603,22 @@ impl Connection {
         }
     }
 
+    /// Reclassify a preauthenticated H2 socket after an elastic ATTACH.
+    /// Acquire the new FD and memory reservations before releasing the old
+    /// ones. The driver keeps both replacements until its final shutdown.
+    pub fn reassign_h2_budget(
+        &self,
+        permits: [tokio::sync::OwnedSemaphorePermit; 2],
+    ) -> Result<()> {
+        let Self::H2(c) = self else {
+            bail!("H2 connection required")
+        };
+        let mut held = c.resource_permits.lock().unwrap();
+        ensure!(held.len() == 2, "expected physical and memory permits");
+        *held = Vec::from(permits);
+        Ok(())
+    }
+
     pub fn pooled(control: Connection, data: Vec<Connection>) -> Result<Self> {
         ensure!(
             !data.is_empty()
@@ -563,6 +628,7 @@ impl Connection {
         );
         Ok(Self::Pool(Arc::new(ConnectionPool {
             control,
+            base_count: data.len(),
             data: std::sync::RwLock::new(data),
             next: AtomicUsize::new(0),
             shared_udp: AtomicBool::new(false),
@@ -739,7 +805,7 @@ impl Connection {
             StreamKind::Ip
         };
         if let Self::Pool(p) = self {
-            return p.next_member()?.open_stream(kind).await;
+            return p.next_member(false)?.open_stream(kind).await;
         }
         self.open_stream(kind).await
     }
@@ -751,7 +817,7 @@ impl Connection {
                     "UDP lane requires an attached H2 member"
                 );
                 if matches!(kind, StreamKind::Connect(_) | StreamKind::ConnectHost(_)) {
-                    Box::pin(p.next_member()?.open_stream(kind)).await
+                    Box::pin(p.next_member(true)?.open_stream(kind)).await
                 } else {
                     Box::pin(p.control.open_stream(kind)).await
                 }
@@ -825,7 +891,7 @@ impl Connection {
             "pipelined open requires Connect or ConnectHost"
         );
         match self {
-            Self::Pool(p) => Box::pin(p.next_member()?.open_connect_pipelined(kind)).await,
+            Self::Pool(p) => Box::pin(p.next_member(true)?.open_connect_pipelined(kind)).await,
             Self::H3(c) => c.open(kind, true).await,
             Self::Quic(_) => bail!("legacy QUIC does not support CONNECT"),
             Self::H2(c) => {

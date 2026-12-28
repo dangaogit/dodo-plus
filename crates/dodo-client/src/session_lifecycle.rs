@@ -622,7 +622,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                 Duration::from_secs(8 * (1 + capacity_limits.tcp_channels.div_ceil(2)) as u64),
                 "tcp_pool",
                 server,
-                crate::tcp_pool::connect_with_rotation(
+                crate::tcp_pool::connect_with_policy(
                     conn,
                     server,
                     name,
@@ -640,6 +640,13 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
                     capacity_limits.tcp_channels,
                     protector.clone(),
                     pool_rotate,
+                    crate::tcp_pool::fair_share(
+                        &capacity,
+                        &resources,
+                        peer_capacity.as_ref(),
+                        tcp_connect,
+                        capacity_limits.tcp_channels,
+                    ),
                 ),
             )
             .await?

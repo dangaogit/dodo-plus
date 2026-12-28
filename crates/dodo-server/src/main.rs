@@ -80,8 +80,8 @@ struct Args {
     #[arg(long, default_value_t = false)]
     insecure_allow_unauthenticated: bool,
 
-    /// Max concurrent authenticated peers.
-    #[arg(long, default_value_t = 32)]
+    /// Max concurrent authenticated peers. Eight enables four-user burst sharing.
+    #[arg(long, default_value_t = capacity::DEFAULT_MAX_CLIENTS)]
     max_clients: usize,
 
     /// Kick a session token (admin sock when running).
@@ -652,6 +652,9 @@ async fn main() -> Result<()> {
         stream_reservation_bytes = runtime.limits.stream_reservation_bytes,
         tcp_data_channels_per_client = runtime.limits.capabilities.max_tcp_channels,
         tcp_transport_connections_total = runtime.limits.max_transport_connections,
+        elastic_h2 = require_session && runtime.elastic_enabled(),
+        automatic_h2_peak = runtime.channel_target(1),
+        connect_fair_after = ?runtime.fair_clients,
         tls_mode = ?tls_spec.mode,
         alpn = "h3", legacy_dodo0,
         "listening"

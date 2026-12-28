@@ -71,9 +71,21 @@ impl PreauthPermit {
     }
 }
 
+/// Keep four stable channels per owner for interoperability. On an eight-seat
+/// server the same 32-way scheduling target can be shared by fewer owners.
+pub const FULL_SHARE_CLIENTS: usize = 4;
+pub const BASE_CHANNELS: usize = 4;
+pub const DEFAULT_MAX_CLIENTS: usize = 8;
+
 /// Process admission pools. Permits cover pending, active and draining owners.
 pub struct ServerRuntime {
     pub cloud_rules: Arc<crate::cloud_rules::LiveCloudRules>,
+    pub fair_clients: Option<usize>,
+    /// Upper bound for a single automatic group when up to four users are online.
+    pub peak_channels: usize,
+    extra_fds: Arc<Semaphore>,
+    extra_cost: u32,
+    pub(crate) rotation_drains: Arc<Semaphore>,
     pub limits: ServerLimits,
     pub egress_policy: EgressPolicy,
     pub tcp_connections: Arc<Semaphore>,
@@ -118,12 +130,47 @@ impl ServerRuntime {
     ) -> Arc<Self> {
         // Fair per-session ceiling, leaving two physical slots for handshakes.
         // The global listener semaphore remains the final admission authority.
+        let requested_channels = limits.capabilities.max_tcp_channels as usize;
         let share = (limits.max_transport_connections as usize).saturating_sub(2) / clients.max(1);
         limits.capabilities.max_tcp_channels = limits
             .capabilities
             .max_tcp_channels
             .min(share.saturating_sub(1) as u32);
+        let fair_clients = (clients == DEFAULT_MAX_CLIENTS).then_some(FULL_SHARE_CLIENTS);
+        let base = limits.capabilities.max_tcp_channels as usize;
+        let peak = DEFAULT_MAX_CLIENTS * BASE_CHANNELS / FULL_SHARE_CLIENTS;
+        let desired = if fair_clients.is_some() && base >= BASE_CHANNELS {
+            requested_channels.min(peak)
+        } else {
+            0
+        };
+        // Reserve no new memory at startup. Each elastic socket borrows enough
+        // whole legacy packet-stream reservations to cover its full H2 cost.
+        // Never borrow FDs already counted in transport or outbound capacity.
+        let extra_cost = limits
+            .transport_reservation_bytes
+            .div_ceil(limits.stream_reservation_bytes) as u32;
+        let spare_fds = limits
+            .resources
+            .fd_headroom
+            .saturating_sub(u64::from(limits.max_transport_connections))
+            .saturating_sub(u64::from(limits.max_outbound_sockets));
+        // Set aside enough of the stream partition for all eight owners'
+        // main tunnels, probes and shared UDP lanes. These may already be
+        // active when the last extra attaches, so count them only once.
+        let elastic_memory = (limits.max_tunnel_streams as usize)
+            .saturating_sub(DEFAULT_MAX_CLIENTS * (BASE_CHANNELS + 1));
+        let extra_fds = (desired.saturating_sub(base) * FULL_SHARE_CLIENTS)
+            .min(spare_fds as usize)
+            .min(elastic_memory / extra_cost as usize);
+        // Larger machines can already afford the peak in the regular pool.
+        let peak_channels = desired.min(base + extra_fds / FULL_SHARE_CLIENTS);
         Arc::new(Self {
+            fair_clients,
+            peak_channels,
+            extra_fds: Arc::new(Semaphore::new(extra_fds)),
+            extra_cost,
+            rotation_drains: Arc::new(Semaphore::new(2)),
             cloud_rules,
             pools: Default::default(),
             egress_policy,
@@ -172,6 +219,29 @@ impl ServerRuntime {
             .try_acquire_many_owned(bytes.div_ceil(1024) as u32)
             .ok()?;
         Some([physical, memory])
+    }
+
+    pub fn elastic_enabled(&self) -> bool {
+        self.peak_channels > BASE_CHANNELS
+    }
+
+    pub fn channel_target(&self, online: usize) -> usize {
+        if !self.elastic_enabled() {
+            return self.limits.capabilities.max_tcp_channels as usize;
+        }
+        (DEFAULT_MAX_CLIENTS * BASE_CHANNELS
+            / online.clamp(FULL_SHARE_CLIENTS, DEFAULT_MAX_CLIENTS))
+        .min(self.peak_channels)
+    }
+
+    pub(crate) fn extra_budget(&self) -> Option<[OwnedSemaphorePermit; 2]> {
+        let fd = self.extra_fds.clone().try_acquire_owned().ok()?;
+        let streams = self
+            .tunnel_streams
+            .clone()
+            .try_acquire_many_owned(self.extra_cost)
+            .ok()?;
+        Some([fd, streams])
     }
 
     pub fn is_auth_rate_limited(&self, ip: IpAddr) -> bool {
@@ -316,6 +386,51 @@ mod tests {
         udp_b.shutdown_and_wait().await;
         assert_eq!(runtime.outbound_sockets.available_permits(), 1);
         assert_eq!(runtime.tcp_connections.available_permits(), 1);
+    }
+
+    #[test]
+    fn eight_seat_policy_leaves_every_base_channel_and_handshake_available() {
+        use dodo_core::{capacity::*, profile::TransportMode};
+        let local = Resources {
+            memory_bytes: 1080400 * 1024,
+            fd_soft: 65536,
+            fd_open: 164,
+        };
+        let limits = ServerCapacity::default().resolve_for_clients(&local, 8);
+        let runtime = super::ServerRuntime::with_clients(limits.clone(), 8);
+        assert_eq!(
+            (1..=8)
+                .map(|n| runtime.channel_target(n))
+                .collect::<Vec<_>>(),
+            [8, 8, 8, 8, 6, 5, 4, 4]
+        );
+        let _in_use = runtime
+            .tunnel_streams
+            .clone()
+            .try_acquire_many_owned(40)
+            .unwrap();
+        let packet_before = runtime.tunnel_streams.available_permits();
+        let extra: Vec<_> = (0..16).map(|_| runtime.extra_budget().unwrap()).collect();
+        assert!(runtime.extra_budget().is_none());
+        assert_eq!(runtime.tunnel_streams.available_permits(), 14);
+        let reserved = (packet_before - runtime.tunnel_streams.available_permits()) as u64;
+        assert!(
+            reserved * limits.stream_reservation_bytes >= 16 * limits.transport_reservation_bytes
+        );
+        let base: Vec<_> = (0..42)
+            .map(|_| runtime.try_transport(TransportMode::TlsTcp).unwrap())
+            .collect();
+        assert!(runtime.try_transport(TransportMode::TlsTcp).is_none());
+        drop((base, extra));
+        assert_eq!(runtime.tunnel_streams.available_permits(), packet_before);
+        let mut limited = limits.clone();
+        limited.capabilities.max_tcp_channels = 4;
+        assert!(!super::ServerRuntime::with_clients(limited, 8).elastic_enabled());
+        let mut scarce = limits.clone();
+        scarce.resources.fd_headroom =
+            u64::from(limits.max_transport_connections + limits.max_outbound_sockets);
+        assert!(!super::ServerRuntime::with_clients(scarce, 8).elastic_enabled());
+        assert!(!super::ServerRuntime::with_clients(limits, 32).elastic_enabled());
     }
 
     #[test]

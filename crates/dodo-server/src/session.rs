@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -21,6 +21,38 @@ pub const CONTROL_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const PREAUTH_BODY_LIMIT: usize = 2048;
 const ARGON2_MAX_CONCURRENT: usize = 4;
 const UDP_POOL_FEATURE: &str = "udp_pool_v1";
+
+/// Count pending and active CONNECTs across the owner's current and draining
+/// members. A smaller share only gates new requests, never an admitted flow.
+struct ConnectPermit(Arc<AtomicUsize>);
+
+impl ConnectPermit {
+    fn try_acquire(
+        connects: &Arc<AtomicUsize>,
+        total: usize,
+        fair_clients: Option<usize>,
+        online: usize,
+    ) -> Option<Self> {
+        let limit = match fair_clients {
+            // Keep small manual limits usable when there are more owners
+            // than slots. The process-wide semaphore still enforces total.
+            Some(threshold) if online > threshold => (total / online).max(1),
+            _ => total,
+        };
+        connects
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Self(connects.clone()))
+    }
+}
+
+impl Drop for ConnectPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 // Covers timeout/cancellation and failures while sending AUTH_OK as well as normal exit.
 struct Registration {
@@ -327,7 +359,8 @@ pub async fn handle_session_with_preauth(
                 conn.mode() == dodo_core::profile::TransportMode::TlsTcp,
                 "TCP attach required"
             );
-            let group = runtime.pools.lock().unwrap().attach(ticket, conn.clone())?;
+            let online = registry.as_ref().map_or(0, SessionRegistry::len);
+            let group = runtime.pools.lock().unwrap().attach_with_budget(ticket, conn.clone(), Some(&runtime), online)?;
             conn.set_receive_window(runtime.limits.connection_window_bytes);
             send.write_all(b"ATTACHED\n").await?;
             send.finish()?;
@@ -363,6 +396,9 @@ pub async fn handle_session_with_preauth(
                 capabilities
                     .features
                     .push(dodo_transport::POOL_ROTATE_FEATURE.into());
+                if runtime.elastic_enabled() && registry.is_some() {
+                    capabilities.features.push(dodo_transport::POOL_FAIR_FEATURE.into());
+                }
             }
             // Old readers explicitly reject version 2, despite accepting unknown fields.
             // H3 identifies an upgraded peer; legacy QUIC and H2 keep a v1 envelope.
@@ -457,9 +493,13 @@ pub async fn handle_session_with_preauth(
     }));
 
     let mut streams = tokio::task::JoinSet::new();
+    let elastic = member.as_ref().is_some_and(|g| g.is_extra(&conn));
     let local_streams = std::sync::Arc::new(tokio::sync::Semaphore::new(
         runtime.limits.capabilities.max_bidi_streams as usize,
     ));
+    let connects = member
+        .as_ref()
+        .map_or_else(|| Arc::new(AtomicUsize::new(0)), |g| g.connects.clone());
     let cloud_slot = Arc::new(tokio::sync::Semaphore::new(1));
     let udp_lane = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     loop {
@@ -471,6 +511,10 @@ pub async fn handle_session_with_preauth(
         match accepted {
             Ok(pending) => {
                 let kind = pending.kind();
+                if elastic && !matches!(kind, StreamKind::Connect(_) | StreamKind::ConnectHost(_)) {
+                    let _ = pending.respond(403, Some("connect-only")).await;
+                    continue;
+                }
                 if kind == StreamKind::Ping {
                     if member.is_some() {
                         let _ = pending.respond(404, None).await;
@@ -550,7 +594,7 @@ pub async fn handle_session_with_preauth(
                     });
                     continue;
                 }
-                if let StreamKind::Connect(dst) = kind {
+                if matches!(kind, StreamKind::Connect(_) | StreamKind::ConnectHost(_)) {
                     let group = member
                         .clone()
                         .or_else(|| runtime.pools.lock().unwrap().group(conn.stable_id()));
@@ -562,34 +606,33 @@ pub async fn handle_session_with_preauth(
                         let _ = pending.respond(503, Some("capacity")).await;
                         continue;
                     };
+                    let online = match (runtime.fair_clients, registry.as_ref()) {
+                        (Some(_), Some(registry)) => registry.len(),
+                        _ => 0,
+                    };
+                    let Some(connect) = ConnectPermit::try_acquire(
+                        &connects,
+                        runtime.limits.max_tcp_connections as usize,
+                        runtime.fair_clients,
+                        online,
+                    ) else {
+                        let _ = pending.respond(503, Some("capacity")).await;
+                        continue;
+                    };
                     let runtime = runtime.clone();
                     streams.spawn(async move {
-                        let _permit = permit;
-                        if let Err(e) = datapath::connect_stream(pending, dst, runtime).await {
+                        let _permits = (permit, connect);
+                        let result = match kind {
+                            StreamKind::Connect(dst) => {
+                                datapath::connect_stream(pending, dst, runtime).await
+                            }
+                            StreamKind::ConnectHost(target) => {
+                                datapath::connect_host_stream(pending, target, runtime).await
+                            }
+                            _ => unreachable!(),
+                        };
+                        if let Err(e) = result {
                             warn!(error = %e, "CONNECT stream failed");
-                        }
-                    });
-                    continue;
-                }
-                if let StreamKind::ConnectHost(target) = kind {
-                    let group = member
-                        .clone()
-                        .or_else(|| runtime.pools.lock().unwrap().group(conn.stable_id()));
-                    if member.is_none() && group.is_none() {
-                        conn.set_receive_window(runtime.limits.connection_window_bytes);
-                    }
-                    let budget = group.as_ref().map_or(&local_streams, |g| &g.streams);
-                    let Ok(permit) = budget.clone().try_acquire_owned() else {
-                        let _ = pending.respond(503, Some("capacity")).await;
-                        continue;
-                    };
-                    let runtime = runtime.clone();
-                    streams.spawn(async move {
-                        let _permit = permit;
-                        if let Err(e) =
-                            datapath::connect_host_stream(pending, target, runtime).await
-                        {
-                            warn!(error = %e, "CONNECT-HOST stream failed");
                         }
                     });
                     continue;
@@ -602,6 +645,21 @@ pub async fn handle_session_with_preauth(
                         let (mut send, mut recv) = pending.respond(200, None).await?;
                         let data = recv.read_to_end(1024).await?;
                         let text = std::str::from_utf8(&data)?;
+                        if let Some(n) = text.trim().strip_prefix("SHARE ") {
+                            let registration = _registration
+                                .as_ref()
+                                .context("authenticated pool required")?;
+                            let online = registration.registry.len();
+                            let reply = runtime.pools.lock().unwrap().share(
+                                conn.stable_id(),
+                                n.parse()?,
+                                &runtime,
+                                online,
+                            )?;
+                            send.write_all(reply.as_bytes()).await?;
+                            send.finish()?;
+                            return Ok(());
+                        }
                         let tickets = if let Some(n) = text.trim().strip_prefix("CREATE ") {
                             anyhow::ensure!(
                                 streams.is_empty(),
@@ -617,6 +675,7 @@ pub async fn handle_session_with_preauth(
                                 runtime.limits.capabilities.max_tcp_channels as usize,
                                 runtime.limits.capabilities.max_bidi_streams as usize,
                                 udp_pool_supported && _registration.is_some(),
+                                connects.clone(),
                             )?
                         } else if let Some(slot) = text.trim().strip_prefix("REPLACE ") {
                             vec![
@@ -1109,9 +1168,14 @@ mod tests {
         let gate = registry
             .as_ref()
             .map(|_| SharedAuth::new(AuthGate::allow_any()));
-        tokio::spawn(async move {
-            handle_session(server.unwrap(), mode, registry, gate, runtime).await
-        });
+        let server = server.unwrap();
+        for permit in runtime
+            .try_transport(dodo_core::profile::TransportMode::TlsTcp)
+            .unwrap()
+        {
+            server.retain_resource_permit(permit).unwrap();
+        }
+        tokio::spawn(async move { handle_session(server, mode, registry, gate, runtime).await });
         client.unwrap()
     }
 
@@ -1150,6 +1214,218 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    async fn pool_request(conn: &Connection, kind: StreamKind, line: &str) -> String {
+        let (mut send, mut recv) = conn.open_stream(kind).await.unwrap();
+        send.write_all(line.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        String::from_utf8(recv.read_to_end(4096).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn eight_owners_fit_while_all_sixteen_extra_members_drain() {
+        use dodo_core::capacity::{Resources, ServerCapacity};
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let limits = ServerCapacity::default().resolve_for_clients(
+                &Resources {
+                    memory_bytes: 1080400 * 1024,
+                    fd_soft: 65536,
+                    fd_open: 164,
+                },
+                8,
+            );
+            let runtime = ServerRuntime::with_clients(limits, 8);
+            let registry = SessionRegistry::new(8);
+            let dial =
+                || pooled_h2_session(DatapathMode::Udp, runtime.clone(), Some(registry.clone()));
+            let attach = async |ticket: &str| {
+                let c = dial().await;
+                assert_eq!(
+                    pool_request(&c, StreamKind::Ping, &format!("ATTACH {ticket}\n")).await,
+                    "ATTACHED\n"
+                );
+                c
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let SocketAddr::V4(dst) = listener.local_addr().unwrap() else {
+                unreachable!()
+            };
+            let mut owners = Vec::new();
+            let mut members = Vec::new();
+            let mut active = Vec::new();
+            for n in 1..=8 {
+                let owner = dial().await;
+                let pong = pool_request(&owner, StreamKind::Ping, "PING elastic\n").await;
+                assert!(pong.contains(dodo_transport::POOL_FAIR_FEATURE));
+                assert_eq!(
+                    pool_request(&owner, StreamKind::Auth, &format!("SESSION seat-{n}\n")).await,
+                    "SESSION_OK\n"
+                );
+                let tickets = pool_request(&owner, StreamKind::Pool, "CREATE 4\n").await;
+                for ticket in tickets.strip_prefix("POOL ").unwrap().split_whitespace() {
+                    members.push(attach(ticket).await);
+                }
+                owners.push(owner);
+                if n <= 4 {
+                    for current in 4..8 {
+                        let offer = pool_request(
+                            &owners[n - 1],
+                            StreamKind::Pool,
+                            &format!("SHARE {current}\n"),
+                        )
+                        .await;
+                        let c = attach(offer.trim().strip_prefix("SHARE 8 ").unwrap()).await;
+                        let (tx, rx) = c.open_stream(StreamKind::Connect(dst)).await.unwrap();
+                        let (target, _) = listener.accept().await.unwrap();
+                        active.push((c, tx, rx, target));
+                    }
+                } else {
+                    let target = 32 / n;
+                    for owner in &owners[..4] {
+                        assert_eq!(
+                            pool_request(owner, StreamKind::Pool, "SHARE 8\n").await,
+                            format!("SHARE {target}\n")
+                        );
+                    }
+                }
+                assert_eq!(registry.len(), n);
+            }
+            assert_eq!(members.len(), 32);
+            assert_eq!(active.len(), 16);
+            assert_eq!(runtime.transport_connections.available_permits(), 2);
+            let ninth = dial().await;
+            ping(&ninth, "ninth").await;
+            let response = pool_request(&ninth, StreamKind::Auth, "SESSION ninth\n").await;
+            assert!(response.contains("session limit reached"), "{response}");
+            assert_eq!(registry.len(), 8);
+            for (_, tx, _, target) in &mut active {
+                tx.write_all(b"live").await.unwrap();
+                let mut data = [0; 4];
+                target.read_exact(&mut data).await.unwrap();
+                assert_eq!(&data, b"live");
+            }
+            for (c, _, _, _) in active {
+                c.close(0u32.into(), b"drained");
+            }
+            for i in 5..=8 {
+                registry.kick(&format!("seat-{i}")).unwrap();
+            }
+            while runtime.tunnel_streams.available_permits()
+                != runtime.limits.max_tunnel_streams as usize
+            {
+                tokio::task::yield_now().await;
+            }
+            let offer = pool_request(&owners[0], StreamKind::Pool, "SHARE 4\n").await;
+            assert!(offer.starts_with("SHARE 8 "), "{offer}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_share_tracks_authenticated_owners_and_preserves_existing_streams() {
+        use tokio::io::AsyncReadExt;
+        async fn rejected(conn: &Connection, kind: StreamKind) {
+            let err = conn.open_stream(kind).await.unwrap_err();
+            let err = err.downcast_ref::<dodo_transport::ConnectError>().unwrap();
+            assert_eq!(err.status, 503);
+            assert_eq!(err.reason.as_deref(), Some("capacity"));
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut runtime = h2_test_runtime(8);
+            let rt = Arc::get_mut(&mut runtime).unwrap();
+            rt.limits.max_tcp_connections = 10;
+            rt.tcp_connections = Arc::new(tokio::sync::Semaphore::new(10));
+            let registry = SessionRegistry::new(8);
+            let dial =
+                || pooled_h2_session(DatapathMode::Udp, runtime.clone(), Some(registry.clone()));
+            let login = async |i| {
+                let c = dial().await;
+                ping(&c, "fair").await;
+                let line = format!("SESSION fair-{i}\n");
+                assert_eq!(
+                    pool_request(&c, StreamKind::Auth, &line).await,
+                    "SESSION_OK\n"
+                );
+                c
+            };
+            let mut owners = Vec::new();
+            for i in 0..4 {
+                owners.push(login(i).await);
+            }
+            let tickets = pool_request(&owners[0], StreamKind::Pool, "CREATE 2\n").await;
+            let mut members = Vec::new();
+            for ticket in tickets
+                .trim()
+                .strip_prefix("POOL ")
+                .unwrap()
+                .split_whitespace()
+            {
+                let c = dial().await;
+                let line = format!("ATTACH {ticket}\n");
+                assert_eq!(
+                    pool_request(&c, StreamKind::Ping, &line).await,
+                    "ATTACHED\n"
+                );
+                members.push(c);
+            }
+            assert_eq!(registry.len(), 4);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let SocketAddr::V4(dst) = listener.local_addr().unwrap() else {
+                unreachable!()
+            };
+            let ip = StreamKind::Connect(dst);
+            let host = StreamKind::ConnectHost(
+                dodo_transport::ConnectHost::new("127.0.0.1", dst.port()).unwrap(),
+            );
+
+            // Four owners may borrow capacity. All three streams count against
+            // one owner, even when opened on different physical connections.
+            let (mut tx, _rx) = members[0].open_stream(ip.clone()).await.unwrap();
+            let (mut target, _) = listener.accept().await.unwrap();
+            let _second = members[1].open_stream(host.clone()).await.unwrap();
+            let _third = members[0].open_stream(ip.clone()).await.unwrap();
+            owners.push(login(4).await);
+            rejected(&members[1], ip.clone()).await;
+            rejected(&owners[0], host.clone()).await;
+            let _other = owners[1].open_stream(ip.clone()).await.unwrap();
+            for i in 5..8 {
+                owners.push(login(i).await);
+            }
+            assert_eq!(registry.len(), 8);
+            rejected(&owners[1], host.clone()).await;
+            tx.write_all(b"live").await.unwrap();
+            let mut buf = [0; 4];
+            target.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"live");
+
+            for i in 4..8 {
+                registry.kick(&format!("fair-{i}")).unwrap();
+            }
+            let _resumed = members[1].open_stream(host).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn connect_share_accounts_for_borrowed_slots_until_drop() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut held = Vec::new();
+        for (online, limit) in [(4, 1214), (5, 242), (6, 202), (7, 173), (8, 151)] {
+            held.truncate(limit);
+            while let Some(permit) = ConnectPermit::try_acquire(&count, 1214, Some(4), online) {
+                held.push(permit);
+            }
+            assert_eq!(held.len(), limit);
+            held.pop();
+            assert!(ConnectPermit::try_acquire(&count, 1214, Some(4), online).is_some());
+        }
+        drop(held);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
