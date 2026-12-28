@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,7 +81,19 @@ impl Drop for Endpoint {
     }
 }
 
+#[derive(Debug, Default, serde::Serialize)]
+pub struct DirectUdpCounters {
+    pub sockets_opened: AtomicU64,
+    pub admission_errors: AtomicU64,
+    pub send_errors: AtomicU64,
+    pub receive_errors: AtomicU64,
+    pub reply_drops: AtomicU64,
+    pub bytes_up: AtomicU64,
+    pub bytes_down: AtomicU64,
+}
+
 pub struct DirectUdp {
+    counters: Arc<DirectUdpCounters>,
     protector: Option<Arc<dyn dodo_core::SocketProtector>>,
     ifindex: u32,
     endpoints: HashMap<SocketAddrV4, Endpoint>,
@@ -97,6 +110,7 @@ impl DirectUdp {
     pub fn new(ifindex: u32, replies: mpsc::Sender<Vec<u8>>) -> Self {
         Self {
             ifindex,
+            counters: Default::default(),
             protector: None,
             endpoints: HashMap::new(),
             receivers: JoinSet::new(),
@@ -118,6 +132,10 @@ impl DirectUdp {
             ..Self::new(0, replies)
         }
     }
+    pub(crate) fn with_counters(mut self, counters: Arc<DirectUdpCounters>) -> Self {
+        self.counters = counters;
+        self
+    }
     pub fn with_shared_socket_budget(mut self, budget: Arc<Semaphore>) -> Self {
         self.socket_budget = Some(budget);
         self
@@ -130,6 +148,16 @@ impl DirectUdp {
     }
 
     pub fn try_send_view(&mut self, packet: &dodo_core::UdpView<'_>) -> io::Result<()> {
+        let result = self.admit(packet);
+        if result.is_err() {
+            self.counters
+                .admission_errors
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn admit(&mut self, packet: &dodo_core::UdpView<'_>) -> io::Result<()> {
         let source = SocketAddrV4::new(packet.src, packet.src_port);
         let remote = SocketAddrV4::new(packet.dst, packet.dst_port);
         // Reclaim idle/failed entries on admission too, without evicting live ones.
@@ -190,23 +218,27 @@ impl DirectUdp {
             let receiver_activity = activity.clone();
             let replies = self.replies.clone();
             let idle = self.idle;
+            self.counters.sockets_opened.fetch_add(1, Ordering::Relaxed);
+            let counters = self.counters.clone();
             let closed = CloseActivity(activity.clone());
             let receiver = self.receivers.spawn(async move {
                 let _closed = closed;
+                let sent = counters.clone();
                 let sender = async move {
                     while let Some(datagram) = pending.recv().await {
-                        sender_socket
+                        let n = sender_socket
                             .send_to(&datagram.payload, datagram.remote)
                             .await?;
+                        sent.bytes_up.fetch_add(n as u64, Ordering::Relaxed);
                     }
                     Ok::<(), io::Error>(())
                 };
-                let receiver = receive(receiver_socket, source, receiver_activity, replies, idle);
+                let receiver = receive(receiver_socket, source, receiver_activity, replies, idle, &counters);
                 // Socket send backpressure is isolated to this endpoint; the
                 // receive direction can still make progress while it waits.
                 tokio::select! {
                     result = sender => {
-                        if let Err(error) = result { debug!(%error, "DIRECT UDP sender stopped"); }
+                        if let Err(error) = result { counters.send_errors.fetch_add(1, Ordering::Relaxed); debug!(%error, "DIRECT UDP sender stopped"); }
                     }
                     _ = receiver => {}
                 }
@@ -288,12 +320,14 @@ async fn receive(
     activity: Arc<Mutex<Activity>>,
     replies: mpsc::Sender<Vec<u8>>,
     idle: Duration,
+    counters: &DirectUdpCounters,
 ) {
     let mut buf = vec![0; 65535];
     loop {
         let (n, from) = match socket.recv_from(&mut buf).await {
             Ok(result) => result,
             Err(error) => {
+                counters.receive_errors.fetch_add(1, Ordering::Relaxed);
                 debug!(%error, "DIRECT UDP receiver stopped");
                 activity.lock().expect("DIRECT UDP activity").closed = true;
                 return;
@@ -325,8 +359,13 @@ async fn receive(
         if let Ok(bytes) = build_udp_v4(&packet) {
             // A full TUN reply queue drops UDP instead of retaining unbounded work.
             match replies.try_send(bytes) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => debug!("DIRECT UDP reply queue full"),
+                Ok(()) => {
+                    counters.bytes_down.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    counters.reply_drops.fetch_add(1, Ordering::Relaxed);
+                    debug!("DIRECT UDP reply queue full");
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     activity.lock().expect("DIRECT UDP activity").closed = true;
                     return;
@@ -528,6 +567,8 @@ pub(crate) mod tests {
             assert_eq!(packet.dst_port, 40001);
             assert_eq!(packet.payload, b"accepted");
         }
+        assert_eq!(relay.counters.bytes_up.load(Ordering::Relaxed), 10);
+        assert_eq!(relay.counters.bytes_down.load(Ordering::Relaxed), 20);
     }
 
     #[tokio::test]
@@ -654,6 +695,7 @@ pub(crate) mod tests {
         let slots = Arc::new(Semaphore::new(1));
         let mut relay = DirectUdp::new(0, tx).with_shared_socket_budget(slots.clone());
         assert!(relay.try_send(&request(40001, &remote)).is_err());
+        assert_eq!(relay.counters.admission_errors.load(Ordering::Relaxed), 1);
         assert!(relay.endpoints.is_empty());
         assert!(relay.receivers.is_empty());
         assert_eq!(slots.available_permits(), 1);

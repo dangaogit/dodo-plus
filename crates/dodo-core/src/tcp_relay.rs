@@ -204,7 +204,49 @@ impl std::fmt::Debug for Egress {
     }
 }
 
+/// Count socket/stream opens separately from subsequent byte-stream errors.
+/// A pipelined request can be rejected by the remote peer on first read.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct TcpEgressCounters {
+    pub open_attempts: AtomicU64,
+    pub open_errors: AtomicU64,
+    pub open_timeouts: AtomicU64,
+    pub read_errors: AtomicU64,
+    pub write_errors: AtomicU64,
+    pub bytes_up: AtomicU64,
+    pub bytes_down: AtomicU64,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct TcpPathCounters {
+    pub direct: TcpEgressCounters,
+    pub tunnel: TcpEgressCounters,
+    pub deferred_rejected: AtomicU64,
+}
+
+impl TcpPathCounters {
+    fn begin(&self, egress: &Egress) -> Option<&TcpEgressCounters> {
+        let path = match egress {
+            Egress::Tunnel(_) => &self.tunnel,
+            Egress::Deferred(_) => return None,
+            _ => &self.direct,
+        };
+        path.open_attempts.fetch_add(1, Ordering::Relaxed);
+        Some(path)
+    }
+}
+
+fn count_open_failure(path: Option<&TcpEgressCounters>, timeout: bool) {
+    if let Some(path) = path {
+        path.open_errors.fetch_add(1, Ordering::Relaxed);
+        if timeout {
+            path.open_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct TcpRelay {
+    counters: Option<Arc<TcpPathCounters>>,
     flows: Flows,
     reply_tx: mpsc::Sender<Vec<u8>>,
     local_budget: Arc<Semaphore>,
@@ -237,6 +279,11 @@ impl TcpRelay {
     pub fn ingress_drops(&self) -> u64 {
         self.ingress_drops.load(Ordering::Relaxed)
     }
+    pub fn with_path_counters(mut self, counters: Arc<TcpPathCounters>) -> Self {
+        self.counters = Some(counters);
+        self
+    }
+
     pub fn admission_drops(&self) -> u64 {
         self.admission_drops.load(Ordering::Relaxed)
     }
@@ -354,6 +401,7 @@ impl TcpRelay {
             flow_limit: std::sync::atomic::AtomicUsize::new(max_flows),
             local_capacity: max_flows,
             ingress_drops: AtomicU64::new(0),
+            counters: None,
             admission_drops: AtomicU64::new(0),
             idle_timeout,
             egress: Egress::System,
@@ -521,10 +569,13 @@ impl TcpRelay {
         let reply_tx = self.reply_tx.clone();
         let lifetime = self.shutdown.subscribe();
         let worker_meta = meta.clone();
+        let counters = self.counters.clone();
         // Holding the map lock installs ownership before the actor can clean up.
         let worker = tokio::spawn(async move {
             let _owner = owner;
-            if let Err(error) = run_flow(key, egress, rx, reply_tx, worker_meta, lifetime).await {
+            if let Err(error) =
+                run_flow(key, egress, rx, reply_tx, worker_meta, lifetime, counters).await
+            {
                 debug!(?key, %error, "TCP relay flow ended");
             }
         });
@@ -724,7 +775,9 @@ async fn run_flow(
     replies: mpsc::Sender<Vec<u8>>,
     meta: Arc<FlowMeta>,
     mut shutdown: watch::Receiver<bool>,
+    counters: Option<Arc<TcpPathCounters>>,
 ) -> Result<()> {
+    let mut path = counters.as_ref().and_then(|c| c.begin(&egress));
     let dest = SocketAddr::from((key.dst, key.dport));
     let deferred = match &egress {
         Egress::Deferred(route) => Some(route.clone()),
@@ -745,6 +798,7 @@ async fn run_flow(
         match connect {
             Ok(Ok(stream)) => Some(stream),
             failure => {
+                count_open_failure(path, failure.is_err());
                 if let Ok(Err(error)) = &failure {
                     if crate::fd_pressure::is_emfile(error) {
                         crate::fd_pressure::TCP_CONNECT_EMFILE.fetch_add(1, Ordering::Relaxed);
@@ -799,6 +853,7 @@ async fn run_flow(
         match connect {
             Ok(Ok(opened)) => stream = Some(opened),
             failure => {
+                count_open_failure(path, failure.is_err());
                 if let Ok(Err(error)) = &failure {
                     debug!(%dest, %error, "pipelined TCP tunnel connect failed");
                 }
@@ -868,6 +923,14 @@ async fn run_flow(
                     SocketAddrV4::new(key.dst, key.dport),
                     &to_target[..write_end],
                 );
+                if let Some(counters) = &counters {
+                    match &chosen {
+                        Ok(route) => path = counters.begin(route),
+                        Err(_) => {
+                            counters.deferred_rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 let connected = tokio::select! {
                     _ = shutdown.changed() => return Ok(()),
                     result = timeout(CONNECT_TIMEOUT, async {
@@ -876,7 +939,8 @@ async fn run_flow(
                 };
                 match connected {
                     Ok(Ok(opened)) => stream = Some(opened),
-                    _ => {
+                    failure => {
+                        count_open_failure(path, failure.is_err());
                         socket.abort();
                         iface.poll(stack_now(origin), &mut device, &mut sockets);
                         return Ok(());
@@ -1002,13 +1066,17 @@ async fn run_flow(
             }, if write_start < write_end || need_flush => {
                 match result {
                     Ok(Some(0)) | Err(_) => {
+                        if let Some(c) = path { c.write_errors.fetch_add(1, Ordering::Relaxed); }
                         sockets.get_mut::<tcp::Socket>(handle).abort();
                         // Stop the byte splice, then give the TCP stack one
                         // egress turn for its reset before resources are freed.
                         iface.poll(stack_now(origin), &mut device, &mut sockets);
                         return Ok(());
                     }
-                    Ok(Some(n)) => { write_start += n; need_flush = true; meta.touch(); }
+                    Ok(Some(n)) => {
+                        if let Some(c) = path { c.bytes_up.fetch_add(n as u64, Ordering::Relaxed); }
+                        write_start += n; need_flush = true; meta.touch();
+                    }
                     Ok(None) => { need_flush = false; }
                 }
             }
@@ -1016,12 +1084,14 @@ async fn run_flow(
                 match result {
                     Ok(0) => { target_eof = true; poll_needed = true; },
                     Ok(n) => {
+                        if let Some(c) = path { c.bytes_down.fetch_add(n as u64, Ordering::Relaxed); }
                         let accepted = sockets.get_mut::<tcp::Socket>(handle).send_slice(&from_target[..n])?;
                         debug_assert_eq!(accepted, n);
                         poll_needed = true;
                         meta.touch();
                     }
                     Err(_) => {
+                        if let Some(c) = path { c.read_errors.fetch_add(1, Ordering::Relaxed); }
                         sockets.get_mut::<tcp::Socket>(handle).abort();
                         iface.poll(stack_now(origin), &mut device, &mut sockets);
                         return Ok(());
@@ -1305,7 +1375,9 @@ mod tests {
         let flows = Arc::new(Semaphore::new(1));
         let sockets = Arc::new(Semaphore::new(1));
         let (tx, mut replies) = mpsc::channel(8);
+        let stats = Arc::new(TcpPathCounters::default());
         let relay = TcpRelay::with_egress_and_limit(tx, Egress::Protected(protector.clone()), 1)
+            .with_path_counters(stats.clone())
             .with_flow_budget(flows.clone())
             .with_shared_socket_budget(sockets.clone());
         let syn = build_tcp_v4(&TcpV4Packet {
@@ -1328,6 +1400,8 @@ mod tests {
         let rst = parse_tcp_v4(&reply).unwrap();
         assert_eq!((rst.flags, rst.ack), (TCP_RST | TCP_ACK, 43));
         assert_eq!(protector.calls.lock().unwrap().len(), 1);
+        assert_eq!(stats.direct.open_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.tunnel.open_errors.load(Ordering::Relaxed), 0);
         assert_eq!(relay.active_flows(), 0);
         assert_eq!(relay.local_budget.available_permits(), 1);
         assert_eq!(flows.available_permits(), 1);
@@ -1355,7 +1429,8 @@ mod tests {
         });
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
-        let relay = TcpRelay::with_egress(tx, egress);
+        let stats = Arc::new(TcpPathCounters::default());
+        let relay = TcpRelay::with_egress(tx, egress).with_path_counters(stats.clone());
 
         let client_ip = Ipv4Addr::new(10, 0, 0, 2);
         let server_ip = Ipv4Addr::new(127, 0, 0, 1);
@@ -1434,6 +1509,8 @@ mod tests {
             }
         }
         assert_eq!(got_payload.as_deref(), Some(b"ping-tcp".as_slice()));
+        assert_eq!(stats.direct.bytes_up.load(Ordering::Relaxed), 8);
+        assert_eq!(stats.direct.bytes_down.load(Ordering::Relaxed), 8);
     }
 
     #[tokio::test]

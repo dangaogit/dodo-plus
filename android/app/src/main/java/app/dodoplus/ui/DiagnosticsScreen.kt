@@ -45,7 +45,7 @@ internal fun DiagnosticsScreen(repo: DodoVpnRepository, submit: Submit, tab: Int
     val context = LocalContext.current
     var keyword by rememberSaveable { mutableStateOf("") }
     var domain by rememberSaveable { mutableStateOf("") }
-    val count = "${dns.pinned}/${dns.limit}"
+    val count = dns.count
     val clock = remember { SimpleDateFormat("HH:mm:ss", Locale.ROOT) }
     fun line(log: UiLogEntry) = "${clock.format(Date(log.time))}  ${log.message}"
     val matches = remember(visible, keyword) { visible.map(::line).filter { it.contains(keyword.trim(), true) } }
@@ -83,6 +83,7 @@ internal fun DiagnosticsScreen(repo: DodoVpnRepository, submit: Submit, tab: Int
                     }
                     1 -> {
                         item { Toolbox(repo, session, probe) }
+                        item { DnsRepair(repo) }
                         item {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(t("最近 DNS 命中", "Recent DNS hits") + " · $count", Modifier.weight(1f), style = monoBody)
@@ -124,6 +125,30 @@ internal fun DiagnosticsScreen(repo: DodoVpnRepository, submit: Submit, tab: Int
             }
         }
         ExportBar(repo, submit)
+    }
+}
+
+@Composable
+private fun DnsRepair(repo: DodoVpnRepository) {
+    val t = LocalLanguage.current
+    val connection by repo.connectionState.collectAsStateWithLifecycle()
+    val repair = rememberForm()
+    var refreshed by remember(connection) { mutableStateOf(false) }
+    Panel(spacing = 8.dp) {
+        Caption(t("已连接但网页打不开时，可刷新 Dodo 的 DNS 和分流缓存。不会断开 VPN 或清除其他应用的缓存。",
+            "If a page won’t load, refresh Dodo’s DNS and routing caches. This keeps the VPN connected and leaves other apps’ caches intact."))
+        OutlinedButton({
+            repair.run {
+                refreshed = false
+                repo.refreshDnsAndRouting()
+                refreshed = true
+            }
+        }, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = fieldShape,
+            enabled = connection == MobileConnState.Connected && !repair.busy) {
+            Text(if (repair.busy) t("正在刷新…", "Refreshing…") else t("刷新 DNS 与分流缓存", "Refresh DNS and routing"))
+        }
+        if (refreshed) Badge(t("已刷新，请重试访问", "Refreshed. Try again."))
+        Problem(repair.error)
     }
 }
 

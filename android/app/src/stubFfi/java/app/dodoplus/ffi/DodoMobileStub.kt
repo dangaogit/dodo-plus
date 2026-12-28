@@ -152,8 +152,10 @@ interface MobileEngineInterface {
     fun probeTunnelLatency(targetIpv4: String?): ULong
     fun reestablishTun(): MobileStatusSnapshot
     fun reloadGeoip(geoipPath: String): Boolean
+    fun repairDns()
     fun resolveDns(host: String): MobileProbeResult
     fun setCredentials(username: String, password: String)
+    fun setDnsPreferences(fakeIp: Boolean, droitongCompat: Boolean, reliableUdp: Boolean)
     fun setRoutingMode(mode: MobileRoutingMode): MobileStatusSnapshot
     fun setSyncCloud(enabled: Boolean): MobileCloudRulesSnapshot
     fun shutdown()

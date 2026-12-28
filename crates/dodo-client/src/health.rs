@@ -13,9 +13,28 @@ pub const PROXY_FLOWS_MAX: u64 = 240;
 #[cfg(test)]
 pub const PROXY_BUDGET_TOTAL: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, Default, serde::Serialize)]
+pub struct DnsCounters {
+    pub queries: AtomicU64,
+    pub errors: AtomicU64,
+    pub paused: AtomicU64,
+    pub synthetic_answers: AtomicU64,
+    pub upstream_errors: AtomicU64,
+    pub repairs: AtomicU64,
+}
+
 /// Atomically updated by the TUN pump / FlowMux; cloned into `AppState`.
 #[derive(Clone)]
 pub struct HealthCounters {
+    pub h3_datagram_enabled: bool,
+    pub dns: Arc<DnsCounters>,
+    pub tcp: Arc<dodo_core::tcp_relay::TcpPathCounters>,
+    pub direct_udp: Arc<crate::direct_udp::DirectUdpCounters>,
+    pub fake_udp_queued: Arc<AtomicU64>,
+    pub fake_udp_released: Arc<AtomicU64>,
+    pub fake_udp_drops: Arc<AtomicU64>,
+    pub fake_udp_refreshes: Arc<AtomicU64>,
+
     pub tun_read_batches: Arc<AtomicU64>,
     pub tun_readiness_waits: Arc<AtomicU64>,
     pub frag_reassembled: Arc<AtomicU64>,
@@ -58,6 +77,14 @@ impl Default for HealthCounters {
 impl HealthCounters {
     pub fn with_limits(limits: dodo_core::capacity::ClientLimits) -> Self {
         Self {
+            h3_datagram_enabled: false,
+            dns: Default::default(),
+            tcp: Default::default(),
+            direct_udp: Default::default(),
+            fake_udp_queued: Default::default(),
+            fake_udp_released: Default::default(),
+            fake_udp_drops: Default::default(),
+            fake_udp_refreshes: Default::default(),
             tun_read_batches: Arc::new(AtomicU64::new(0)),
             tun_readiness_waits: Arc::new(AtomicU64::new(0)),
             frag_reassembled: Arc::new(AtomicU64::new(0)),
@@ -84,6 +111,13 @@ impl HealthCounters {
     }
 
     pub fn retain_capture_counters(&mut self, prev: &Self) {
+        self.fake_udp_queued = prev.fake_udp_queued.clone();
+        self.fake_udp_released = prev.fake_udp_released.clone();
+        self.fake_udp_drops = prev.fake_udp_drops.clone();
+        self.fake_udp_refreshes = prev.fake_udp_refreshes.clone();
+        self.dns = prev.dns.clone();
+        self.tcp = prev.tcp.clone();
+        self.direct_udp = prev.direct_udp.clone();
         self.reader = prev.reader.clone();
         self.tun_read_batches = prev.tun_read_batches.clone();
         self.tun_readiness_waits = prev.tun_readiness_waits.clone();
@@ -121,6 +155,18 @@ impl HealthCounters {
             (0, 0, 0, 0)
         };
         DatapathHealth {
+            path_stats: Some(serde_json::json!({
+                "h3_datagram_enabled": self.h3_datagram_enabled,
+                "dns": &*self.dns,
+                "tcp": &*self.tcp,
+                "direct_udp": &*self.direct_udp,
+                "fake_udp": {
+                    "queued": self.fake_udp_queued.load(Ordering::Relaxed),
+                    "released": self.fake_udp_released.load(Ordering::Relaxed),
+                    "drops": self.fake_udp_drops.load(Ordering::Relaxed),
+                    "refreshes": self.fake_udp_refreshes.load(Ordering::Relaxed),
+                }
+            })),
             tun_read_batches: self.tun_read_batches.load(Ordering::Relaxed),
             tun_readiness_waits: self.tun_readiness_waits.load(Ordering::Relaxed),
             frag_reassembled: self.frag_reassembled.load(Ordering::Relaxed),

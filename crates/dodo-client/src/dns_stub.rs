@@ -86,7 +86,7 @@ async fn lookup_protected(
     }
 }
 
-/// Query `primary`, and if it is still silent after `hedge`, race the first fallback.
+/// Race up to two same-policy fallback resolvers at staggered intervals.
 ///
 /// Fallback must stay on the same DHCP set (router + AliDNS). Do not hedge onto
 /// `8.8.8.8` for DIRECT — that pollutes classify with foreign answers.
@@ -119,33 +119,48 @@ pub async fn lookup_a_hedged_resolution(
     hedge: Duration,
     protector: Option<&dyn dodo_core::SocketProtector>,
 ) -> Result<(DnsAResolution, SocketAddr)> {
-    if fallbacks.is_empty() || hedge.is_zero() {
-        return lookup_protected(primary, name, wait, protector)
+    let query = |addr| async move {
+        lookup_protected(addr, name, wait, protector)
             .await
-            .map(|res| (res, primary));
+            .map(|answer| (answer, addr))
+    };
+    if fallbacks.is_empty() || hedge.is_zero() {
+        return query(primary).await;
     }
-    let primary_fut = lookup_protected(primary, name, wait, protector);
-    tokio::pin!(primary_fut);
+    let backups = async {
+        if let Some(second) = fallbacks.get(1) {
+            race_dns(query(fallbacks[0]), query(*second), hedge).await
+        } else {
+            query(fallbacks[0]).await
+        }
+    };
+    race_dns(query(primary), backups, hedge).await
+}
+
+type DnsReply = Result<(DnsAResolution, SocketAddr)>;
+
+async fn race_dns(
+    primary: impl std::future::Future<Output = DnsReply>,
+    backup: impl std::future::Future<Output = DnsReply>,
+    hedge: Duration,
+) -> DnsReply {
+    tokio::pin!(primary, backup);
     tokio::select! {
-        r = &mut primary_fut => return r.map(|res| (res, primary)),
+        result = &mut primary => return match result {
+            Err(e) if !is_finished_dns_err(&e) => backup.await,
+            answer => answer,
+        },
         _ = tokio::time::sleep(hedge) => {}
     }
-    let fb = fallbacks[0];
-    let fb_fut = lookup_protected(fb, name, wait, protector);
-    tokio::pin!(fb_fut);
     tokio::select! {
-        r = &mut primary_fut => match r {
-            Ok(res) => Ok((res, primary)),
-            Err(e) if is_finished_dns_err(&e) => Err(e),
-            Err(_) => fb_fut.await.map(|res| (res, fb)),
+        result = &mut primary => match result {
+            Err(e) if !is_finished_dns_err(&e) => backup.await,
+            answer => answer,
         },
-        r = &mut fb_fut => match r {
-            Ok(res) => Ok((res, fb)),
-            Err(e) if is_finished_dns_err(&e) => match primary_fut.await {
-                Ok(res) => Ok((res, primary)),
-                Err(_) => Err(e),
-            },
-            Err(_) => primary_fut.await.map(|res| (res, primary)),
+        result = &mut backup => match result {
+            Ok(answer) => Ok(answer),
+            Err(e) if is_finished_dns_err(&e) => primary.await.or(Err(e)),
+            Err(_) => primary.await,
         },
     }
 }
@@ -657,6 +672,37 @@ mod tests {
             "hedge waited {:?}",
             t0.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn second_backup_answers_when_network_and_first_backup_are_silent() {
+        let primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = second.local_addr().unwrap();
+        let backups = [first.local_addr().unwrap(), addr];
+        let lookup = lookup_a_hedged(
+            primary.local_addr().unwrap(),
+            &backups,
+            "compat.test",
+            Duration::from_millis(500),
+            Duration::from_millis(15),
+        );
+        let respond = async {
+            let mut buf = [0; 512];
+            let (n, peer) = second.recv_from(&mut buf).await.unwrap();
+            let ip = "192.0.2.12".parse().unwrap();
+            second
+                .send_to(&dodo_dns_stub::build_a_response(&buf[..n], &[ip]), peer)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(lookup, respond)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), ("192.0.2.12".parse().unwrap(), addr));
     }
 
     #[tokio::test]

@@ -188,6 +188,28 @@ request by its quarter stream ID. Context 0 carries an IP packet directly.
 Closing a stream direction disables its datagrams. QUIC uses BBR by default
 on both ends. Setting `DODO_QUIC_CONGESTION=cubic` selects CUBIC on that sender.
 
+#### H3 burst admission
+
+Both IP senders retry a temporarily blocked datagram on the same association.
+Each association holds up to 16 originals of at most 1,500 bytes each. A single
+worker yields to Quinn and retries in FIFO order at 1 ms intervals for at most
+20 ms per original. Later datagrams cannot bypass the queue. Optional copies
+yield to waiting originals. The reader and control streams keep progressing.
+Only a rejection before any fragment was sent is retryable. Datagram overflow
+and expiry drop the packet. Neither sends a second copy over the reliable
+stream. Oversized packets retain the existing Capsule fallback. Closing the
+send direction cancels pending retries.
+
+The H3 diagnostic snapshot counts logical `original_attempts` once per packet.
+`originals_admitted` counts Quinn admissions, including `burst_recovered`.
+`burst_queued` is cumulative. `originals_blocked` counts final pressure
+rejections including `burst_full` and `burst_expired`. `burst_cancelled` covers
+teardown or a changed path limit. `pressure_buffer` and `pressure_pacing`
+count pressure observations, including retries, so they are not loss rates.
+`last_pressure_unix_ms` and `last_pressure_bytes` identify the last observation
+without recording packet content. Server and client counters describe their
+own sending directions.
+
 #### Protected H3 datagrams
 
 An IP Capsule request and its successful response must each carry a single

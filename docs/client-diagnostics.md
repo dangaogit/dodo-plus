@@ -32,6 +32,15 @@ TCP/TLS 对照只发送 PING，不发送 AUTH/SESSION，也不注册或替换业
 
 ICMP observer 由现有授权 helper 启动固定 tcpdump 命令，snaplen 160，原始数据只在管道中解析。仅保留最近 128 条相关 ICMP 头。每 30 秒续租，65 秒无续租停止；helper 即使意外退出，管道关闭也会让监督进程结束并回收 tcpdump。观察器开始前存在短暂窗口，status=starting 不等于已经捕获；换接口时旧记录随下一次读取一起返回。
 
+## Android 网页打不开时的对照方法
+
+先记录故障时间并导出一次诊断包，保持协议和分流模式不变，在「诊断 → 网络工具箱」刷新 DNS 与分流缓存，再访问同一页面。若仍未恢复，可单独启用「QUIC 可靠 UDP」并重连一次进行对照。一次重连本身也可能恢复网络，请结合计数变化判断。
+
+- `mobile_network_policy` 包含 Fake-IP、手动兼容和可靠 UDP 偏好，以及底层切网、解析器变化、元数据更新和 socket 保护计数。`datapath.path_stats.h3_datagram_enabled` 表示当前会话实际使用的模式。
+- `datapath.path_stats` 分开统计 DNS、直连与隧道 TCP、直连 UDP 和 Fake-IP UDP。对照同一会话中故障前后的增量。`dns_repair` 事件保留手动刷新前的计数，`mobile_network_change` 记录会影响解析或承载的变化。
+- `h3_datagram` 中的 `burst_queued` 表示暂时排队，`burst_recovered` 表示重试后成功提交，`burst_expired` 和 `burst_full` 分别表示过期和队列已满。发送端的这些计数无法证明对端已收到报文。
+- 导出包含至多 100 条 DNS 命中记录。系统或应用复用缓存时，访问可能没有新的 DNS 记录。
+
 ## 持久化和故障窗口
 
 目录：`~/.config/dodo-plus/diagnostics/`；支持现有 `DODO_STATE_DIR`。目录权限 0700，文件 0600。

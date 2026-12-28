@@ -27,6 +27,7 @@ class DodoVpnRepository(
     private val store = ProfileStore(root, vault)
     private val globalRules = root.resolve("global-rules.yaml")
     private val apps = PerAppConfigStore(root)
+    private val dnsStore = DnsPreferenceStore(root)
     private val geo = GeoIpAssetInstaller(context, root)
     private var journal = CoreJournal(root)
     private val platform = PlatformCallbacks()
@@ -45,6 +46,7 @@ class DodoVpnRepository(
     private val _rulesState = MutableStateFlow(RulesUiState())
     private val _perAppPolicy = MutableStateFlow(PerAppPolicy())
     private val _dnsHits = MutableStateFlow(DnsHitListState())
+    private val _dnsPreferences = MutableStateFlow(DnsPreferences())
     private val _logs = MutableStateFlow<List<UiLogEntry>>(emptyList())
     private val _capacity = MutableStateFlow(emptyCapacity())
 
@@ -56,6 +58,7 @@ class DodoVpnRepository(
     val rulesState = _rulesState.asStateFlow()
     val perAppPolicy = _perAppPolicy.asStateFlow()
     val dnsHits = _dnsHits.asStateFlow()
+    internal val dnsPreferences = _dnsPreferences.asStateFlow()
     val logs = _logs.asStateFlow()
     val capacity = _capacity.asStateFlow()
 
@@ -97,6 +100,7 @@ class DodoVpnRepository(
             throw IllegalStateException("无法载入 dodo-mobile 原生库", e)
         }
         try {
+            _dnsPreferences.value = dnsStore.load().also { it.applyTo(client) }
             try {
                 val active = store.activeId
                 if (active != null) client.load(store.get(active))
@@ -423,7 +427,7 @@ class DodoVpnRepository(
     }
 
     private fun showDns(snapshot: MobileDnsLogSnapshot) {
-        _dnsHits.value = DnsHitListState(snapshot.entries.take(100), snapshot.domainRuleCount, snapshot.domainRuleMax)
+        _dnsHits.value = DnsHitListState.from(snapshot)
     }
 
     suspend fun runPathTrace(target: String) = serial { tracePath(target.trim()) }
@@ -434,6 +438,28 @@ class DodoVpnRepository(
         refreshRules(save = true)
     }
     suspend fun clearDnsHits() = serial { clearDnsLog(); showDns(getDnsLog()) }
+    suspend fun setFakeIp(enabled: Boolean) = serial {
+        val old = dnsPreferences.value
+        if (!old.droitongCompat) {
+            _dnsPreferences.applyDnsPreferences(old.copy(fakeIp = enabled), this, dnsStore::save)
+            log("Fake-IP · ${if (enabled) "ON" else "OFF"}")
+        }
+    }
+    suspend fun setDroitongCompat(enabled: Boolean) = serial {
+        val next = dnsPreferences.value.copy(droitongCompat = enabled)
+        _dnsPreferences.applyDnsPreferences(next, this, dnsStore::save)
+        log("卓易通兼容模式 · ${if (enabled) "ON" else "OFF"}")
+    }
+    suspend fun setReliableUdp(enabled: Boolean) = serial {
+        val next = dnsPreferences.value.copy(reliableUdp = enabled)
+        _dnsPreferences.applyDnsPreferences(next, this, dnsStore::save)
+        log("QUIC 可靠 UDP · ${if (enabled) "ON" else "OFF"} · 下次连接生效")
+    }
+    suspend fun refreshDnsAndRouting() = serial {
+        check(getStatus().phase == MobileConnPhase.CONNECTED) { "请先连接 VPN" }
+        repairDns()
+        log("已刷新 DNS 与分流缓存")
+    }
     suspend fun exportDiagnosticBundle(): String = serial {
         exportDiagnosticBundle(logs.value.map { "${it.time} ${it.message}" })
     }

@@ -592,12 +592,16 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         .and_then(|yaml| dodo_core::ClientProfile::from_yaml_str(yaml).ok())
         .map(|p| p.transport)
         .unwrap_or_default();
-    let udp_datagram = transport_profile.udp_datagram.enabled(
-        conn.protocol(),
-        peer_capacity
-            .as_ref()
-            .map_or(&[], |p| p.features.as_slice()),
-    );
+    // Reliable UDP is a connection-level opt-in. Leave H2 capsules and
+    // the profile's explicit "off" policy unchanged.
+    let reliable_udp = conn.protocol() == "h3" && state.lock().await.reliable_udp;
+    let udp_datagram = !reliable_udp
+        && transport_profile.udp_datagram.enabled(
+            conn.protocol(),
+            peer_capacity
+                .as_ref()
+                .map_or(&[], |p| p.features.as_slice()),
+        );
     let tcp_connect = transport_profile.tcp_mode.use_connect(
         conn.protocol(),
         peer_capacity
@@ -957,6 +961,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
 
         let prev_health = st.health.clone();
         st.health = crate::health::HealthCounters::with_limits(capacity_limits);
+        st.health.h3_datagram_enabled = conn.protocol() == "h3" && udp_datagram;
         if retained_capture {
             st.health.retain_capture_counters(&prev_health);
         }

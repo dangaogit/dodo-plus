@@ -18,7 +18,7 @@ const MAX_INSTALL_LOG_LINES: usize = 120;
 const MAX_CLIENT_LOG_BYTES: u64 = 16 * 1024;
 const MAX_CLIENT_LOG_LINES: usize = 80;
 const MAX_UI_LOGS: usize = 100;
-const MAX_DNS_ENTRIES: usize = 50;
+const MAX_DNS_ENTRIES: usize = 100;
 
 const MAX_LIVE_EVENTS_NON_PERIODIC: usize = 120;
 const MAX_LIVE_EVENTS_BYTES: usize = 48 * 1024;
@@ -169,14 +169,16 @@ fn format_dns_log_response(resp: &Result<ControlResponse, String>) -> String {
             domain_rule_max,
         }) => {
             let total = entries.len();
-            let start = total.saturating_sub(MAX_DNS_ENTRIES);
-            let mut lines = Vec::with_capacity((total - start) + 1);
+            // The producer sorts by descending hits and recency. Keep the
+            // entire mobile log, and prefer the head if a newer peer sends more.
+            let shown = &entries[..total.min(MAX_DNS_ENTRIES)];
+            let mut lines = Vec::with_capacity(shown.len() + 2);
             lines.push(format!(
                 "total_entries={total}, showing={}, domain_rules={domain_rule_count}/{domain_rule_max} (soft={domain_rule_soft})",
-                total - start
+                shown.len()
             ));
             let mut sources = std::collections::BTreeMap::new();
-            for source in entries[start..]
+            for source in shown
                 .iter()
                 .filter_map(|entry| entry.rule_source.as_deref())
             {
@@ -187,7 +189,7 @@ fn format_dns_log_response(resp: &Result<ControlResponse, String>) -> String {
             if !sources.is_empty() {
                 lines.push(format!("shown_rule_sources={}", serde_json::json!(sources)));
             }
-            for entry in &entries[start..] {
+            for entry in shown {
                 lines.push(
                     serde_json::to_string(entry).unwrap_or_else(|e| format!("{{\"err\":\"{e}\"}}")),
                 );
@@ -880,6 +882,33 @@ fn scan_value_to_redact(input: &str, start: usize) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_export_includes_the_full_hundred_and_keeps_the_hottest_first() {
+        for total in [100, 101] {
+            let entries = (0..total)
+                .map(|n| {
+                    serde_json::from_value(serde_json::json!({
+                        "name":format!("host{n}.test"), "suffix":"test", "ip":"192.0.2.1",
+                        "via_tunnel":false, "outbound":"DIRECT", "upstream":"local", "via":"system",
+                        "hits":200-n,"last_unix":200-n,"rule_source":"cloud"
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            let report = format_dns_log_response(&Ok(ControlResponse::DnsLog {
+                entries,
+                domain_rule_count: 0,
+                domain_rule_soft: 80,
+                domain_rule_max: 100,
+            }));
+            assert!(report.contains("showing=100"));
+            assert!(report.contains(r#"shown_rule_sources={"cloud":100}"#));
+            assert!(report.lines().nth(2).unwrap().contains("host0.test"));
+            assert!(report.lines().last().unwrap().contains("host99.test"));
+            assert!(!report.contains("host100.test"));
+        }
+    }
 
     #[test]
     fn redacts_yaml_auth_blocks_private_keys_and_tokens() {

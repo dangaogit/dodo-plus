@@ -135,6 +135,9 @@ impl EmbeddedClient {
             replace: false,
             initial_config_path: None,
         });
+        // Android starts on real DNS, independently of ConnectHost support.
+        st.fake_ip_enabled = false;
+        st.fake_udp.set_enabled(false);
         st.socket_protector = Some(protector);
         st.platform = Some(Platform {
             provider,
@@ -329,6 +332,52 @@ impl EmbeddedClient {
         }
         Ok(())
     }
+    pub async fn set_dns_preferences(
+        &self,
+        fake_ip: bool,
+        reliable_udp: bool,
+        resolver_changed: bool,
+    ) {
+        let mut st = self.state.lock().await;
+        st.reliable_udp = reliable_udp;
+        if st.fake_ip_enabled != fake_ip || resolver_changed {
+            st.fake_ip_enabled = fake_ip;
+            st.fake_udp.set_enabled(fake_ip);
+            st.system_dns = crate::system_dns::discover();
+            st.invalidate_lookups();
+            st.fake_udp.invalidate_answers();
+        }
+    }
+
+    pub async fn repair_dns(&self) -> Result<()> {
+        let mut st = self.state.lock().await;
+        anyhow::ensure!(st.connected && !st.dns_paused(), "VPN not connected");
+        // Record the failing state before invalidation, even when a retry
+        // succeeds before the next periodic flight sample.
+        let before = st.health.snapshot(true).path_stats;
+        let datagrams = st
+            .connection
+            .as_ref()
+            .and_then(|c| c.h3_datagram_stats())
+            .map(crate::diagnostics::h3_datagram_sample);
+        let session_gen = st.session_gen;
+        st.invalidate_lookups();
+        st.fake_udp.invalidate_answers();
+        st.delivery.reset_decisions();
+        st.tunnel_dns = None;
+        st.system_dns = crate::system_dns::discover();
+        st.health
+            .dns
+            .repairs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(st);
+        crate::flight_recorder::record(
+            "dns_repair",
+            serde_json::json!({"session_gen":session_gen,"before":before,"h3_datagram":datagrams}),
+        );
+        Ok(())
+    }
+
     pub async fn network_changed(&self, prefixes: Vec<String>, handover: bool) -> Result<()> {
         network_changed(&self.state, prefixes, handover).await
     }
@@ -529,12 +578,21 @@ pub(super) async fn network_changed(
 ) -> Result<()> {
     let lifecycle = {
         let mut st = state.lock().await;
-        st.system_dns = crate::system_dns::discover();
+        let primary = crate::system_dns::discover();
+        let dns_changed = st.system_dns != primary;
+        st.system_dns = primary;
         let platform = st.platform.as_mut().unwrap();
         let handover = handover || platform.underlying != prefixes;
         platform.underlying = prefixes;
+        if !handover {
+            if dns_changed {
+                st.invalidate_lookups();
+                st.fake_udp.invalidate_answers();
+            }
+            return Ok(());
+        }
         st.invalidate_dns();
-        if !handover || !st.want_connected || !st.session_was_up {
+        if !st.want_connected || !st.session_was_up {
             return Ok(());
         }
         st.connect_revision = st.connect_revision.wrapping_add(1);

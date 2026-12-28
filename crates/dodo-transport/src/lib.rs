@@ -284,7 +284,15 @@ impl Connection {
     /// Copy a borrowed IP packet once, directly into its owned wire datagram.
     pub fn send_datagram_ref(&self, packet: &[u8]) -> std::result::Result<(), DatagramError> {
         match self {
-            Self::H3(c) => c.send_datagram(packet),
+            Self::H3(c) => c.send_datagram(packet, false),
+            _ => Err(DatagramError::Disabled),
+        }
+    }
+    /// Nonblocking IP path. Success transfers ownership to Quinn or to the
+    /// bounded per-association burst queue. Never replay accepted packets.
+    pub fn send_ip_datagram(&self, packet: &[u8]) -> std::result::Result<(), DatagramError> {
+        match self {
+            Self::H3(c) => c.send_datagram(packet, true),
             _ => Err(DatagramError::Disabled),
         }
     }

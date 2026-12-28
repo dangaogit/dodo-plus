@@ -19,8 +19,8 @@ android {
         applicationId = "app.dodoplus"
         minSdk = 36
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         buildConfigField("boolean", "HAS_MOBILE_CORE", hasBindings.toString())
     }

@@ -465,6 +465,9 @@ pub enum ControlResponse {
 /// All fields default so older clients / shells still deserialize.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DatapathHealth {
+    /// Optional breakdown from newer cores. Includes no destinations or packet contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_stats: Option<serde_json::Value>,
     #[serde(default)]
     pub tun_read_batches: u64,
     #[serde(default)]

@@ -218,8 +218,14 @@ flowchart LR
    - 通过 `ConnectivityManager.registerNetworkCallback`（请求 `NET_CAPABILITY_INTERNET` + `NET_CAPABILITY_NOT_VPN`）持续追踪真实承载网络。
 2. **切换联动动作**：
    - 调用 `VpnService.setUnderlyingNetworks(arrayOf(network))` 同步系统计费与连接状态。
-   - 提取 `LinkProperties.dnsServers` 中的非回环 IPv4 地址更新 Rust `system_dns`；**卓易通兜底**：若容器环境返回的 DNS 列表为空或仅含不可达地址，自动注入 `223.5.5.5:53` 与 `119.29.29.29:53` 作为受 `protect(fd)` 保护的直连上游 DNS。
+   - 保留底层网络的首选 IPv4 DNS。自动识别到卓易通或手动启用兼容模式时，直连域名可错峰查询受 `protect(fd)` 保护的 `223.5.5.5:53` 和 `119.29.29.29:53`。隧道域名仍在隧道内解析。
+   - 网络 ID、承载类型或底层 IPv4 前缀集合变化才触发切网。仅解析器变化时更新 DNS 缓存，验证状态、计费属性、VPN 摘要等元数据更新保留当前会话与 DNS 缓存。
    - 立即唤醒 Rust 核心执行快速路径探活：若活跃网络切换导致原传输路径不通，**不等待桌面端的 44 秒 `PATH_STALL_AFTER`**，立即转入 `Holding` 并以 `0ms` 首轮退避在新网络上重连，同时平滑清理绑定在旧失效网络上的 `DirectUdp` 与 `TcpRelay` 直连流。
+
+3. **在线恢复与对照测试**
+   - Android 默认返回真实 IP。「设置 → DNS 与兼容性」可启用 Fake-IP，手动开启卓易通兼容模式时强制使用真实 IP。Fake-IP 的首批 UDP 包可等待解析最多 2 秒，每个地址最多 8 包，合计最多 64 包、128 KiB 和 32 个地址。超时或切换会话时丢弃，禁止把合成地址直接发出。
+   - 「诊断 → 网络工具箱 → 刷新 DNS 与分流缓存」会记录刷新前的状态，清除 Dodo 的正负缓存和分流决策，重建后续查询所需的 DNS 流。VPN 会话和 TUN 保留。系统与其他应用的缓存不受影响。
+   - 「QUIC 可靠 UDP」默认关闭。启用后从下次 QUIC 连接开始，隧道内 UDP 走可靠 IP 帧，便于与 H3 DATAGRAM 做对照。该设置不改变底层 QUIC 传输。
 
 ### 5.3 状态持久化、Keystore 凭据与多 Profile 生命周期
 - **沙盒目录**：固定为 `context.noBackupFilesDir.resolve("dodo-plus")`（不参与系统云备份），内部存放当前引擎工作文件（`rules.yaml`、`prefs.json`、`GeoLite2-Country.mmdb`、`diagnostics/`）及多配置元数据目录 `profiles/`。

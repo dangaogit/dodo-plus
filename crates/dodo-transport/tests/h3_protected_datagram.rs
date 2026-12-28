@@ -181,3 +181,142 @@ async fn protected_receiver_reassembles_reordered_fragments_once_for_the_bound_r
     })
     .await?
 }
+
+#[tokio::test]
+async fn short_burst_retries_only_unsent_originals_in_order() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_ce, _se, raw_client, raw_server) = raw_pair_with_config(Some(1200), |config| {
+            config.datagram_send_buffer_size(1300);
+        })
+        .await?;
+        let (client, server) = tokio::try_join!(
+            connect_h3(raw_client, "localhost".into()),
+            accept_h3(raw_server, Limits::default()),
+        )?;
+        let (_client_guard, _server_guard) = tokio::try_join!(
+            client.open_stream(StreamKind::IpCapsule),
+            server.accept_stream(StreamKind::IpCapsule),
+        )?;
+        // No yield between sends: only one 1228-byte (fragmented) original
+        // fits Quinn's send queue. Smaller followers must not overtake it.
+        for (sender, receiver) in [(&server, &client), (&client, &server)] {
+            while sender.max_datagram_size().is_none() {
+                tokio::task::yield_now().await;
+            }
+            let messages = [1228, 1227, 35, 85].map(ipv4_udp_packet);
+            for packet in &messages {
+                sender.send_ip_datagram(packet)?;
+            }
+            assert_eq!(
+                sender.send_ip_datagram(&ipv4_udp_packet(1501)),
+                Err(DatagramError::TooLarge)
+            );
+            let before = sender.h3_datagram_stats().unwrap();
+            assert_eq!(before.originals_admitted, 1);
+            assert_eq!(before.burst_queued, 3);
+            assert_eq!(before.originals_blocked, 0);
+            assert!(before.pressure_buffer > 0);
+            assert!(before.last_pressure_unix_ms > 0);
+            assert_eq!(before.last_pressure_bytes, 1227);
+            for expected in messages {
+                assert_eq!(receiver.recv_datagram().await?.as_ref(), expected);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), receiver.recv_datagram())
+                    .await
+                    .is_err()
+            );
+            let after = sender.h3_datagram_stats().unwrap();
+            assert_eq!(after.original_attempts, 5);
+            assert_eq!(after.originals_admitted, 4);
+            assert_eq!(after.burst_recovered, 3);
+            assert_eq!(after.originals_too_large, 1);
+            assert_eq!(after.originals_blocked, 0);
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn burst_cap_and_shutdown_do_not_replay_pending_packets() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_ce, _se, raw_client, raw_server) = raw_pair_with_config(Some(1200), |config| {
+            config.datagram_send_buffer_size(1300);
+        })
+        .await?;
+        let (client, server) = tokio::try_join!(
+            connect_h3(raw_client, "localhost".into()),
+            accept_h3(raw_server, Limits::default()),
+        )?;
+        let (_client_guard, (mut send, _recv)) = tokio::try_join!(
+            client.open_stream(StreamKind::IpCapsule),
+            server.accept_stream(StreamKind::IpCapsule),
+        )?;
+        while server.max_datagram_size().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let packet = ipv4_udp_packet(1100);
+        for _ in 0..17 {
+            server.send_ip_datagram(&packet)?;
+        }
+        assert_eq!(
+            server.send_ip_datagram(&packet),
+            Err(DatagramError::Blocked)
+        );
+        send.finish()?;
+        assert_eq!(
+            server.send_ip_datagram(&packet),
+            Err(DatagramError::Disabled)
+        );
+        let stats = server.h3_datagram_stats().unwrap();
+        assert_eq!(stats.originals_admitted, 1);
+        assert_eq!(stats.burst_queued, 16);
+        assert_eq!(stats.burst_cancelled, 16);
+        assert_eq!(stats.burst_full, 1);
+        assert_eq!(stats.originals_blocked, 1);
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn stalled_worker_expires_burst_without_replaying_or_stalling_next_send() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_ce, _se, raw_client, raw_server) = raw_pair_with_config(Some(1200), |config| {
+            config.datagram_send_buffer_size(1300);
+        })
+        .await?;
+        let (client, server) = tokio::try_join!(
+            connect_h3(raw_client, "localhost".into()),
+            accept_h3(raw_server, Limits::default()),
+        )?;
+        let (_client_guard, _server_guard) = tokio::try_join!(
+            client.open_stream(StreamKind::IpCapsule),
+            server.accept_stream(StreamKind::IpCapsule),
+        )?;
+        while client.max_datagram_size().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let first = ipv4_udp_packet(1100);
+        let fresh = ipv4_udp_packet(99);
+        client.send_ip_datagram(&first)?;
+        client.send_ip_datagram(&ipv4_udp_packet(1000))?;
+        // Stall only this test's single-threaded runtime. A delayed retry
+        // must not release a stale UDP payload after the deadline.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(server.recv_datagram().await?.as_ref(), first);
+        while client.h3_datagram_stats().unwrap().burst_expired == 0 {
+            tokio::task::yield_now().await;
+        }
+        client.send_ip_datagram(&fresh)?;
+        assert_eq!(server.recv_datagram().await?.as_ref(), fresh);
+        let stats = client.h3_datagram_stats().unwrap();
+        assert_eq!(stats.burst_expired, 1);
+        assert_eq!(stats.burst_recovered, 0);
+        assert_eq!(stats.originals_blocked, 1);
+        assert_eq!(stats.originals_admitted, 2);
+        Ok(())
+    })
+    .await?
+}

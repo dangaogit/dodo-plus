@@ -159,6 +159,8 @@ pub struct AppState {
     kill_switch: bool,
     dns_epoch: watch::Sender<u64>,
     dns_transition: DnsTransition,
+    fake_ip_enabled: bool,
+    reliable_udp: bool,
     /// Last successfully loaded rules document (for export / reload).
     config_doc: Config,
     cloud_rules: Vec<dodo_core::CloudDomainRule>,
@@ -294,9 +296,13 @@ impl AppState {
     }
 
     fn invalidate_dns(&mut self) {
+        self.fake_udp.clear();
+        self.invalidate_lookups();
+    }
+
+    fn invalidate_lookups(&mut self) {
         self.dns_cache.clear();
         self.dns_neg.clear();
-        self.fake_udp.clear();
         self.dns_epoch
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
@@ -412,6 +418,8 @@ impl AppState {
             profile_yaml: cfg.profile_yaml.clone(),
             dns_epoch: watch::channel(0).0,
             dns_transition: DnsTransition::Normal,
+            fake_ip_enabled: true,
+            reliable_udp: false,
             kill_switch: cfg
                 .profile_yaml
                 .as_deref()
@@ -2229,14 +2237,63 @@ async fn do_dns_query_opts(
     allow_fake_ip: bool,
     expected: Option<u64>,
 ) -> Result<ControlResponse> {
-    let mut changes = dns_subscription(state).await?;
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut changes, stats) = {
+        let st = state.lock().await;
+        let stats = st.health.dns.clone();
+        stats.queries.fetch_add(1, Relaxed);
+        if st.dns_paused() || expected.is_some_and(|seen| seen != *st.dns_epoch.borrow()) {
+            stats.paused.fetch_add(1, Relaxed);
+            return Err(DnsPaused.into());
+        }
+        (st.dns_epoch.subscribe(), stats)
+    };
     let epoch = *changes.borrow();
-    anyhow::ensure!(expected.is_none_or(|seen| seen == epoch), DnsPaused);
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = changes.changed() => Err(anyhow::Error::new(DnsPaused)),
         response = do_dns_query_inner(state, name, allow_fake_ip, epoch) => response,
+    };
+    if let Err(error) = &result {
+        let counter = if error.is::<DnsPaused>() {
+            &stats.paused
+        } else {
+            &stats.errors
+        };
+        counter.fetch_add(1, Relaxed);
     }
+    result
+}
+
+/// The OS may reuse a synthetic A record after our UDP answer expires.
+/// Recheck the current policy and assignment under the same lock as DNS
+/// invalidation. A stale packet must never launch a DIRECT lookup.
+pub(crate) async fn refresh_fake_udp(
+    state: &SharedState,
+    fake: std::net::Ipv4Addr,
+    id: u64,
+) -> bool {
+    let st = state.lock().await;
+    let Some(name) = st.fake_udp.pending_name(fake, id) else {
+        return false;
+    };
+    if st.dns_paused()
+        || st.fake_zone.reverse_lookup_fake_ip(fake).as_deref() != Some(&name)
+        || !fake_dns_answer(&st, &name).is_some_and(|hit| hit.ip == fake)
+        || st
+            .dns_neg
+            .peek(&name)
+            .is_some_and(|at| at.elapsed() < DNS_NEG_TTL)
+    {
+        return false;
+    }
+    st.delivery.remember(&name, &[fake]);
+    if refresh_dns(state, &name, st.dns_epoch.subscribe(), Some(fake)) {
+        st.health
+            .fake_udp_refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    true
 }
 
 // Subscribe while holding the same state lock used to accept the stale or
@@ -2246,16 +2303,30 @@ fn refresh_dns(
     name: &str,
     mut changes: watch::Receiver<u64>,
     fake: Option<std::net::Ipv4Addr>,
-) {
+) -> bool {
     let epoch = *changes.borrow();
     let kind = if fake.is_some() { "fake/" } else { "" };
     let key = format!("{:p}/{epoch}/{kind}{name}", Arc::as_ptr(state));
     let Ok(leader) = DnsLeader::start(key) else {
-        return;
+        return false;
+    };
+    // Bound eager and on-demand fake lookups together. Repeated requests
+    // for the same name and epoch share the leader above.
+    let permit = if fake.is_some() {
+        static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+        let slots = SLOTS
+            .get_or_init(|| tokio::sync::Semaphore::new(crate::session_slot::MAX_FAKE_LOOKUPS));
+        let Ok(permit) = slots.try_acquire() else {
+            return false;
+        };
+        Some(permit)
+    } else {
+        None
     };
     let state = state.clone();
     let name = name.to_owned();
     tokio::spawn(async move {
+        let _permit = permit;
         let result = tokio::select! {
             biased;
             _ = changes.changed() => return,
@@ -2279,9 +2350,16 @@ fn refresh_dns(
         }
         leader.finish(&result);
     });
+    true
 }
 
 fn cache_dns_error(st: &mut AppState, name: &str, error: &anyhow::Error) {
+    if !error.is::<DnsPaused>() {
+        st.health
+            .dns
+            .upstream_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if dns_stub::is_finished_dns_err(error) {
         let key = name.to_string();
         st.dns_cache.remove(&key);
@@ -2292,7 +2370,8 @@ fn cache_dns_error(st: &mut AppState, name: &str, error: &anyhow::Error) {
 // A domain can bypass the upstream A lookup only when its tunnel route is
 // known before IP classification and the server accepts hostname targets.
 fn fake_dns_answer(st: &AppState, name: &str) -> Option<CachedDns> {
-    if !st.connected
+    if !st.fake_ip_enabled
+        || !st.connected
         || !st.tcp_connect_active
         || !st.connect_host
         || st
@@ -2353,8 +2432,13 @@ async fn do_dns_query_inner(
         anyhow::ensure!(*st.dns_epoch.borrow() == epoch, DnsPaused);
         anyhow::ensure!(!st.dns_paused(), DnsPaused);
         if allow_fake_ip && let Some(hit) = fake_dns_answer(&st, &name) {
+            st.health
+                .dns
+                .synthetic_answers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             st.delivery.remember(&name, &[hit.ip]);
             record_dns_hit(&mut st, &name, &hit);
+            st.fake_udp.bind(state);
             if st.fake_udp.lookup_real(hit.ip).is_none() {
                 refresh_dns(state, &name, st.dns_epoch.subscribe(), Some(hit.ip));
             }
@@ -2469,7 +2553,7 @@ async fn lookup_a_direct(
     upstream: &str,
     epoch: u64,
 ) -> Result<(std::net::Ipv4Addr, String)> {
-    let (fallbacks, protector) = {
+    let (fallbacks, protector, fallback_limit) = {
         let st = state.lock().await;
         anyhow::ensure!(
             !st.dns_paused() && *st.dns_epoch.borrow() == epoch,
@@ -2480,13 +2564,17 @@ async fn lookup_a_direct(
         } else {
             Vec::new()
         };
-        (fallbacks, st.socket_protector.clone())
+        (
+            fallbacks,
+            st.socket_protector.clone(),
+            if st.platform.is_some() { 2 } else { 1 },
+        )
     };
     let fb_sa: Vec<std::net::SocketAddr> = fallbacks
         .iter()
         .filter_map(|s| s.parse().ok())
         .filter(|sa| *sa != upstream_sa)
-        .take(1)
+        .take(fallback_limit)
         .collect();
     let (ip, used) = dns_stub::lookup_a_hedged_protected(
         upstream_sa,
@@ -3718,6 +3806,97 @@ mod trace_target_tests {
             super::ControlResponse::DnsPolicy { hold: true, .. }
         ));
         assert!(state.lock().await.dns_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fake_udp_first_flight_reuses_pending_lookup_and_refreshes_via_tunnel() {
+        use crate::{
+            packet_queue, proxy_test_support,
+            session_slot::{ActiveSession, DatagramFlow},
+            tunnel,
+        };
+        use dodo_core::{UdpV4Packet, build_udp_v4, parse_udp_v4};
+        use std::{
+            sync::{Arc, atomic::Ordering},
+            time::Duration,
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_ce, _se, client, server) = proxy_test_support::quic_pair(8).await;
+            let state = dns_test_state(dodo_core::Mode::Global, "127.0.0.1:53".parse().unwrap());
+            let streams = tunnel::open_tunnel(&client).await.unwrap();
+            let (map, zone, health) = {
+                let mut st = state.lock().await;
+                st.tunnel = Some(streams);
+                (st.fake_udp.clone(), st.fake_zone.clone(), st.health.clone())
+            };
+            let super::ControlResponse::DnsQueryResult { ips, .. } =
+                super::do_dns_query(&state, "first-flight.test")
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected synthetic answer")
+            };
+            let fake = ips[0].parse().unwrap();
+            let (mut send, mut recv) = server.accept_bi().await.unwrap();
+            let mut buf = bytes::BytesMut::new();
+            let (tx, mut rx) =
+                packet_queue::channel(8, Arc::new(tokio::sync::Semaphore::new(8192)), "test");
+            let session = Arc::new(
+                ActiveSession::new(tx, None, None, None, None)
+                    .with_fake_udp(Some(map.clone()))
+                    .with_fake_zone(Some(zone))
+                    .with_connect_host(true),
+            );
+            for (local_port, target) in [(30001, "203.0.113.1"), (30002, "203.0.113.2")] {
+                let flow = DatagramFlow {
+                    local: "10.8.0.2".parse().unwrap(),
+                    remote: fake,
+                    local_port,
+                    remote_port: 443,
+                    protocol: 17,
+                };
+                assert!(map.outbound(flow).is_none());
+                for seq in 1..=2 {
+                    let mut packet = build_udp_v4(&UdpV4Packet {
+                        src: flow.local,
+                        dst: fake,
+                        src_port: local_port,
+                        dst_port: 443,
+                        payload: vec![seq],
+                    })
+                    .unwrap();
+                    assert!(map.defer(&session, &health, flow, &mut packet, map.generation()));
+                }
+                assert!(rx.try_recv().is_err());
+                let (_, query) = tunnel::read_one_frame(&mut recv, &mut buf).await.unwrap();
+                let req = parse_udp_v4(&query).unwrap();
+                let real = target.parse().unwrap();
+                let answer = build_udp_v4(&UdpV4Packet {
+                    src: req.dst,
+                    dst: req.src,
+                    src_port: 53,
+                    dst_port: req.src_port,
+                    payload: dodo_dns_stub::build_a_response(&req.payload, &[real]),
+                })
+                .unwrap();
+                tunnel::send_ip_frame(&mut send, &answer).await.unwrap();
+                for seq in 1..=2 {
+                    let wire = rx.recv().await.unwrap();
+                    let p = parse_udp_v4(&wire.bytes).unwrap();
+                    assert_eq!(
+                        (p.dst, p.src_port, p.payload),
+                        (real, local_port, vec![seq])
+                    );
+                }
+                assert!(rx.try_recv().is_err());
+                map.invalidate_answers();
+                assert_eq!(map.outbound(flow).unwrap().remote, real);
+            }
+            assert_eq!(health.fake_udp_refreshes.load(Ordering::Relaxed), 1);
+            assert_eq!(health.fake_udp_released.load(Ordering::Relaxed), 4);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

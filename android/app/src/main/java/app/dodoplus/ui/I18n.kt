@@ -36,6 +36,7 @@ internal enum class Language {
             "该名称已存在" -> "This name is taken"
             "配置文件超过 1 MiB" -> "Profile exceeds 1 MiB"
             "请先断开当前连接" -> "Disconnect first"
+            "请先连接 VPN" -> "Connect the VPN first"
             "请先导入配置" -> noProfile
             "此版本尚未集成 dodo-mobile" -> preview
             "请使用系统文件选择器打开配置" -> "Use the system file picker"

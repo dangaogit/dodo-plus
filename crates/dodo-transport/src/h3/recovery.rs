@@ -141,6 +141,10 @@ async fn send_copies(
         {
             return;
         }
+        // A deferred original always takes precedence over a speculative copy.
+        if binding.as_ref().is_some_and(|b| !b.pending.is_empty()) {
+            continue;
+        }
         if admits(
             association.send_capacity,
             conn.datagram_send_buffer_space(),

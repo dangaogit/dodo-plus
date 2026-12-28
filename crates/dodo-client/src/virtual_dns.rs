@@ -181,10 +181,7 @@ pub(super) struct TunnelDns {
 }
 
 impl TunnelDns {
-    fn open(
-        conn: &Connection,
-        tun: Option<Arc<crate::tun_io::TunDevice>>,
-    ) -> impl std::future::Future<Output = Result<Arc<Self>>> + use<> {
+    fn open(conn: &Connection) -> impl std::future::Future<Output = Result<Arc<Self>>> + use<> {
         let conn = conn.clone();
         let conn_id = conn.stable_id();
         async move {
@@ -227,16 +224,12 @@ impl TunnelDns {
                                 };
                                 if let Some(waiter) = waiters_task.lock().unwrap().remove(&key) {
                                     let _ = waiter.send(p.payload.to_vec());
-                                    continue;
                                 }
                             }
-                            if p.src_port == 53 {
-                                continue;
-                            }
                         }
-                        if let Some(ref tun) = tun {
-                            let _ = tun.write_l3(&frame).await;
-                        }
+                        // This stream only carries DNS requests. A cancelled
+                        // lookup (including a nonstandard resolver port) must
+                        // never inject a late response into the device TUN.
                     }
                     #[allow(unreachable_code)]
                     Ok::<_, anyhow::Error>(())
@@ -339,7 +332,7 @@ async fn get_or_open_tunnel_dns(state: &SharedState) -> Result<(Arc<TunnelDns>, 
         st.tunnel_dns_gate.clone()
     };
     let _guard = gate.lock().await;
-    let (conn, local, tun) = {
+    let (conn, local, epoch) = {
         let st = state.lock().await;
         let conn = st.connection.clone().context("no DNS tunnel")?;
         let local = st.platform.as_ref().context("no platform")?.local_ip();
@@ -348,19 +341,21 @@ async fn get_or_open_tunnel_dns(state: &SharedState) -> Result<(Arc<TunnelDns>, 
         {
             return Ok((dns.clone(), local));
         }
-        let tun = st.pump_session.as_ref().map(|s| s.tun.clone());
-        (conn, local, tun)
+        let epoch = *st.dns_epoch.borrow();
+        (conn, local, epoch)
     };
-    let opened = TunnelDns::open(&conn, tun).await?;
+    let opened = TunnelDns::open(&conn).await?;
     {
         let mut st = state.lock().await;
-        if st
-            .connection
-            .as_ref()
-            .is_some_and(|c| c.stable_id() == conn.stable_id())
-        {
-            st.tunnel_dns = Some(opened.clone());
-        }
+        anyhow::ensure!(
+            *st.dns_epoch.borrow() == epoch
+                && st
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| c.stable_id() == conn.stable_id()),
+            DnsPaused
+        );
+        st.tunnel_dns = Some(opened.clone());
     }
     Ok((opened, local))
 }

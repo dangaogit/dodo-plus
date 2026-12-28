@@ -140,11 +140,15 @@ data class PerAppPolicy(val mode: AppMode = AppMode.AllApps, val packages: Set<S
     }
 }
 data class InstalledApp(val name: String, val packageName: String)
-data class DnsHitListState(
-    val entries: List<MobileDnsHit> = emptyList(),
-    val pinned: UInt = 0u,
-    val limit: UInt = 100u,
-)
+data class DnsHitListState(val entries: List<MobileDnsHit> = emptyList()) {
+    // Mirror dodo-client's DNS hit table, independent of the domain pin quota.
+    val count get() = "${entries.size}/$HIT_CAP"
+    companion object {
+        private const val HIT_CAP = 100
+        fun from(snapshot: MobileDnsLogSnapshot) =
+            DnsHitListState(snapshot.entries.sortedByDescending { it.lastUnix }.take(HIT_CAP))
+    }
+}
 
 internal enum class DnsFilter { All, Tunnel, Direct }
 

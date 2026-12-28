@@ -1,4 +1,5 @@
 //! Synchronous UniFFI facade. Call blocking operations from the service's IO dispatcher.
+mod network;
 mod platform;
 mod types;
 use dodo_bridge::{
@@ -92,7 +93,8 @@ pub struct MobileEngine {
     runtime: Runtime,
     client: EmbeddedClient,
     dir: PathBuf,
-    network: Mutex<Option<(Option<String>, String)>>,
+    network: Mutex<network::Network>,
+    protector: Arc<platform::Protector>,
     stopped: AtomicBool,
 }
 impl MobileEngine {
@@ -154,10 +156,11 @@ impl MobileEngine {
         flight_recorder::init_in(dir.clone());
         system_dns::set_platform_resolvers(vec![], true);
         let runtime = Runtime::new().map_err(internal)?;
+        let protector = Arc::new(platform::Protector::new(protector));
         let client = {
             let _entered = runtime.enter();
             EmbeddedClient::new(
-                Arc::new(platform::Protector(protector)),
+                protector.clone(),
                 Arc::new(platform::Provider(tun_provider)),
                 Default::default(),
                 dir.clone(),
@@ -167,7 +170,8 @@ impl MobileEngine {
             runtime,
             client,
             dir,
-            network: Mutex::new(None),
+            network: Mutex::default(),
+            protector,
             stopped: AtomicBool::new(false),
         });
         if let Some(path) = geoip_path {
@@ -271,6 +275,39 @@ impl MobileEngine {
             datapath_json: serde_json::to_string(&datapath).unwrap_or_default(),
         }
     }
+    pub fn set_dns_preferences(
+        &self,
+        fake_ip: bool,
+        droitong_compat: bool,
+        reliable_udp: bool,
+    ) -> Result<(), MobileError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(internal("engine shut down"));
+        }
+        let mut network = self.network.lock().unwrap();
+        let previous = network.resolvers();
+        network.fake_ip = fake_ip && !droitong_compat;
+        network.manual_compat = droitong_compat;
+        network.reliable_udp = reliable_udp;
+        let next = network.resolvers();
+        let changed = previous != next;
+        if changed {
+            system_dns::set_platform_resolvers(next, true);
+        }
+        self.runtime.block_on(self.client.set_dns_preferences(
+            network.fake_ip,
+            reliable_udp,
+            changed,
+        ));
+        Ok(())
+    }
+
+    pub fn repair_dns(&self) -> Result<(), MobileError> {
+        self.runtime
+            .block_on(self.client.repair_dns())
+            .map_err(internal)
+    }
+
     pub fn on_underlying_network_changed(
         &self,
         update: MobileNetworkUpdate,
@@ -281,19 +318,30 @@ impl MobileEngine {
                 serde_json::from_str(summary).unwrap_or(serde_json::Value::Null);
         }
         network_evidence::set_platform_network_snapshot(Some(snapshot));
-        let mut prev = self.network.lock().unwrap();
-        let key = (update.network_id, update.transport_kind);
-        let changed = prev.as_ref().is_none_or(|k| *k != key);
-        *prev = Some(key);
-        let mut resolvers = update.dns_servers;
-        if update.is_droitong {
-            resolvers.extend(["223.5.5.5".into(), "119.29.29.29".into()]);
+        let mut net = self.network.lock().unwrap();
+        let change = net.update(update);
+        if change == network::Change::Metadata {
+            return Ok(());
         }
-        system_dns::set_platform_resolvers(resolvers, true);
+        flight_recorder::record(
+            "mobile_network_change",
+            serde_json::json!({"kind":format!("{change:?}"),"handovers":net.handovers,
+                "resolver_changes":net.resolver_changes}),
+        );
+        system_dns::set_platform_resolvers(net.resolvers(), true);
+        if change == network::Change::Resolvers {
+            self.runtime.block_on(self.client.set_dns_preferences(
+                net.fake_ip,
+                net.reliable_udp,
+                true,
+            ));
+            return Ok(());
+        }
+        let prefixes = net.last.as_ref().unwrap().underlying_ipv4_prefixes.clone();
         self.runtime
             .block_on(
                 self.client
-                    .network_changed(update.underlying_ipv4_prefixes, changed),
+                    .network_changed(prefixes, change == network::Change::Handover),
             )
             .map_err(internal)
     }
@@ -518,6 +566,20 @@ impl MobileEngine {
     ) -> Result<String, MobileError> {
         let get = |req| self.request(req).map_err(|e| e.to_string());
         let snapshot = network_evidence::platform_network_snapshot().to_string();
+        let policy = {
+            let net = self.network.lock().unwrap();
+            serde_json::json!({
+                "fake_ip_enabled":net.fake_ip,
+                "manual_droitong_compat":net.manual_compat,
+                "reliable_udp_preference":net.reliable_udp,
+                "network_handovers":net.handovers,
+                "resolver_changes":net.resolver_changes,
+                "metadata_only_updates":net.metadata_updates,
+                "socket_protect_attempts":self.protector.attempts.load(Ordering::Relaxed),
+                "socket_protect_failures":self.protector.failures.load(Ordering::Relaxed),
+            })
+            .to_string()
+        };
         let bundle = assemble_bundle(BundleInputs {
             version: dodo_core::VERSION,
             sock_path: None,
@@ -528,7 +590,10 @@ impl MobileEngine {
             dns_log: get(Request::GetDnsLog),
             config_yaml: get(Request::GetConfigYaml),
             recent_logs: &extra_ui_logs,
-            extra_sections: &[("platform_network", &snapshot)],
+            extra_sections: &[
+                ("platform_network", &snapshot),
+                ("mobile_network_policy", &policy),
+            ],
         });
         Ok(flight_recorder::redact(&bundle))
     }

@@ -3,10 +3,28 @@ use dodo_client::control_server::{PlatformTun, PlatformTunProvider, TunRequest};
 use ipnet::Ipv4Net;
 use std::os::fd::{FromRawFd, OwnedFd};
 
-pub struct Protector(pub Box<dyn MobileSocketProtector>);
+use std::sync::atomic::AtomicU64;
+pub struct Protector {
+    provider: Box<dyn MobileSocketProtector>,
+    pub attempts: AtomicU64,
+    pub failures: AtomicU64,
+}
+impl Protector {
+    pub fn new(provider: Box<dyn MobileSocketProtector>) -> Self {
+        Self {
+            provider,
+            attempts: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+        }
+    }
+}
 impl dodo_core::SocketProtector for Protector {
     fn protect(&self, fd: i32) -> std::io::Result<()> {
-        self.0.protect(fd).map_err(std::io::Error::other)
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        self.provider.protect(fd).map_err(|err| {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            std::io::Error::other(err)
+        })
     }
 }
 pub struct Provider(pub Box<dyn MobileTunProvider>);

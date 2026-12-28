@@ -75,6 +75,63 @@ class ContractTest {
         assertEquals(0L, callbacks.tunGeneration.get())
     }
 
+    @Test fun realDnsByDefaultAndDroitongOverridesTheSavedFakeIpChoice() {
+        val applied = mutableListOf<Pair<Boolean, Boolean>>()
+        val core = object : MobileCoreClient by PreviewFakeMobileCoreClient() {
+            override fun setDnsPreferences(fakeIp: Boolean, droitongCompat: Boolean, reliableUdp: Boolean) {
+                assertFalse(reliableUdp)
+                applied += fakeIp to droitongCompat
+            }
+        }
+        var saved = DnsPreferences()
+        val live = MutableStateFlow(saved)
+        saved.applyTo(core)
+        live.applyDnsPreferences(saved.copy(fakeIp = true), core) { saved = it }
+        live.applyDnsPreferences(saved.copy(droitongCompat = true), core) { saved = it }
+        assertTrue(saved.fakeIp)
+        assertFalse(live.value.useFakeIp)
+        saved.applyTo(core) // Recreate the engine with the stored choice.
+        live.applyDnsPreferences(saved.copy(droitongCompat = false), core) { saved = it }
+        assertTrue(live.value.useFakeIp)
+        assertEquals(listOf(false to false, true to false, false to true, false to true, true to false), applied)
+    }
+
+    @Test fun reliableUdpIsIndependentOfDnsAndKeepsTheActiveSession() {
+        val applied = mutableListOf<DnsPreferences>()
+        val core = object : MobileCoreClient by PreviewFakeMobileCoreClient(simulate = true) {
+            override fun setDnsPreferences(fakeIp: Boolean, droitongCompat: Boolean, reliableUdp: Boolean) {
+                applied += DnsPreferences(fakeIp, droitongCompat, reliableUdp)
+            }
+            override fun disconnect(): MobileStatusSnapshot = error("unexpected disconnect")
+        }
+        val connected = core.connect()
+        var saved = DnsPreferences(fakeIp = true)
+        val live = MutableStateFlow(saved)
+        assertFalse(saved.reliableUdp)
+        live.applyDnsPreferences(saved.copy(reliableUdp = true), core) { saved = it }
+        assertEquals(DnsPreferences(fakeIp = true, reliableUdp = true), applied.last())
+        live.applyDnsPreferences(saved.copy(droitongCompat = true), core) { saved = it }
+        assertEquals(DnsPreferences(droitongCompat = true, reliableUdp = true), applied.last())
+        live.applyDnsPreferences(saved.copy(reliableUdp = false), core) { saved = it }
+        assertEquals(DnsPreferences(droitongCompat = true), applied.last())
+        assertTrue(saved.fakeIp)
+        assertEquals(connected, core.getStatus())
+    }
+
+    @Test fun rejectedDnsChangeRestoresBothPreferenceCopies() {
+        val core = object : MobileCoreClient by PreviewFakeMobileCoreClient() {
+            override fun setDnsPreferences(fakeIp: Boolean, droitongCompat: Boolean, reliableUdp: Boolean) = error("rejected")
+        }
+        val old = DnsPreferences(droitongCompat = true)
+        val live = MutableStateFlow(old)
+        var saved = old
+        assertThrows(IllegalStateException::class.java) {
+            live.applyDnsPreferences(DnsPreferences(), core) { saved = it }
+        }
+        assertEquals(old, live.value)
+        assertEquals(old, saved)
+    }
+
     @Test fun serializesClashRuleRowsAndRejectsInjectedLines() {
         val rule = MobileRuleItem("DOMAIN-SUFFIX", "example.org", "Direct")
         assertEquals("mode: rule\nsync-cloud: true\nrules:\n  - DOMAIN-SUFFIX,example.org,Direct\n  - MATCH,Proxy\n",
@@ -151,6 +208,15 @@ class ContractTest {
         assertEquals(RuleSource.Custom, ruleSource(direct.ruleSource, direct.pinnedOutbound))
         assertEquals(RuleSource.Default, ruleSource(other.ruleSource))
         assertEquals(RuleSource.Default, ruleSource("default"))
+    }
+
+    @Test fun recentDnsShowsLatestHitAndCountsQueriesSeparatelyFromRules() {
+        val older = MobileDnsHit("older.test", "older.test", "192.0.2.1", null, "DIRECT", false,
+            "", "", 20u, 10u, null, null, null, null)
+        val recent = older.copy(name = "recent.test", hits = 1u, lastUnix = 11u)
+        val state = DnsHitListState.from(MobileDnsLogSnapshot(listOf(older, recent), 0u, 80u, 100u))
+        assertEquals("2/100", state.count)
+        assertEquals(recent, state.entries.first())
     }
 
     private val profile = """

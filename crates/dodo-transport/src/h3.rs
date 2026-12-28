@@ -1,4 +1,5 @@
 //! Version-pinned HTTP/3 adapter. No h3 crate types escape this module.
+mod burst;
 mod recovery;
 use super::*;
 use crate::protected_datagram;
@@ -28,6 +29,7 @@ struct Binding {
     id: u64,
     protected: bool,
     recovery: recovery::Recovery,
+    pending: burst::Queue,
     committed: bool,
     send_open: bool,
     recv_open: bool,
@@ -46,7 +48,17 @@ struct Datagrams {
 pub struct H3DatagramStats {
     pub original_attempts: u64,
     pub originals_admitted: u64,
+    /// Final backpressure losses (unbuffered rejection, overflow or expiry).
     pub originals_blocked: u64,
+    pub burst_queued: u64,
+    pub burst_recovered: u64,
+    pub burst_expired: u64,
+    pub burst_cancelled: u64,
+    pub burst_full: u64,
+    pub pressure_buffer: u64,
+    pub pressure_pacing: u64,
+    pub last_pressure_unix_ms: u64,
+    pub last_pressure_bytes: u64,
     pub originals_too_large: u64,
     pub protected_originals: u64,
     pub primary_fragments: u64,
@@ -59,6 +71,15 @@ struct DatagramCounters {
     original_attempts: AtomicU64,
     originals_admitted: AtomicU64,
     originals_blocked: AtomicU64,
+    burst_queued: AtomicU64,
+    burst_recovered: AtomicU64,
+    burst_expired: AtomicU64,
+    burst_cancelled: AtomicU64,
+    burst_full: AtomicU64,
+    pressure_buffer: AtomicU64,
+    pressure_pacing: AtomicU64,
+    last_pressure_unix_ms: AtomicU64,
+    last_pressure_bytes: AtomicU64,
     originals_too_large: AtomicU64,
     protected_originals: AtomicU64,
     primary_fragments: AtomicU64,
@@ -72,6 +93,15 @@ impl DatagramCounters {
             original_attempts: self.original_attempts.load(Ordering::Relaxed),
             originals_admitted: self.originals_admitted.load(Ordering::Relaxed),
             originals_blocked: self.originals_blocked.load(Ordering::Relaxed),
+            burst_queued: self.burst_queued.load(Ordering::Relaxed),
+            burst_recovered: self.burst_recovered.load(Ordering::Relaxed),
+            burst_expired: self.burst_expired.load(Ordering::Relaxed),
+            burst_cancelled: self.burst_cancelled.load(Ordering::Relaxed),
+            burst_full: self.burst_full.load(Ordering::Relaxed),
+            pressure_buffer: self.pressure_buffer.load(Ordering::Relaxed),
+            pressure_pacing: self.pressure_pacing.load(Ordering::Relaxed),
+            last_pressure_unix_ms: self.last_pressure_unix_ms.load(Ordering::Relaxed),
+            last_pressure_bytes: self.last_pressure_bytes.load(Ordering::Relaxed),
             originals_too_large: self.originals_too_large.load(Ordering::Relaxed),
             protected_originals: self.protected_originals.load(Ordering::Relaxed),
             primary_fragments: self.primary_fragments.load(Ordering::Relaxed),
@@ -122,6 +152,7 @@ impl Datagrams {
             id,
             protected,
             recovery: recovery::Recovery::default(),
+            pending: burst::Queue::default(),
             committed,
             send_open: true,
             recv_open: true,
@@ -146,6 +177,7 @@ impl Drop for Direction {
         if let Some(active) = binding.as_mut() {
             if self.1 {
                 active.send_open = false;
+                active.pending.cancel(&self.0.stats);
                 active.recovery.stop_sending();
             } else {
                 active.recv_open = false;
@@ -359,6 +391,10 @@ impl H3Session {
         {
             return None;
         }
+        self.payload_limit(binding)
+    }
+
+    fn payload_limit(&self, binding: &Binding) -> Option<usize> {
         let max_wire = self.quic.max_datagram_size()?;
         let prefix = self.datagram_header(binding.id).1;
         let capacity = self.datagrams.send_capacity;
@@ -368,29 +404,13 @@ impl H3Session {
         }
         Some(recovery::payload_limit(raw, prefix, max_wire, capacity))
     }
-    pub(crate) fn send_datagram(&self, packet: &[u8]) -> std::result::Result<(), DatagramError> {
-        let stats = &self.datagrams.stats;
-        stats.original_attempts.fetch_add(1, Ordering::Relaxed);
-        let result = self.send_original(packet);
-        let counter = match result {
-            Ok(()) => &stats.originals_admitted,
-            Err(DatagramError::Blocked) => &stats.originals_blocked,
-            Err(DatagramError::TooLarge) => &stats.originals_too_large,
-            Err(DatagramError::Disabled) => return result,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        result
-    }
-
-    fn send_original(&self, packet: &[u8]) -> std::result::Result<(), DatagramError> {
-        let mut binding = self.datagrams.binding.lock().unwrap();
-        let binding = binding.as_mut().ok_or(DatagramError::Disabled)?;
-        if !binding.committed
-            || !binding.send_open
-            || !self.datagrams.settings.settings().enable_datagram()
-        {
-            return Err(DatagramError::Disabled);
-        }
+    // A Blocked result always precedes emission of any fragment. The burst
+    // queue retries only this case, never a possibly partial wire send.
+    fn send_original(
+        &self,
+        binding: &mut Binding,
+        packet: &[u8],
+    ) -> std::result::Result<(), DatagramError> {
         // h3-datagram 0.0.2 Datagram::encode computes the ID then constructs
         // EncodedDatagram with an all-zero stream_id array. Use the approved
         // Quinn fallback so nonzero request IDs are preserved on the wire.
@@ -457,7 +477,9 @@ impl H3Session {
             }
             if size > max_wire {
                 return Err(
-                    if cost.is_some_and(|bytes| bytes <= self.datagrams.send_capacity) {
+                    if let Some(bytes) = cost.filter(|&bytes| bytes <= self.datagrams.send_capacity)
+                    {
+                        self.datagrams.stats.pressure(space < bytes, packet.len());
                         DatagramError::Blocked
                     } else {
                         DatagramError::TooLarge
@@ -480,6 +502,7 @@ impl H3Session {
             size <= space && queued.saturating_add(size) <= budget
         };
         if !admitted {
+            self.datagrams.stats.pressure(space < size, packet.len());
             return Err(DatagramError::Blocked);
         }
         let mut wire = bytes::BytesMut::with_capacity(size);

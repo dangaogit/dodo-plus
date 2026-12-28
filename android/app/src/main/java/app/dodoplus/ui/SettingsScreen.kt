@@ -21,6 +21,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -62,7 +64,7 @@ internal fun SettingsScreen(repo: DodoVpnRepository, submit: Submit, changeLangu
             Text(t("设置", "Settings"), style = type.headlineMedium)
             ActionIcon(Mark.Tune, t("展开手动覆盖", "Show capacity overrides")) {
                 advanced = true
-                scope.launch { list.animateScrollToItem(2) }
+                scope.launch { list.animateScrollToItem(3) }
             }
         }
         HorizontalDivider(color = if (list.canScrollBackward) colors.outlineVariant else Color.Transparent)
@@ -74,6 +76,7 @@ internal fun SettingsScreen(repo: DodoVpnRepository, submit: Submit, changeLangu
                     Transport(repo, active, capacity.tcpChannels, submit)
                 }
             }
+            item { DnsSettings(repo, submit) }
             item {
                 Group(t("安全与常驻", "Security and background access")) {
                     Setting(t("Holding 断线防泄漏保护", "Holding leak protection"),
@@ -165,6 +168,46 @@ private fun Setting(title: String, subtitle: String? = null, technical: Boolean 
             subtitle?.let { Text(it, style = if (technical) mono else type.bodySmall, color = colors.onSurfaceVariant) }
         }
         trailing()
+    }
+}
+
+@Composable
+private fun DnsSettings(repo: DodoVpnRepository, submit: Submit) {
+    val t = LocalLanguage.current
+    val prefs by repo.dnsPreferences.collectAsStateWithLifecycle()
+    val compatibility = t("卓易通兼容模式", "DroiTong compatibility")
+    val fake = t("Fake-IP 加速", "Fake-IP acceleration")
+    val reliable = t("QUIC 可靠 UDP", "Reliable UDP over QUIC")
+    Group(t("DNS 与兼容性", "DNS and compatibility")) {
+        Setting(compatibility, t(
+            "即使未识别出卓易通，也使用真实 IP，并为直连查询添加国内备用 DNS。",
+            "Use real IPs and add fallback DNS servers in China for direct lookups, even if DroiTong is undetected."
+        )) {
+            Switch(prefs.droitongCompat, { enabled -> submit { repo.setDroitongCompat(enabled) } },
+                Modifier.heightIn(min = 48.dp).semantics { contentDescription = compatibility },
+                enabled = BuildConfig.HAS_MOBILE_CORE)
+        }
+        HorizontalDivider()
+        Setting(fake, when {
+            prefs.droitongCompat && prefs.fakeIp -> t("兼容模式已暂停加速。关闭兼容模式后恢复。",
+                "Paused by compatibility mode. Turn it off to resume.")
+            prefs.droitongCompat -> t("兼容模式下仅使用真实 IP。", "Compatibility mode requires real IPs.")
+            else -> t("默认返回真实 IP。开启后，可为确定走隧道的域名分配临时地址。",
+                "Real IPs by default. Enable temporary addresses for domains routed through the tunnel.")
+        }) {
+            Switch(prefs.useFakeIp, { enabled -> submit { repo.setFakeIp(enabled) } },
+                Modifier.heightIn(min = 48.dp).semantics { contentDescription = fake },
+                enabled = BuildConfig.HAS_MOBILE_CORE && !prefs.droitongCompat)
+        }
+        HorizontalDivider()
+        Setting(reliable, t(
+            "下次 QUIC 连接时，用可靠流转发隧道内的 UDP。适合排查丢包，可能增加延迟。",
+            "Use reliable streams for tunneled UDP on the next QUIC connection. Helps diagnose packet loss but may increase latency."
+        )) {
+            Switch(prefs.reliableUdp, { enabled -> submit { repo.setReliableUdp(enabled) } },
+                Modifier.heightIn(min = 48.dp).semantics { contentDescription = reliable },
+                enabled = BuildConfig.HAS_MOBILE_CORE)
+        }
     }
 }
 

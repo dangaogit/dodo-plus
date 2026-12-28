@@ -814,6 +814,40 @@ rules:
     assert_eq!(gemini_entry.outbound, "PROXY");
     assert!(gemini_entry.via_tunnel);
 
+    // The same live H3 session must survive preference changes, a
+    // metadata-only callback and an explicit cache repair.
+    let resolver =
+        || dodo_client::dns_stub::parse_a_answer(&query(&tun, 1, "origin.tunnel.test")).unwrap();
+    let real = Ipv4Addr::new(142, 251, 154, 2);
+    assert_eq!(resolver(), real, "mobile defaults to real DNS");
+    let initial_tuns = host.tunnels.lock().unwrap().len();
+    engine.set_dns_preferences(true, false, false).unwrap();
+    let fake = resolver();
+    assert!(dodo_client::session_slot::is_fake_ip(fake));
+    let mut metadata = network("cell-burst");
+    metadata.metered = true;
+    engine.on_underlying_network_changed(metadata).unwrap();
+    assert_eq!(resolver(), fake);
+    engine.set_dns_preferences(true, true, true).unwrap();
+    assert_eq!(
+        resolver(),
+        real,
+        "manual compatibility overrides synthetic DNS"
+    );
+    engine.repair_dns().unwrap();
+    assert_eq!(resolver(), real);
+    assert_eq!(host.tunnels.lock().unwrap().len(), initial_tuns);
+    let stats = || {
+        serde_json::from_str::<serde_json::Value>(&engine.get_status().datapath_json).unwrap()["path_stats"].clone()
+    };
+    assert_eq!(stats()["dns"]["repairs"], 1);
+    assert_eq!(
+        stats()["h3_datagram_enabled"],
+        true,
+        "preference waits for a new connection"
+    );
+    assert!(stats()["dns"]["synthetic_answers"].as_u64().unwrap() >= 2);
+
     // Connect a dummy client to clean up `origin_thread`, and verify zero transport_closed incidents!
     {
         let mut s = std::net::TcpStream::connect((origin_ip, origin_addr.port())).unwrap();
@@ -837,6 +871,11 @@ rules:
     );
     assert_eq!(engine.get_status().phase, MobileConnPhase::Connected);
 
+    assert!(diag.contains("manual_droitong_compat") && diag.contains("socket_protect_attempts"));
+    engine.disconnect().unwrap();
+    let reopened = engine.connect().unwrap();
+    assert_eq!(reopened.active_protocol.as_deref(), Some("h3"));
+    assert_eq!(stats()["h3_datagram_enabled"], false);
     engine.shutdown();
     drop(tunnel_dns_thread);
 }

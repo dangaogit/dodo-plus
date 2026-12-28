@@ -95,6 +95,12 @@ impl DeliveryHandle {
         self.state.write().expect("delivery state").server_peer = peer;
     }
 
+    /// Forget routing hints without destroying established relay owners.
+    pub(crate) fn reset_decisions(&self) {
+        *self.ident.lock().expect("dns ident") = DnsIdent::new();
+        self.flows.lock().expect("delivery flows").clear();
+    }
+
     pub fn remember(&self, name: &str, ips: &[Ipv4Addr]) {
         self.ident.lock().expect("dns ident").remember(name, ips);
     }

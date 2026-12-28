@@ -279,7 +279,8 @@ private fun AppList(repo: DodoVpnRepository, list: LazyListState) {
     Column(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.weight(1f), state = list, contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = tight) {
             item {
-                Caption(t("卓易通下仅对同容器内的 Android 应用生效。", "On DroiTong, only Android apps in this container are affected."))
+                Caption(t("卓易通下仅可选择同容器内的 Android 应用。鸿蒙原生应用的网络出口请在应用内核实。",
+                    "On DroiTong, you can select Android apps in this container. Check the network exit inside each native HarmonyOS app."))
             }
             item {
                 Segments(listOf(t("全部应用", "All apps"), t("绕过选中应用", "Bypass selected"),

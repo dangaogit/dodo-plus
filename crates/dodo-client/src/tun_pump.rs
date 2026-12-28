@@ -361,6 +361,8 @@ pub(crate) fn start_capture(
         direct_tx.clone(),
         direct_socket_budget(opts.health.limits.direct_sockets),
     );
+    let tcp = tcp.map(|r| r.with_path_counters(opts.health.tcp.clone()));
+    let udp = udp.map(|r| r.with_counters(opts.health.direct_udp.clone()));
     let (stopped_tx, stopped) = tokio::sync::watch::channel(false);
     let slot = crate::session_slot::SessionSlot::default();
     let local = (*opts.health.limits)
@@ -373,6 +375,7 @@ pub(crate) fn start_capture(
             TcpEgress::Tunnel(Arc::new(slot.clone())),
             dodo_core::capacity::MAX_PROXY_FLOWS as usize,
         )
+        .with_path_counters(opts.health.tcp.clone())
         .with_flow_budget(shared_tcp_budget.clone()),
     );
     let pending_tcp = Arc::new(
@@ -386,6 +389,7 @@ pub(crate) fn start_capture(
             })),
             dodo_core::capacity::MAX_PROXY_FLOWS as usize,
         )
+        .with_path_counters(opts.health.tcp.clone())
         .with_flow_budget(shared_tcp_budget),
     );
     let sni_peek = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -758,6 +762,16 @@ async fn tun_dispatch_slot(
             let n = packet.len();
             let session = slot.snapshot();
             let synthetic = dodo_core::classify::ipv4_l3_dest(packet).is_some_and(is_fake_ip);
+            // Snapshot the DNS generation before routing so an invalidation
+            // between classification and queue admission cannot revive a packet.
+            let generation = if synthetic {
+                session
+                    .as_ref()
+                    .and_then(|s| s.fake_udp.as_ref())
+                    .map_or(0, |m| m.generation())
+            } else {
+                0
+            };
             if !synthetic && let Some((relay, _)) = &pending {
                 if let Ok(p) = dodo_core::view_tcp_v4(packet) {
                     if relay.contains(&dodo_core::tcp_relay::FlowKey {
@@ -869,33 +883,7 @@ async fn tun_dispatch_slot(
                         }
                         continue;
                     }
-                    if !translate_outbound(packet, synthetic, session.fake_udp.as_deref()) {
-                        continue;
-                    }
-                    if session.udp_datagram && matches!(packet.get(9), Some(1 | 17)) {
-                        let conn = session.conn.as_ref().expect("datagram connection");
-                        match conn.send_datagram_ref(packet) {
-                            Ok(()) => {
-                                health.udp_datagram_tx.fetch_add(1, Ordering::Relaxed);
-                                session
-                                    .traffic
-                                    .up
-                                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
-                                continue;
-                            }
-                            Err(dodo_transport::DatagramError::Blocked) => {
-                                health.udp_datagram_drops.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            Err(dodo_transport::DatagramError::TooLarge) => {
-                                health
-                                    .udp_datagram_too_large
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(dodo_transport::DatagramError::Disabled) => {}
-                        }
-                    }
-                    session.packet_sender(packet).try_send(packet);
+                    forward_datagram(session, &health, packet, synthetic, generation);
                 }
                 L3Action::DirectIcmp => {
                     if let Some(reply) = delivery::direct_icmp_reply(packet) {
@@ -1061,6 +1049,67 @@ fn translate_outbound(packet: &mut [u8], synthetic: bool, map: Option<&FakeUdpMa
         rewrite_datagram(packet, wire, false);
     }
     true
+}
+
+fn forward_datagram(
+    session: &Arc<crate::session_slot::ActiveSession>,
+    health: &HealthCounters,
+    packet: &mut [u8],
+    synthetic: bool,
+    generation: u64,
+) {
+    if translate_outbound(packet, synthetic, session.fake_udp.as_deref()) {
+        send_tunnel_packet(session, health, packet);
+    } else if synthetic {
+        let accepted = session.fake_udp.as_ref().is_some_and(|map| {
+            datagram_flow(packet, false)
+                .is_some_and(|flow| map.defer(session, health, flow, packet, generation))
+        });
+        if !accepted {
+            health.fake_udp_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn send_resolved(
+    session: &crate::session_slot::ActiveSession,
+    health: &HealthCounters,
+    packet: &mut [u8],
+    wire: DatagramFlow,
+) -> bool {
+    rewrite_datagram(packet, wire, false);
+    send_tunnel_packet(session, health, packet)
+}
+
+fn send_tunnel_packet(
+    session: &crate::session_slot::ActiveSession,
+    health: &HealthCounters,
+    packet: &[u8],
+) -> bool {
+    if session.udp_datagram && matches!(packet.get(9), Some(1 | 17)) {
+        let conn = session.conn.as_ref().expect("datagram connection");
+        match conn.send_ip_datagram(packet) {
+            Ok(()) => {
+                health.udp_datagram_tx.fetch_add(1, Ordering::Relaxed);
+                session
+                    .traffic
+                    .up
+                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                return true;
+            }
+            Err(dodo_transport::DatagramError::Blocked) => {
+                health.udp_datagram_drops.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            Err(dodo_transport::DatagramError::TooLarge) => {
+                health
+                    .udp_datagram_too_large
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(dodo_transport::DatagramError::Disabled) => {}
+        }
+    }
+    session.packet_sender(packet).try_send(packet) == packet_queue::SendOutcome::Queued
 }
 
 fn translate_inbound(packet: bytes::Bytes, map: Option<&FakeUdpMap>) -> bytes::Bytes {
@@ -1541,7 +1590,7 @@ mod proxy_tests {
             let server_task = tokio::spawn(async move {
                 let (mut send, mut recv) = accepted;
                 let mut buffered = bytes::BytesMut::new();
-                for _ in 0..3 {
+                for _ in 0..4 {
                     let (packet, datagram) = tokio::select! {
                         p = server.recv_datagram() => (p.unwrap(), true),
                         p = tunnel::read_one_frame_framed(&mut recv, &mut buffered, true) => (p.unwrap().1, false),
@@ -1565,11 +1614,11 @@ mod proxy_tests {
             let zone = Arc::new(dodo_dns_stub::Zone::with_fake_ip_base("198.18.0.0".parse().unwrap()));
             let fake = zone.lookup_a("a.example").unwrap();
             let map = Arc::new(FakeUdpMap::default());
-            map.insert(fake, Ipv4Addr::new(203,0,113,55));
+
             let (pump, _session) = spawn_capture(raw_tun.into(), streams, PumpOpts {
                 tun_framing: Default::default(), socket_protector: None, virtual_dns: None,
                 traffic: Default::default(), health: health.clone(), delivery, ifindex: None,
-                quic: Some(client), tcp_connect: true, connect_host: true, fake_zone: Some(zone), fake_udp: Some(map), sni_peek: false,
+                quic: Some(client), tcp_connect: true, connect_host: true, fake_zone: Some(zone), fake_udp: Some(map.clone()), sni_peek: false,
             }).unwrap();
             for (size, fragmented) in [(32, false), (1800, false), (1800, true)] {
                 let packet = dodo_core::build_udp_v4(&dodo_core::UdpV4Packet {
@@ -1589,6 +1638,21 @@ mod proxy_tests {
                         send_tun(&peer, &fragment).await;
                     }
                 } else { send_tun(&peer, &packet).await; }
+                if size == 32 {
+                    while health.fake_udp_queued.load(Ordering::Relaxed)==0 { tokio::task::yield_now().await; }
+                    // An unrelated flow must still pass immediately, even
+                    // though the first datagram is waiting for an answer.
+                    let real=Ipv4Addr::new(203,0,113,55);
+                    let unrelated=dodo_core::build_udp_v4(&dodo_core::UdpV4Packet{
+                        src:"10.8.0.2".parse().unwrap(),dst:real,src_port:40004,dst_port:5202,payload:vec![5;32],
+                    }).unwrap();
+                    send_tun(&peer,&unrelated).await;
+                    let mut bytes=[0;256];
+                    let len=peer.recv(&mut bytes).await.unwrap();
+                    let p=dodo_core::parse_udp_v4(&bytes[4..len]).unwrap();
+                    assert_eq!((p.src,p.dst_port),(real,40004));
+                    map.insert(fake, real);
+                }
                 let mut reply = [0; 8192];
                 let n = peer.recv(&mut reply).await.unwrap();
                 let response = dodo_core::parse_udp_v4(&reply[4..n]).unwrap();
@@ -1607,8 +1671,8 @@ mod proxy_tests {
             let status = health.snapshot(true);
             assert_eq!(status.frag_reassembled, 1);
             assert_eq!(status.frag_dropped, 0);
-            assert_eq!(status.udp_datagram_tx, 1);
-            assert_eq!(status.udp_datagram_rx, 1);
+            assert_eq!(status.udp_datagram_tx, 2);
+            assert_eq!(status.udp_datagram_rx, 2);
             assert_eq!(status.udp_datagram_too_large, 2);
             assert_eq!(status.udp_datagram_drops, 0);
             pump.abort();

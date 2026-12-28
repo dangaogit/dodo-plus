@@ -2,7 +2,8 @@
 use dodo_core::lru::LruMap;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -13,6 +14,11 @@ use crate::packet_queue::PacketSender;
 const MAX_FAKE_UDP_ENTRIES: usize = 4096;
 const FAKE_DNS_TTL: Duration = Duration::from_secs(60);
 const FLOW_IDLE: Duration = Duration::from_secs(120);
+pub(crate) const MAX_FAKE_LOOKUPS: usize = 32;
+const WAIT_PACKETS: usize = 64;
+const WAIT_PER_IP: usize = 8;
+const WAIT_BYTES: usize = 128 * 1024;
+const WAIT_LIMIT: Duration = Duration::from_secs(2);
 
 pub fn is_fake_ip(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
@@ -35,9 +41,34 @@ pub(crate) struct DatagramFlow {
 #[derive(Default)]
 pub struct FakeUdpMap {
     inner: Mutex<FakeUdpInner>,
+    resolver: OnceLock<Weak<tokio::sync::Mutex<crate::control_server::AppState>>>,
+    next_id: AtomicU64,
+    generation: AtomicU64,
+}
+
+struct PendingDatagrams {
+    id: u64,
+    owner: Weak<ActiveSession>,
+    name: String,
+    deadline: tokio::time::Instant,
+    timer: tokio::task::AbortHandle,
+    health: crate::health::HealthCounters,
+    packets: Vec<(DatagramFlow, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl Drop for PendingDatagrams {
+    fn drop(&mut self) {
+        self.timer.abort();
+        self.health
+            .fake_udp_drops
+            .fetch_add(self.packets.len() as u64, Ordering::Relaxed);
+    }
 }
 
 struct FakeUdpInner {
+    enabled: bool,
+    waiting: HashMap<Ipv4Addr, PendingDatagrams>,
     answers: LruMap<Ipv4Addr, (Ipv4Addr, Instant)>,
     outgoing: LruMap<DatagramFlow, (DatagramFlow, Instant)>,
     incoming: HashMap<DatagramFlow, DatagramFlow>,
@@ -48,6 +79,8 @@ struct FakeUdpInner {
 impl Default for FakeUdpInner {
     fn default() -> Self {
         Self {
+            enabled: true,
+            waiting: HashMap::new(),
             answers: LruMap::new(MAX_FAKE_UDP_ENTRIES),
             outgoing: LruMap::new(MAX_FAKE_UDP_ENTRIES),
             incoming: HashMap::new(),
@@ -73,16 +106,97 @@ impl FakeUdpInner {
         self.outgoing.remove(&flow);
         None
     }
+
+    /// Track numeric destinations too. A single UDP socket can contact
+    /// multiple names and the numeric address of the same CDN endpoint.
+    fn outbound(&mut self, flow: DatagramFlow) -> Option<DatagramFlow> {
+        if let Some(wire) = self.active(flow) {
+            return Some(wire);
+        }
+        // In real-DNS mode avoid imposing the NAT table's flow ceiling on
+        // ordinary numeric destinations. Preserve existing mappings until idle.
+        if !self.enabled {
+            if is_fake_ip(flow.remote) {
+                return None;
+            }
+            if !self.incoming.contains_key(&flow) {
+                return Some(flow);
+            }
+        }
+        let mut wire = flow;
+        if is_fake_ip(flow.remote) {
+            wire.remote = self.answer(flow.remote)?;
+        }
+        // Never let a new mapping steal an active reply tuple. Bound scans
+        // under pressure if every slot is in use.
+        if self.outgoing.len() == MAX_FAKE_UDP_ENTRIES {
+            let now = Instant::now();
+            if self.full_until.is_some_and(|deadline| deadline > now) {
+                return None;
+            }
+            let Some((_, (expired, _))) = self
+                .outgoing
+                .pop_where(|_, (_, seen)| now.duration_since(*seen) >= FLOW_IDLE)
+            else {
+                self.full_until = Some(now + Duration::from_secs(1));
+                return None;
+            };
+            self.incoming.remove(&expired);
+        }
+        // Preserve the source port except when the wire tuple would alias
+        // another flow. The ephemeral range is larger than the whole table.
+        while self.incoming.contains_key(&wire) {
+            wire.local_port = self.next_port;
+            self.next_port = self.next_port.checked_add(1).unwrap_or(49152);
+        }
+        self.outgoing.insert(flow, (wire, Instant::now()));
+        self.incoming.insert(wire, flow);
+        Some(wire)
+    }
 }
 
 impl FakeUdpMap {
+    pub(crate) fn bind(&self, state: &Arc<tokio::sync::Mutex<crate::control_server::AppState>>) {
+        self.resolver.get_or_init(|| Arc::downgrade(state));
+    }
+
     pub fn insert(&self, fake: Ipv4Addr, real: Ipv4Addr) {
-        if is_fake_ip(fake) && !is_fake_ip(real) {
-            self.inner
-                .lock()
-                .unwrap()
-                .answers
-                .insert(fake, (real, Instant::now()));
+        let mut m = self.inner.lock().unwrap();
+        if !m.enabled || !is_fake_ip(fake) || is_fake_ip(real) {
+            return;
+        }
+        m.answers.insert(fake, (real, Instant::now()));
+        let Some(mut batch) = m.waiting.remove(&fake) else {
+            return;
+        };
+        let Some(session) = batch.owner.upgrade() else {
+            return;
+        };
+        if *session.cancelled.borrow()
+            || tokio::time::Instant::now() >= batch.deadline
+            || session
+                .fake_zone
+                .as_ref()
+                .and_then(|z| z.reverse_lookup_fake_ip(fake))
+                .as_deref()
+                != Some(&batch.name)
+        {
+            return;
+        }
+        // Publish the answer and enqueue the first flight in one critical
+        // section. All operations are nonblocking and limited to WAIT_PER_IP.
+        for (flow, mut packet) in batch.packets.drain(..) {
+            let sent = m.outbound(flow).is_some_and(|wire| {
+                crate::tun_pump::send_resolved(&session, &batch.health, &mut packet, wire)
+            });
+            if sent {
+                batch
+                    .health
+                    .fake_udp_released
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                batch.health.fake_udp_drops.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -90,42 +204,8 @@ impl FakeUdpMap {
         self.inner.lock().unwrap().answer(fake)
     }
 
-    /// Track numeric destinations too. A single UDP socket can contact
-    /// multiple names and the numeric address of the same CDN endpoint.
     pub(crate) fn outbound(&self, flow: DatagramFlow) -> Option<DatagramFlow> {
-        let mut m = self.inner.lock().unwrap();
-        if let Some(wire) = m.active(flow) {
-            return Some(wire);
-        }
-        let mut wire = flow;
-        if is_fake_ip(flow.remote) {
-            wire.remote = m.answer(flow.remote)?;
-        }
-        // Never let a new mapping steal an active reply tuple. Bound scans
-        // under pressure if every slot is in use.
-        if m.outgoing.len() == MAX_FAKE_UDP_ENTRIES {
-            let now = Instant::now();
-            if m.full_until.is_some_and(|deadline| deadline > now) {
-                return None;
-            }
-            let Some((_, (expired, _))) = m
-                .outgoing
-                .pop_where(|_, (_, seen)| now.duration_since(*seen) >= FLOW_IDLE)
-            else {
-                m.full_until = Some(now + Duration::from_secs(1));
-                return None;
-            };
-            m.incoming.remove(&expired);
-        }
-        // Preserve the source port except when the wire tuple would alias
-        // another flow. The ephemeral range is larger than the whole table.
-        while m.incoming.contains_key(&wire) {
-            wire.local_port = m.next_port;
-            m.next_port = m.next_port.checked_add(1).unwrap_or(49152);
-        }
-        m.outgoing.insert(flow, (wire, Instant::now()));
-        m.incoming.insert(wire, flow);
-        Some(wire)
+        self.inner.lock().unwrap().outbound(flow)
     }
 
     pub(crate) fn inbound(&self, wire: DatagramFlow) -> Option<DatagramFlow> {
@@ -135,8 +215,143 @@ impl FakeUdpMap {
         Some(flow)
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     pub fn clear(&self) {
-        *self.inner.lock().unwrap() = FakeUdpInner::default();
+        let mut m = self.inner.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::Release);
+        *m = FakeUdpInner {
+            enabled: m.enabled,
+            ..Default::default()
+        };
+    }
+
+    pub fn invalidate_answers(&self) {
+        let mut m = self.inner.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::Release);
+        m.answers.clear();
+        m.waiting.clear();
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut m = self.inner.lock().unwrap();
+        if m.enabled != enabled {
+            self.generation.fetch_add(1, Ordering::Release);
+            m.enabled = enabled;
+            m.answers.clear();
+            m.waiting.clear();
+        }
+    }
+
+    /// One deadline and one coalesced DNS request per synthetic address.
+    /// Unknown addresses and full tables fail locally; there is no fallback
+    /// to a physical socket. Neither the resolver nor a queued packet pins
+    /// the original session after teardown.
+    pub(crate) fn defer(
+        self: &Arc<Self>,
+        session: &Arc<ActiveSession>,
+        health: &crate::health::HealthCounters,
+        flow: DatagramFlow,
+        packet: &mut [u8],
+        generation: u64,
+    ) -> bool {
+        let mut m = self.inner.lock().unwrap();
+        if self.generation() != generation
+            || !m.enabled
+            || *session.cancelled.borrow()
+            || flow.protocol != 17
+            || !is_fake_ip(flow.remote)
+        {
+            return false;
+        }
+        let fake = flow.remote;
+        // DNS can complete between the fast-path miss and acquiring this lock.
+        if m.answer(fake).is_some() {
+            return m
+                .outbound(flow)
+                .is_some_and(|wire| crate::tun_pump::send_resolved(session, health, packet, wire));
+        }
+        let mut packets = 0;
+        let mut bytes = 0;
+        for batch in m.waiting.values() {
+            packets += batch.packets.len();
+            bytes += batch.bytes;
+        }
+        if packets >= WAIT_PACKETS || bytes + packet.len() > WAIT_BYTES {
+            return false;
+        }
+        if !m.waiting.contains_key(&fake) {
+            if m.waiting.len() >= MAX_FAKE_LOOKUPS {
+                return false;
+            }
+            let Some(name) = session
+                .fake_zone
+                .as_ref()
+                .and_then(|z| z.reverse_lookup_fake_ip(fake))
+            else {
+                return false;
+            };
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let weak = Arc::downgrade(self);
+            let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+            let state = self.resolver.get().cloned();
+            let mut cancelled = session.cancelled.subscribe();
+            let timer = tokio::spawn(async move {
+                let wait = async {
+                    if let Some(state) = state.and_then(|s| s.upgrade()) {
+                        if !crate::control_server::refresh_fake_udp(&state, fake, id).await {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    _ = wait => {}
+                }
+                if let Some(map) = weak.upgrade() {
+                    let mut m = map.inner.lock().unwrap();
+                    if m.waiting.get(&fake).is_some_and(|b| b.id == id) {
+                        m.waiting.remove(&fake);
+                    }
+                }
+            })
+            .abort_handle();
+            m.waiting.insert(
+                fake,
+                PendingDatagrams {
+                    id,
+                    owner: Arc::downgrade(session),
+                    name,
+                    deadline,
+                    timer,
+                    health: health.clone(),
+                    packets: Vec::new(),
+                    bytes: 0,
+                },
+            );
+        }
+        let batch = m.waiting.get_mut(&fake).unwrap();
+        if batch.packets.len() >= WAIT_PER_IP
+            || batch.owner.as_ptr() != Arc::as_ptr(session)
+            || tokio::time::Instant::now() >= batch.deadline
+        {
+            return false;
+        }
+        batch.bytes += packet.len();
+        batch.packets.push((flow, packet.to_vec()));
+        health.fake_udp_queued.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    pub(crate) fn pending_name(&self, fake: Ipv4Addr, id: u64) -> Option<String> {
+        let m = self.inner.lock().unwrap();
+        let batch = m.waiting.get(&fake)?;
+        (batch.id == id && tokio::time::Instant::now() < batch.deadline).then(|| batch.name.clone())
     }
 }
 
@@ -434,6 +649,148 @@ mod tests {
             .is_none()
         );
         assert_eq!(map.inbound(wire), Some(first));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_datagrams_expire_without_replay_or_eviction() {
+        let zone = Arc::new(dodo_dns_stub::Zone::with_fake_ip_base(
+            "198.18.0.0".parse().unwrap(),
+        ));
+        let map = Arc::new(FakeUdpMap::default());
+        let health = crate::health::HealthCounters::default();
+        let (tx, mut rx) =
+            crate::packet_queue::channel(8, Arc::new(tokio::sync::Semaphore::new(16384)), "test");
+        let session = Arc::new(
+            ActiveSession::new(tx, None, None, None, None)
+                .with_fake_udp(Some(map.clone()))
+                .with_fake_zone(Some(zone.clone())),
+        );
+        let flow = DatagramFlow {
+            local: "10.8.0.2".parse().unwrap(),
+            remote: zone.lookup_a("pending.test").unwrap(),
+            local_port: 40100,
+            remote_port: 443,
+            protocol: 17,
+        };
+        let real = "203.0.113.55".parse().unwrap();
+        let mut pkt = dodo_core::build_udp_v4(&dodo_core::UdpV4Packet {
+            src: flow.local,
+            dst: flow.remote,
+            src_port: flow.local_port,
+            dst_port: 443,
+            payload: vec![1],
+        })
+        .unwrap();
+        for _ in 0..WAIT_PER_IP {
+            assert!(map.defer(&session, &health, flow, &mut pkt, map.generation()));
+        }
+        assert!(!map.defer(&session, &health, flow, &mut pkt, map.generation()));
+        assert_eq!(map.inner.lock().unwrap().waiting.len(), 1);
+        tokio::time::advance(WAIT_LIMIT + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        map.insert(flow.remote, real);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            health.fake_udp_drops.load(Ordering::Relaxed),
+            WAIT_PER_IP as u64
+        );
+
+        map.invalidate_answers();
+        assert!(map.defer(&session, &health, flow, &mut pkt, map.generation()));
+        map.invalidate_answers();
+        map.insert(flow.remote, real);
+        assert!(rx.try_recv().is_err());
+
+        let previous = map.generation();
+        map.clear();
+        assert!(!map.defer(&session, &health, flow, &mut pkt, previous));
+        assert!(map.defer(&session, &health, flow, &mut pkt, map.generation()));
+        session.stop();
+        map.insert(flow.remote, real);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            health.fake_udp_drops.load(Ordering::Relaxed),
+            WAIT_PER_IP as u64 + 2
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_lookup_memory_packet_and_address_limits_are_independent() {
+        let zone = Arc::new(dodo_dns_stub::Zone::with_fake_ip_base(
+            "198.18.0.0".parse().unwrap(),
+        ));
+        let map = Arc::new(FakeUdpMap::default());
+        let health = crate::health::HealthCounters::default();
+        let (tx, _rx) =
+            crate::packet_queue::channel(1, Arc::new(tokio::sync::Semaphore::new(4096)), "test");
+        let session = Arc::new(
+            ActiveSession::new(tx, None, None, None, None).with_fake_zone(Some(zone.clone())),
+        );
+        let enqueue = |key, length| {
+            let flow = DatagramFlow {
+                local: "10.8.0.2".parse().unwrap(),
+                remote: zone.lookup_a(&format!("q{key}.example")).unwrap(),
+                local_port: 31000,
+                remote_port: 443,
+                protocol: 17,
+            };
+            let mut pkt = dodo_core::build_udp_v4(&dodo_core::UdpV4Packet {
+                src: flow.local,
+                dst: flow.remote,
+                src_port: flow.local_port,
+                dst_port: 443,
+                payload: vec![1; length - 28],
+            })
+            .unwrap();
+            map.defer(&session, &health, flow, &mut pkt, map.generation())
+        };
+        for i in 0..MAX_FAKE_LOOKUPS {
+            assert!(enqueue(i, 32));
+        }
+        assert!(!enqueue(MAX_FAKE_LOOKUPS, 32));
+        map.clear();
+        for i in 0..WAIT_PACKETS {
+            assert!(enqueue(i / WAIT_PER_IP, 32));
+        }
+        assert!(!enqueue(WAIT_PACKETS, 32));
+        map.clear();
+        for i in 0..4 {
+            assert!(enqueue(i, WAIT_BYTES / 4));
+        }
+        assert!(!enqueue(4, 32));
+        map.clear();
+        assert_eq!(
+            health.fake_udp_drops.load(Ordering::Relaxed) as usize,
+            MAX_FAKE_LOOKUPS + WAIT_PACKETS + 4
+        );
+    }
+
+    #[test]
+    fn real_dns_avoids_tracking_unrelated_numeric_flows() {
+        let map = FakeUdpMap::default();
+        let flow = DatagramFlow {
+            local: "10.8.0.2".parse().unwrap(),
+            remote: "198.18.0.2".parse().unwrap(),
+            local_port: 10001,
+            remote_port: 443,
+            protocol: 17,
+        };
+        let real = "203.0.113.55".parse().unwrap();
+        map.insert(flow.remote, real);
+        let wire = map.outbound(flow).unwrap();
+        map.set_enabled(false);
+        let numeric = map.outbound(wire).unwrap();
+        assert_ne!(numeric.local_port, wire.local_port);
+        for local_port in 20000..30000 {
+            let unrelated = DatagramFlow { local_port, ..wire };
+            assert_eq!(map.outbound(unrelated), Some(unrelated));
+        }
+        assert_eq!(map.inner.lock().unwrap().outgoing.len(), 2);
+        assert_eq!(map.inbound(wire), Some(flow));
+        assert_eq!(map.inbound(numeric), Some(wire));
+        map.clear();
+        assert_eq!(map.outbound(wire), Some(wire));
+        assert!(map.inner.lock().unwrap().outgoing.is_empty());
     }
 
     #[test]

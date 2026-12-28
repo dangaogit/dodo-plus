@@ -65,6 +65,10 @@ class PreviewFakeMobileCoreClient(
     override fun resolveDns(host: String): MobileProbeResult = unavailable()
     override fun getDnsLog() = MobileDnsLogSnapshot(emptyList(), 0u, 80u, 100u)
     override fun clearDnsLog() = Unit
+    override fun setDnsPreferences(fakeIp: Boolean, droitongCompat: Boolean, reliableUdp: Boolean) = Unit
+    override fun repairDns() {
+        if (!simulate) unavailable()
+    }
     override fun pinDomain(suffix: String, outbound: String): MobileDnsLogSnapshot = unavailable()
     override fun getRules() = rules.lineSequence().map { it.trim() }.filter { it.startsWith("- ") }
         .map { it.drop(2).split(",") }.filter { it.size >= 2 }

@@ -48,11 +48,20 @@ impl ReaderProgress {
     }
 }
 
-fn h3_datagram_sample(stats: dodo_transport::H3DatagramStats) -> serde_json::Value {
+pub(crate) fn h3_datagram_sample(stats: dodo_transport::H3DatagramStats) -> serde_json::Value {
     serde_json::json!({
         "original_attempts": stats.original_attempts,
         "originals_admitted": stats.originals_admitted,
         "originals_blocked": stats.originals_blocked,
+        "burst_queued": stats.burst_queued,
+        "burst_recovered": stats.burst_recovered,
+        "burst_expired": stats.burst_expired,
+        "burst_cancelled": stats.burst_cancelled,
+        "burst_full": stats.burst_full,
+        "pressure_buffer": stats.pressure_buffer,
+        "pressure_pacing": stats.pressure_pacing,
+        "last_pressure_unix_ms": stats.last_pressure_unix_ms,
+        "last_pressure_bytes": stats.last_pressure_bytes,
         "originals_too_large": stats.originals_too_large,
         "protected_originals": stats.protected_originals,
         "primary_fragments": stats.primary_fragments,

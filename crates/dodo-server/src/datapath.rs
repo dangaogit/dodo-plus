@@ -438,7 +438,10 @@ async fn ip_tunnel(
                 });
             if via_datagram {
                 if let Some(conn) = &writer_datagrams {
-                    match conn.send_datagram_ref(&reply_ip) {
+                    // A short burst stays on the same unreliable association.
+                    // Never duplicate an accepted reply on the reliable stream
+                    // or block unrelated DNS/control traffic behind UDP.
+                    match conn.send_ip_datagram(&reply_ip) {
                         Ok(()) | Err(dodo_transport::DatagramError::Blocked) => continue,
                         Err(
                             dodo_transport::DatagramError::TooLarge
