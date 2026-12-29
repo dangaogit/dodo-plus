@@ -324,6 +324,7 @@ impl EmbeddedClient {
             return Ok(());
         };
         let spec = spec.clone();
+        record_tun_state(&st, "before_tun_rebuild");
         let released = replace_tun(&self.state, &mut st, spec, None)?;
         drop(st);
         // Pending reads/writes may still own the old descriptor until woken.
@@ -408,6 +409,24 @@ fn opts(st: &AppState, dns: VirtualDns) -> tun_pump::PumpOpts {
             .is_none_or(|p| p.delivery.sni_peek),
     }
 }
+// Closing a session can wake pending readers with errors. Keep a sample
+// before that happens, even if the report is exported after disconnect.
+pub(super) fn record_tun_state(st: &AppState, kind: &str) {
+    if st.platform.is_none() || st.pump_session.is_none() {
+        return;
+    }
+    let network = crate::network_evidence::platform_network_snapshot();
+    crate::flight_recorder::record(
+        kind,
+        serde_json::json!({
+            "session_gen": st.session_gen,
+            "connected": st.connected,
+            "path_stats": st.health.snapshot(st.connected).path_stats,
+            "vpn_observation": network.pointer("/applied_vpn_summary_json/observation"),
+        }),
+    );
+}
+
 fn stop_reader(st: &mut AppState) {
     if let Some(s) = st.pump_session.take() {
         s.slot.clear();

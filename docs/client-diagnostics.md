@@ -41,6 +41,19 @@ ICMP observer 由现有授权 helper 启动固定 tcpdump 命令，snaplen 160�
 - `h3_datagram` 中的 `burst_queued` 表示暂时排队，`burst_recovered` 表示重试后成功提交，`burst_expired` 和 `burst_full` 分别表示过期和队列已满。发送端的这些计数无法证明对端已收到报文。
 - 导出包含至多 100 条 DNS 命中记录。系统或应用复用缓存时，访问可能没有新的 DNS 记录。
 
+### 排查微信和浏览器同时打不开网页
+
+1. 在保持连接的情况下，记录时间，在两个应用中各重试同一页面。相隔约 5 秒重复一次，随后在「诊断」导出报告。先保留现场，再尝试恢复。
+2. 在「诊断 → 网络工具箱」选择「重建 VPN 接口」，等待操作完成后重试并再次导出。此操作会让 Android 重新建立当前 VPN 接口，沿用现有协议和分应用规则，可能短暂影响已有连接。
+3. 对照相同时间段的 `path_stats.tun_packets` 和 `path_stats.tun_ingress`。前者是 TUN 读入总包数，后者在虚拟 DNS 拦截和分流前统计。IPv4 的 `web_tcp_syn` 包含发往 80 和 443 的初始 SYN 及其重传，`udp_443` 是发往 443 的 UDP 包数。`virtual_dns_udp` 和 `virtual_dns_tcp_syn` 记录发往虚拟 DNS 的 UDP 包和 TCP 建连请求。`ipv6_packets` 统计收到的 IPv6 包。连接复用可能不新增 SYN，后台应用也会贡献计数，不能仅凭这些计数识别应用。
+4. `platform_network.validated` 仅表示底层网络状态。`applied_vpn_summary_json.observation` 记录 Android 向 Dodo 进程报告的 VPN 地址、DNS、默认路由和验证状态，以及绑定底层网络的调用结果。容器限制可能导致信息不可见。此处无法确认宿主系统中其他应用的实际路径。
+
+断开后导出时，优先查看 `before_tun_teardown`。该事件记录关闭转发前的计数，避免把关闭过程中出现的读错误当作访问失败。`before_tun_rebuild` 对应请求重建接口前的状态。导出空间不足时，优先保留最近一次会话的首尾样本、错误与连接变化。
+
+### 比较冷启动和同进程重连
+
+在同一网络和规则下，分别测试退出进程后的首次连接和保留进程的再次连接。先用鸿蒙原生浏览器打开网页，记录测试时间，再导出报告。对照相邻的 `connect_attempt_begin`、`initial_cloud_routes` 和 `mobile_tun_established`。云规则状态 `ready` 表示建接口前已收到快照，`pending` 表示等待超过 1.5 秒并转入后台接收，`unavailable` 表示读取出错。没有启用或协商云规则时不等待。每个 `mobile_tun_established` 对应一次成功取得接口描述符，`exclude_count` 是提交给平台的排除路由数量。延迟到达的规则、真实路由变化、手动重建都可能导致再次建接口。
+
 ## 持久化和故障窗口
 
 目录：`~/.config/dodo-plus/diagnostics/`；支持现有 `DODO_STATE_DIR`。目录权限 0700，文件 0600。

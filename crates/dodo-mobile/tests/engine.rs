@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Android runs one engine per process. The platform DNS and network-evidence
+// slots are process-wide, so another fixture's shutdown would clear both.
+static MOBILE_ENGINE: Mutex<()> = Mutex::new(());
+
 fn workspace() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -75,6 +79,9 @@ impl Drop for Server {
     }
 }
 fn server(dir: &Path, udp: &str, tcp: &str) -> Server {
+    server_with_profile(dir, udp, tcp, None)
+}
+fn server_with_profile(dir: &Path, udp: &str, tcp: &str, profile: Option<&Path>) -> Server {
     let build = Command::new(env!("CARGO"))
         .current_dir(workspace())
         .args([
@@ -104,8 +111,12 @@ fn server(dir: &Path, udp: &str, tcp: &str) -> Server {
         })
         .unwrap();
     let sock = dir.join("admin");
+    let mut command = Command::new(exe);
+    if let Some(profile) = profile {
+        command.arg("--profile").arg(profile);
+    }
     let mut child = Server(
-        Command::new(exe)
+        command
             .args([
                 "--listen",
                 udp,
@@ -213,6 +224,7 @@ fn query(tun: &UnixDatagram, kind: u8, name: &str) -> Vec<u8> {
 
 #[test]
 fn mobile_cloud_rules_contract() {
+    let _engine_guard = MOBILE_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch();
     let host = Arc::new(Host::default());
     let engine = MobileEngine::new(
@@ -258,7 +270,178 @@ fn mobile_cloud_rules_contract() {
 }
 
 #[test]
+fn mobile_cloud_cidrs_establish_one_tun_on_cold_and_warm_connect() {
+    let _engine_guard = MOBILE_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    // Fresh engine and server per protocol, including an empty cloud cache.
+    check_mobile_cloud_cidrs("quic", "h3");
+    check_mobile_cloud_cidrs("tls_tcp", "h2");
+}
+
+fn check_mobile_cloud_cidrs(mode: &str, protocol: &str) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let dir = scratch();
+    let addr = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let cloud = dir.path().join("cloud.yaml");
+    let profile = dir.path().join("server.yaml");
+    let token = dir.path().file_name().unwrap().to_str().unwrap();
+    std::fs::write(
+        &profile,
+        format!("listen: {addr}\nalpn: h3\nauth: {{require_session: true, tokens: ['{token}']}}\ncloud_rules_file: cloud.yaml\n"),
+    ).unwrap();
+    let rules = "rules:
+  - IP-CIDR,10.0.0.0/8,Direct
+  - IP-CIDR,100.64.0.0/10,Direct
+  - IP-CIDR,169.254.0.0/16,Direct
+  - IP-CIDR,172.16.0.0/12,Direct
+  - IP-CIDR,192.168.0.0/16,Direct
+";
+    std::fs::write(&cloud, rules).unwrap();
+    let _server = server_with_profile(
+        dir.path(),
+        &addr.to_string(),
+        &tcp.to_string(),
+        Some(&profile),
+    );
+    let admin = |request: &str| {
+        let mut stream = UnixStream::connect(dir.path().join("admin")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        writeln!(stream, "{request}").unwrap();
+        BufReader::new(stream).lines().next().unwrap().unwrap()
+    };
+    let host = Arc::new(Host::default());
+    let engine = MobileEngine::new(
+        dir.path().display().to_string(),
+        None,
+        Box::new(Callback(host.clone())),
+        Box::new(Callback(host.clone())),
+    )
+    .unwrap();
+    let yaml = format!(
+        "remote: {addr}
+transport: {{mode: {mode}, tls_tcp_remote: '{tcp}'}}
+tls: {{mode: dev}}
+auth: {{session_token: '{token}'}}
+rules:
+  mode: rule
+  sync-cloud: true
+  default_outbound: PROXY
+  outbounds:
+    - {{name: DIRECT, type: direct, use_system_dns: true}}
+    - {{name: PROXY, type: tunnel, dns_server: '127.0.0.1'}}
+  rules:
+    - {{geoip: CN, outbound: DIRECT}}"
+    );
+    engine.apply_profile(yaml, None, None).unwrap();
+    engine.set_dns_preferences(false, true, false).unwrap();
+    let mut link = network("cloud");
+    link.transport_kind = "cellular".into();
+    link.is_droitong = false; // manual compatibility, as on the affected device
+    link.metered = true;
+    link.mtu = Some(1400);
+    link.underlying_ipv4_prefixes = vec!["10.64.1.2/32".into()];
+    engine.on_underlying_network_changed(link).unwrap();
+
+    let wait_routes = |revision, count| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = engine.get_cloud_rules();
+            let tunnels = host.tunnels.lock().unwrap();
+            if snapshot.authenticated
+                && snapshot.revision == revision
+                && tunnels
+                    .last()
+                    .is_some_and(|(t, _)| t.exclude_routes.len() == count)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{protocol}: missing cloud routes for rev {revision}"
+            );
+            drop(tunnels);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Five bypasses become 26 after protecting the virtual DNS subnet inside 10/8.
+    let mut installs = Vec::new();
+    let ping = dodo_core::build_icmp_echo_v4(&dodo_core::IcmpEchoV4Packet {
+        src: LOCAL,
+        dst: Ipv4Addr::new(203, 0, 113, 9),
+        icmp_type: dodo_core::ICMP_ECHO_REQUEST,
+        code: 0,
+        identifier: 13,
+        sequence: 1,
+        payload: vec![1; 128],
+    })
+    .unwrap();
+    let check_tun = || {
+        let tun = host
+            .tunnels
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .try_clone()
+            .unwrap();
+        assert_eq!(
+            exchange(&tun, ping.clone()),
+            dodo_core::echo_reply_v4(&ping).unwrap().unwrap()
+        );
+    };
+    for cold in [true, false] {
+        let start = host.tunnels.lock().unwrap().len();
+        let status = engine.connect().unwrap();
+        assert_eq!(status.active_protocol.as_deref(), Some(protocol));
+        wait_routes(1, 26);
+        check_tun();
+        installs.push(
+            host.tunnels.lock().unwrap()[start..]
+                .iter()
+                .map(|(t, _)| t.exclude_routes.len())
+                .collect::<Vec<_>>(),
+        );
+        if cold {
+            engine.disconnect().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while admin("count") != "0" {
+                assert!(
+                    Instant::now() < deadline,
+                    "previous registration still active"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    assert_eq!(
+        installs,
+        [vec![26], vec![26]],
+        "{protocol}: cold/warm exclude counts by establishment"
+    );
+
+    // Consuming the first snapshot must not lose the live subscription.
+    std::fs::write(&cloud, format!("{rules}  - IP-CIDR,192.0.2.0/24,Direct\n")).unwrap();
+    assert!(admin("reload-cloud-rules").starts_with("ok reloaded"));
+    wait_routes(2, 27);
+    assert_eq!(host.tunnels.lock().unwrap().len(), 3);
+    check_tun();
+    engine.shutdown();
+}
+
+#[test]
 fn mobile_loopback() {
+    let _engine_guard = MOBILE_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch();
     let host = Arc::new(Host::default());
     let engine = MobileEngine::new(
@@ -568,6 +751,7 @@ fn tcp_dns(tun: &UnixDatagram, mut packet: TcpV4Packet) {
 #[test]
 fn mobile_tunnel_dns_burst_and_cn_split_routing() {
     use std::io::{Read, Write};
+    let _engine_guard = MOBILE_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
 
     let dir = scratch();
     let host = Arc::new(Host::default());
@@ -876,6 +1060,82 @@ rules:
     let reopened = engine.connect().unwrap();
     assert_eq!(reopened.active_protocol.as_deref(), Some("h3"));
     assert_eq!(stats()["h3_datagram_enabled"], false);
+    let tun = {
+        let tunnels = host.tunnels.lock().unwrap();
+        assert!(tunnels.len() > initial_tuns);
+        tunnels.last().unwrap().1.try_clone().unwrap()
+    };
+
+    // A cold UDP query must reach the fixture via the dedicated DNS stream.
+    let name = "reconnected.test";
+    let answer = query(&tun, 1, name);
+    assert_eq!(
+        dodo_client::dns_stub::parse_a_answer(&answer).unwrap(),
+        real
+    );
+    assert!(
+        engine
+            .get_dns_log()
+            .entries
+            .iter()
+            .any(|e| e.name == name && e.via_tunnel)
+    );
+
+    // Loopback UDP would be classified DIRECT. ICMP shares the main reliable
+    // IP stream with UDP and is answered by the fixture server itself.
+    let ping = dodo_core::build_icmp_echo_v4(&dodo_core::IcmpEchoV4Packet {
+        src: LOCAL,
+        dst: real,
+        icmp_type: dodo_core::ICMP_ECHO_REQUEST,
+        code: 0,
+        identifier: 17,
+        sequence: 1,
+        payload: vec![42; 1200],
+    })
+    .unwrap();
+    let before = engine.get_status();
+    let pong = exchange(&tun, ping.clone());
+    assert_eq!(pong, dodo_core::echo_reply_v4(&ping).unwrap().unwrap());
+    // A platform-only repair must use the new descriptor and keep the
+    // existing reliable IP stream, even when the peer address is unchanged.
+    let previous_count = host.tunnels.lock().unwrap().len();
+    let repaired = engine.reestablish_tun().unwrap();
+    assert_eq!(repaired.phase, MobileConnPhase::Connected);
+    let tun = {
+        let tunnels = host.tunnels.lock().unwrap();
+        assert_eq!(tunnels.len(), previous_count + 1);
+        tunnels.last().unwrap().1.try_clone().unwrap()
+    };
+    assert_eq!(exchange(&tun, ping.clone()), pong);
+    tcp_dns(
+        &tun,
+        TcpV4Packet {
+            src: LOCAL,
+            dst: PEER,
+            src_port: 51112,
+            dst_port: 53,
+            seq: 99,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 4096,
+            payload: vec![],
+        },
+    );
+    let after = engine.get_status();
+    assert!(after.bytes_up >= before.bytes_up + ping.len() as u64);
+    assert!(after.bytes_down >= before.bytes_down + pong.len() as u64);
+    let datapath: serde_json::Value = serde_json::from_str(&after.datapath_json).unwrap();
+    assert_eq!(datapath["udp_datagram_tx"], 0);
+    assert_eq!(datapath["udp_datagram_rx"], 0);
+    let ingress = &datapath["path_stats"]["tun_ingress"];
+    assert_eq!(ingress["virtual_dns_udp"], 1);
+    assert_eq!(ingress["virtual_dns_tcp_syn"], 1);
+    assert_eq!(ingress["web_tcp_syn"], 0);
+    assert_eq!(ingress["udp_443"], 0);
+    engine.disconnect().unwrap();
+    let report = engine.export_diagnostic_bundle(vec![]).unwrap();
+    assert!(report.contains("before_tun_rebuild"));
+    assert!(report.contains("before_tun_teardown"));
     engine.shutdown();
     drop(tunnel_dns_thread);
 }

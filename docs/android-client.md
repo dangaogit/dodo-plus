@@ -207,6 +207,7 @@ flowchart LR
    - 遍历当前规则引擎的 `capture_direct_cidrs()`（例如默认包含 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`）：
      - 若某条直连 CIDR 覆盖了当前选定的 **TUN `/30` 子网**（含 `tun_peer_ip` 虚拟 DNS）或已启用的 **Fake-IP `198.18.0.0/15` 子网**，必须在排除前将该直连 CIDR 拆分为不含 TUN `/30` 与 Fake-IP 子网的子前缀（或显式 `addRoute(tun_subnet)` + `addRoute("198.18.0.0", 15)`），**严禁把虚拟 DNS 地址排除出 TUN**（否则会导致所有域名查询逃逸至物理网卡引发 `ERR_NAME_NOT_RESOLVED`）。
    - 对与直连绕过重叠的 `capture_exception_cidrs()`（更具体的 `TUNNEL` / `REJECT` 网段）调用 `addRoute` 重新捕获回 TUN。
+   - **首次建立**。启用云同步且服务端支持云规则时，移动端认证后并行打开隧道并读取首份云规则。若首份快照在 1.5 秒内到达，在第一次 `Builder.establish()` 前合并路由，避免冷启动时先后建立两个 VPN 接口。超时后先用已有规则建立接口，在同一订阅上继续接收快照。
    - **运行中热更新**：用户在连接态修改了 `ip-cidr` 规则或分应用列表时，重新调用 `Builder.establish()` 获取新 TUN `fd` 并原子热替换进 `PumpSession`，随后关闭旧 `fd`。
 3. **IPv6 防泄漏（对齐 F1）**：
    - 调用 `addAddress("fd00:d0d0::2", 126)` 与 `addRoute("::", 0)`，将所有本机 IPv6 报文导入 TUN 并由 `tun_pump` 安全丢弃。

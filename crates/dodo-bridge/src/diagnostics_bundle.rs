@@ -274,27 +274,22 @@ fn format_diagnostics_value(data: &Value) -> String {
     out.join("\n")
 }
 
-fn is_routine_periodic_event(ev: &Value) -> bool {
-    let kind = ev.get("kind").and_then(Value::as_str).unwrap_or_default();
-    if kind == "session_sample" {
-        return true;
-    }
-    if kind == "runtime_event"
-        && let Some(data) = ev.get("data").and_then(Value::as_object)
-    {
-        let msg = data
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let reason = data
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if msg == "[DODO-DIAG] session snapshot" && reason.contains("periodic") {
-            return true;
-        }
-    }
-    false
+/// Errors are cumulative. Keep the first observation of an error and every
+/// change, without promoting every subsequent poll of the same counter.
+fn changed_error(data: &Value, previous: &Value, fields: &[&str]) -> bool {
+    fields.iter().any(|&field| {
+        let value = &data[field];
+        !value.is_null() && *value != 0 && *value != previous[field]
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    SessionEdge,
+    KeyEvent,
+    Event,
+    Sample,
+    Poll,
 }
 
 /// Strips repeated static capacity tables from `session_sample` records to keep
@@ -327,60 +322,171 @@ fn summarize_event_slice(
         return "total=0".into();
     }
 
-    let mut non_periodic_indices = Vec::new();
-    let mut periodic_indices = Vec::new();
+    let mut candidates = Vec::new();
+    let mut samples = Vec::new();
+    let mut polls = [Vec::new(), Vec::new(), Vec::new()];
+    let mut last_udp = &Value::Null;
+    let mut last_h3 = &Value::Null;
+
     for (idx, ev) in events.iter().enumerate() {
-        if is_routine_periodic_event(ev) {
-            periodic_indices.push(idx);
-        } else {
-            non_periodic_indices.push(idx);
+        let kind = ev["kind"].as_str().unwrap_or_default();
+        let data = &ev["data"];
+        let periodic = data["reason"] == "periodic";
+        let priority = match kind {
+            "session_sample" => {
+                samples.push(idx);
+                continue;
+            }
+            "udp_socket" if periodic && data["error"].is_null() => {
+                let previous = std::mem::replace(&mut last_udp, data);
+                let baseline = if previous["socket_id"] == data["socket_id"] {
+                    previous
+                } else {
+                    &Value::Null
+                };
+                if !changed_error(
+                    data,
+                    baseline,
+                    &["tx_errors", "rx_errors", "icmp_errors", "last_os_error"],
+                ) {
+                    polls[0].push(idx);
+                    continue;
+                }
+                Priority::KeyEvent
+            }
+            "h3_datagram_snapshot" if periodic && data["error"].is_null() => {
+                let previous = std::mem::replace(&mut last_h3, data);
+                let baseline = if previous["connection_id"] == data["connection_id"] {
+                    &previous["h3_datagram"]
+                } else {
+                    &Value::Null
+                };
+                if !changed_error(
+                    &data["h3_datagram"],
+                    baseline,
+                    &[
+                        "originals_blocked",
+                        "burst_expired",
+                        "burst_full",
+                        "burst_cancelled",
+                    ],
+                ) {
+                    polls[1].push(idx);
+                    continue;
+                }
+                Priority::KeyEvent
+            }
+            "runtime_event"
+                if data["message"] == "[DODO-DIAG] session snapshot"
+                    && data["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("periodic"))
+                    && data["error"].is_null() =>
+            {
+                polls[2].push(idx);
+                continue;
+            }
+            "incident"
+            | "quic_close"
+            | "icmp_error"
+            | "udp_socket"
+            | "h3_datagram_snapshot"
+            | "connect_attempt_begin"
+            | "connect_attempt_end"
+            | "quic_handshake_complete"
+            | "dns_repair"
+            | "before_tun_teardown"
+            | "before_tun_rebuild"
+            | "initial_cloud_routes"
+            | "mobile_tun_established"
+            | "mobile_network_change" => Priority::KeyEvent,
+            _ if !data["error"].is_null() || data["ok"] == false => Priority::KeyEvent,
+            _ => Priority::Event,
+        };
+        candidates.push((priority, idx));
+    }
+
+    let mut omitted_non_periodic = candidates.len();
+    let mut omitted_periodic = total - omitted_non_periodic;
+    // The ring can span several connections. Anchor the beginning of the
+    // most recent session, rather than an old session at the ring head.
+    if let Some(&last) = samples.last() {
+        let session = &events[last]["data"];
+        let start = samples
+            .iter()
+            .rposition(|&idx| {
+                let d = &events[idx]["data"];
+                d["session_gen"] != session["session_gen"]
+                    || d["connection_id"] != session["connection_id"]
+            })
+            .map_or(0, |pos| pos + 1);
+        for (pos, &idx) in samples.iter().enumerate() {
+            let first = pos >= start && pos - start < keep_first_periodic;
+            let recent = samples.len() - pos <= keep_last_periodic;
+            if first || recent {
+                let edge = (first && pos == start) || (recent && idx == last);
+                candidates.push((
+                    if edge {
+                        Priority::SessionEdge
+                    } else {
+                        Priority::Sample
+                    },
+                    idx,
+                ));
+            }
+        }
+    }
+    for group in polls {
+        if keep_last_periodic > 0
+            && let Some(&idx) = group.last()
+        {
+            candidates.push((Priority::Poll, idx));
+        }
+        if keep_first_periodic > 0 && group.len() > 1 {
+            candidates.push((Priority::Poll, group[0]));
         }
     }
 
-    let mut selected = Vec::new();
-    let non_periodic_start = non_periodic_indices.len().saturating_sub(max_non_periodic);
-    let omitted_non_periodic = non_periodic_start;
-    selected.extend_from_slice(&non_periodic_indices[non_periodic_start..]);
-
-    let periodic_total = periodic_indices.len();
-    let kept_periodic = if periodic_total <= keep_first_periodic + keep_last_periodic {
-        selected.extend_from_slice(&periodic_indices);
-        periodic_total
-    } else {
-        selected.extend_from_slice(&periodic_indices[..keep_first_periodic]);
-        let tail_start = periodic_total - keep_last_periodic;
-        selected.extend_from_slice(&periodic_indices[tail_start..]);
-        keep_first_periodic + keep_last_periodic
+    // Reserve space for the header, then admit whole lines by priority,
+    // newest first on ties. Never let a single oversize line stop the scan.
+    let header = |included, periodic, other, truncated| {
+        format!(
+            "total={total}, included={included}, omitted_periodic={periodic}, omitted_non_periodic={other}, byte_truncated={truncated}"
+        )
     };
-    let omitted_periodic = periodic_total.saturating_sub(kept_periodic);
-
-    selected.sort_unstable();
-
-    // Render from newest to oldest within the byte budget so the latest evidence wins,
-    // then reverse back into chronological order.
-    let mut rendered_rev = Vec::with_capacity(selected.len());
-    let mut used_bytes = 0usize;
+    let mut remaining = max_bytes.saturating_sub(header(total, total, total, false).len());
+    let mut rendered = Vec::new();
     let mut byte_truncated = false;
-    for &idx in selected.iter().rev() {
-        let compact = compact_event(&events[idx]);
-        let line =
-            serde_json::to_string(&compact).unwrap_or_else(|e| format!("{{\"err\":\"{e}\"}}"));
-        if used_bytes + line.len() + 1 > max_bytes && !rendered_rev.is_empty() {
-            byte_truncated = true;
-            break;
+    let mut non_periodic_left = max_non_periodic;
+    candidates.sort_unstable_by_key(|&(priority, idx)| (priority, std::cmp::Reverse(idx)));
+    for (priority, idx) in candidates {
+        let non_periodic = matches!(priority, Priority::KeyEvent | Priority::Event);
+        if non_periodic && non_periodic_left == 0 {
+            continue;
         }
-        used_bytes += line.len() + 1;
-        rendered_rev.push(line);
+        let line = compact_event(&events[idx]).to_string();
+        if line.len() + 1 > remaining {
+            byte_truncated = true;
+            continue;
+        }
+        remaining -= line.len() + 1;
+        if non_periodic {
+            non_periodic_left -= 1;
+            omitted_non_periodic -= 1;
+        } else {
+            omitted_periodic -= 1;
+        }
+        rendered.push((idx, line));
     }
-    rendered_rev.reverse();
 
-    let header = format!(
-        "total={total}, included={}, omitted_periodic={omitted_periodic}, omitted_non_periodic={omitted_non_periodic}, byte_truncated={byte_truncated}",
-        rendered_rev.len()
+    rendered.sort_unstable_by_key(|(idx, _)| *idx);
+    let mut out = header(
+        rendered.len(),
+        omitted_periodic,
+        omitted_non_periodic,
+        byte_truncated,
     );
-    let mut out = String::with_capacity(header.len() + used_bytes + 2);
-    out.push_str(&header);
-    for line in rendered_rev {
+    for (_, line) in rendered {
         out.push('\n');
         out.push_str(&line);
     }
@@ -961,6 +1067,73 @@ mod tests {
         assert!(!redacted.contains("abc123"));
         assert!(!redacted.contains("topsecret"));
         assert!(!redacted.contains("jwt.secret.here"));
+    }
+
+    #[test]
+    fn mobile_socket_samples_cannot_evict_connect_errors_or_teardown() {
+        // The mobile recorder polls UDP every 2 s, session counters every 5 s
+        // and H3 every 30 s. Two minutes used to evict the first minute.
+        let mut events = vec![
+            json!({"kind":"connect_attempt_begin"}),
+            json!({"kind":"quic_handshake_complete"}),
+            json!({"kind":"connect_attempt_end", "data":{"ok":true}}),
+        ];
+        for t in 0..120 {
+            if t % 2 == 0 {
+                events.push(json!({"kind":"udp_socket", "data":{
+                    "reason":"periodic", "socket_id":1, "age_ms":t*1000,
+                    "rx_errors":u32::from(t >= 46), "padding":"s".repeat(530)
+                }}));
+            }
+            if t % 5 == 0 {
+                events.push(json!({"kind":"session_sample", "data":{
+                    "session_gen":1, "up":t, "padding":"q".repeat(3100)
+                }}));
+            }
+            if t % 30 == 0 {
+                events.push(json!({"kind":"h3_datagram_snapshot","data":{
+                    "reason":"periodic", "h3_datagram":{"burst_expired":u32::from(t >= 60)}
+                }}));
+            }
+        }
+        events.push(json!({"kind":"h3_datagram_snapshot","data":{"reason":"teardown"}}));
+        events.push(json!({"kind":"udp_socket","data":{"reason":"socket_dropped"}}));
+        let text = summarize_event_slice(&events, 120, 2, 8, MAX_LIVE_EVENTS_BYTES);
+        assert!(text.len() <= MAX_LIVE_EVENTS_BYTES);
+        let kept = parse_jsonl_events(&text);
+        assert_eq!(&kept[..3], &events[..3]);
+        assert!(kept.iter().any(|e| e["data"]["age_ms"] == 46_000));
+        assert!(
+            kept.iter()
+                .any(|e| e["data"]["h3_datagram"]["burst_expired"] == 1)
+        );
+        let samples: Vec<_> = kept
+            .iter()
+            .filter(|e| e["kind"] == "session_sample")
+            .collect();
+        assert_eq!(samples.first().unwrap()["data"]["up"], 0);
+        assert_eq!(samples.last().unwrap()["data"]["up"], 115);
+        assert_eq!(&kept[kept.len() - 2..], &events[events.len() - 2..]);
+    }
+
+    #[test]
+    fn oversized_tail_does_not_hide_latest_session_or_bypass_budget() {
+        let events = [
+            json!({"kind":"session_sample","data":{"session_gen":1,"up":99}}),
+            json!({"kind":"connect_attempt_begin"}),
+            json!({"kind":"session_sample","data":{"session_gen":2,"up":1}}),
+            json!({"kind":"session_sample","data":{"session_gen":2,"up":2}}),
+            json!({"kind":"session_sample","data":{"session_gen":2,"up":3}}),
+            json!({"kind":"incident","data":{"reason":"path_stalled"}}),
+            json!({"kind":"os_network","data":{"result":"x".repeat(4096)}}),
+        ];
+        let text = summarize_event_slice(&events, 10, 1, 1, 1024);
+        assert!(text.len() <= 1024);
+        assert!(text.contains("omitted_periodic=2, omitted_non_periodic=1, byte_truncated=true"));
+        assert_eq!(
+            parse_jsonl_events(&text),
+            [1, 2, 4, 5].map(|i| events[i].clone())
+        );
     }
 
     #[test]

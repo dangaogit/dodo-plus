@@ -55,6 +55,8 @@ impl PlatformTunProvider for Provider {
             tun.subnet,
             Some("198.18.0.0/15".parse()?),
         );
+        let includes = plan.include_routes.len();
+        let excludes = plan.exclude_routes.len();
         let fd = self.0.establish_tun(MobileTunSpec {
             local_ipv4: tun.local_ip.to_string(),
             prefix_len: tun.subnet.prefix_len(),
@@ -67,6 +69,10 @@ impl PlatformTunProvider for Provider {
         anyhow::ensure!(fd >= 0, "invalid detached TUN fd");
         // SAFETY: establish_tun transfers sole ownership via ParcelFileDescriptor.detachFd().
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        flight_recorder::record(
+            "mobile_tun_established",
+            serde_json::json!({"include_count":includes, "exclude_count":excludes, "mtu":req.mtu}),
+        );
         Ok(PlatformTun {
             name: "vpn".into(),
             fd,

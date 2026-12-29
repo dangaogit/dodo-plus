@@ -11,7 +11,7 @@ use tokio::{sync::mpsc, task::JoinSet};
 pub struct VirtualDns {
     pub(super) state: Weak<Mutex<AppState>>,
     pub(super) zone: Arc<Zone>,
-    pub(super) peer: Ipv4Addr,
+    pub(crate) peer: Ipv4Addr,
     pub(super) local: Ipv4Addr,
 }
 

@@ -133,21 +133,36 @@ private fun DnsRepair(repo: DodoVpnRepository) {
     val t = LocalLanguage.current
     val connection by repo.connectionState.collectAsStateWithLifecycle()
     val repair = rememberForm()
-    var refreshed by remember(connection) { mutableStateOf(false) }
+    var rebuilding by remember(connection) { mutableStateOf(false) }
+    var completed by remember(connection) { mutableStateOf(false) }
     Panel(spacing = 8.dp) {
         Caption(t("已连接但网页打不开时，可刷新 Dodo 的 DNS 和分流缓存。不会断开 VPN 或清除其他应用的缓存。",
             "If a page won’t load, refresh Dodo’s DNS and routing caches. This keeps the VPN connected and leaves other apps’ caches intact."))
         OutlinedButton({
             repair.run {
-                refreshed = false
+                rebuilding = false
+                completed = false
                 repo.refreshDnsAndRouting()
-                refreshed = true
+                completed = true
             }
         }, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = fieldShape,
             enabled = connection == MobileConnState.Connected && !repair.busy) {
-            Text(if (repair.busy) t("正在刷新…", "Refreshing…") else t("刷新 DNS 与分流缓存", "Refresh DNS and routing"))
+            Text(if (repair.busy && !rebuilding) t("正在刷新…", "Refreshing…") else t("刷新 DNS 与分流缓存", "Refresh DNS and routing"))
         }
-        if (refreshed) Badge(t("已刷新，请重试访问", "Refreshed. Try again."))
+        Caption(t("如果多个应用仍无法联网，可让系统重新接管流量。此操作保留当前协议，可能短暂影响现有连接。",
+            "If several apps still cannot connect, rebuild the VPN interface. This keeps the protocol and may briefly interrupt existing connections."))
+        OutlinedButton({
+            repair.run {
+                rebuilding = true
+                completed = false
+                repo.rebuildVpnInterface()
+                completed = true
+            }
+        }, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = fieldShape,
+            enabled = connection == MobileConnState.Connected && !repair.busy) {
+            Text(if (repair.busy && rebuilding) t("正在重建…", "Rebuilding…") else t("重建 VPN 接口", "Rebuild VPN interface"))
+        }
+        if (completed) Badge(if (rebuilding) t("已重建，请重试访问", "Rebuilt. Try again.") else t("已刷新，请重试访问", "Refreshed. Try again."))
         Problem(repair.error)
     }
 }

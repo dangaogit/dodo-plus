@@ -716,6 +716,7 @@ async fn tun_dispatch_slot(
     let mut udp_drops = 0u64;
     let mut ipv6_replies = dodo_core::ipv6::RejectLimiter::new(std::time::Instant::now());
     let mut batch = TunBatch::default();
+    let virtual_peer = virtual_dns.as_ref().map(|handler| handler.peer);
     let mut dns = virtual_dns.map(|handler| handler.interceptor(direct_tx.clone()));
     let tun_src: Ipv4Addr = std::env::var("DODO_TUN_LOCAL")
         .ok()
@@ -756,6 +757,9 @@ async fn tun_dispatch_slot(
             } else {
                 packet
             };
+            if let Some(peer) = virtual_peer {
+                health.reader.ingress.observe(packet, peer);
+            }
             if dns.as_mut().is_some_and(|d| d.intercept(packet)) {
                 continue;
             }
@@ -1577,6 +1581,93 @@ mod proxy_tests {
             _ = &mut worker => panic!("packet worker exited during member repair"),
         }
         assert_eq!(budget.available_permits(), packet.len());
+    }
+
+    #[tokio::test]
+    async fn mock_tun_h3_reliable_udp_443_round_trip_without_datagrams() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_ce, _se, Connection::Quic(c), Connection::Quic(s)) = quic_pair(16).await else {
+                unreachable!()
+            };
+            let (client, server) = tokio::try_join!(
+                dodo_transport::connect_h3(c, "localhost".into()),
+                dodo_transport::accept_h3(s, Limits::default())
+            )
+            .unwrap();
+            let (streams, (mut send, mut recv)) = tokio::try_join!(
+                tunnel::open_tunnel_framed(&client, false),
+                server.accept_stream(StreamKind::Ip)
+            )
+            .unwrap();
+            let (tun, peer) = tun_pair();
+            let cfg = dodo_core::Config::example();
+            let engine = dodo_core::RuleEngine::from_config(&cfg).unwrap();
+            let delivery = DeliveryHandle::from_parts(cfg, engine, None);
+            delivery.set_mode(dodo_core::Mode::Global);
+            let health = HealthCounters::default();
+            let (pump, _session) = start_capture(
+                tun,
+                Some(streams),
+                PumpOpts {
+                    tun_framing: Default::default(),
+                    socket_protector: None,
+                    virtual_dns: None,
+                    traffic: Default::default(),
+                    health: health.clone(),
+                    delivery,
+                    ifindex: Some(crate::direct_udp::tests::loopback_index()),
+                    quic: Some(client.clone()),
+                    tcp_connect: true,
+                    connect_host: true,
+                    fake_zone: None,
+                    fake_udp: None,
+                    sni_peek: false,
+                },
+            );
+
+            // The mock server terminates both packets on this IP stream.
+            // No outbound socket is needed for the simulated UDP/443 endpoint.
+            let local = std::env::var("DODO_TUN_LOCAL")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(Ipv4Addr::new(10, 8, 0, 2));
+            let mut buffered = bytes::BytesMut::new();
+            let mut buf = [0; 2048];
+            for size in [1200, 32] {
+                let request = UdpV4Packet {
+                    src: local,
+                    dst: Ipv4Addr::new(203, 0, 113, 55),
+                    src_port: 40001,
+                    dst_port: 443,
+                    payload: vec![7; size],
+                };
+                send_tun(&peer, &build_udp_v4(&request).unwrap()).await;
+                let (ty, frame) = tunnel::read_one_frame(&mut recv, &mut buffered).await.unwrap();
+                assert_eq!(ty, FRAME_TYPE_IP);
+                let p = parse_udp_v4(&frame).unwrap();
+                assert_eq!(p, request);
+                let reply = build_udp_v4(&UdpV4Packet {
+                    src: p.dst,
+                    dst: p.src,
+                    src_port: p.dst_port,
+                    dst_port: p.src_port,
+                    payload: p.payload,
+                })
+                .unwrap();
+                tunnel::send_ip_frame(&mut send, &reply).await.unwrap();
+                let n = peer.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[4..n], reply.as_slice());
+            }
+            let stats = client.quic_stats().unwrap();
+            assert_eq!((stats.frame_tx.datagram, stats.frame_rx.datagram), (0, 0));
+            assert_eq!(client.h3_datagram_stats().unwrap().original_attempts, 0);
+            let status = health.snapshot(true);
+            assert_eq!((status.udp_datagram_tx, status.udp_datagram_rx), (0, 0));
+            pump.abort();
+            let _ = pump.await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

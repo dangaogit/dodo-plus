@@ -5,12 +5,103 @@ use std::time::Instant;
 
 use crate::{health::HealthCounters, tun_pump::TrafficCounters};
 
+/// Count what the OS handed to the VPN before DNS interception and routing.
+/// SYN retransmissions count separately. No addresses or payloads are retained.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct TunIngress {
+    virtual_dns_udp: AtomicU64,
+    virtual_dns_tcp_syn: AtomicU64,
+    other_dns_v4: AtomicU64,
+    web_tcp_syn: AtomicU64,
+    other_tcp_syn: AtomicU64,
+    udp_443: AtomicU64,
+    ipv6_packets: AtomicU64,
+}
+
+impl TunIngress {
+    pub(crate) fn observe(&self, packet: &[u8], dns: std::net::Ipv4Addr) {
+        let counter = match packet.first().map(|b| b >> 4) {
+            Some(6) => &self.ipv6_packets,
+            Some(4) if packet.get(9) == Some(&6) => {
+                let Ok(p) = dodo_core::view_tcp_v4(packet) else {
+                    return;
+                };
+                if p.flags & (dodo_core::TCP_SYN | dodo_core::TCP_ACK) != dodo_core::TCP_SYN {
+                    return;
+                }
+                match p.dst_port {
+                    53 if p.dst == dns => &self.virtual_dns_tcp_syn,
+                    53 => &self.other_dns_v4,
+                    80 | 443 => &self.web_tcp_syn,
+                    _ => &self.other_tcp_syn,
+                }
+            }
+            Some(4) if packet.get(9) == Some(&17) => {
+                let Ok(p) = dodo_core::view_udp_v4(packet) else {
+                    return;
+                };
+                match p.dst_port {
+                    53 if p.dst == dns => &self.virtual_dns_udp,
+                    53 => &self.other_dns_v4,
+                    443 => &self.udp_443,
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn ingress_separates_web_attempts_from_dns_and_acknowledgements() {
+    use dodo_core::{TCP_ACK, TCP_SYN, TcpV4Packet, UdpV4Packet, build_tcp_v4, build_udp_v4};
+    use std::net::Ipv4Addr;
+    let ingress = TunIngress::default();
+    let peer = Ipv4Addr::new(10, 8, 0, 1);
+    let src = Ipv4Addr::new(10, 8, 0, 2);
+    let dst = Ipv4Addr::new(192, 0, 2, 1);
+    for (dst_port, flags) in [(443, TCP_SYN), (80, TCP_SYN), (443, TCP_ACK), (53, TCP_SYN)] {
+        let packet = build_tcp_v4(&TcpV4Packet {
+            src,
+            dst,
+            src_port: 55555,
+            dst_port,
+            seq: 1,
+            ack: 0,
+            flags,
+            window: 4096,
+            payload: vec![],
+        })
+        .unwrap();
+        ingress.observe(&packet, peer);
+    }
+    for dst_port in [443, 53] {
+        let packet = build_udp_v4(&UdpV4Packet {
+            src,
+            dst,
+            src_port: 55555,
+            dst_port,
+            payload: vec![1],
+        })
+        .unwrap();
+        ingress.observe(&packet, peer);
+    }
+    ingress.observe(&[], peer);
+    ingress.observe(&[0x60; 40], peer);
+    assert_eq!(ingress.web_tcp_syn.load(Ordering::Relaxed), 2);
+    assert_eq!(ingress.udp_443.load(Ordering::Relaxed), 1);
+    assert_eq!(ingress.other_dns_v4.load(Ordering::Relaxed), 2);
+    assert_eq!(ingress.ipv6_packets.load(Ordering::Relaxed), 1);
+}
+
 /// Best-effort observation of the sole TUN reader, including awaited DIRECT work.
 pub struct ReaderProgress {
     epoch: Instant,
     stage: AtomicU64,
     since_ms: AtomicU64,
     pub packets: AtomicU64,
+    pub(crate) ingress: TunIngress,
 }
 
 impl Default for ReaderProgress {
@@ -20,6 +111,7 @@ impl Default for ReaderProgress {
             stage: AtomicU64::new(0),
             since_ms: AtomicU64::new(0),
             packets: AtomicU64::new(0),
+            ingress: Default::default(),
         }
     }
 }

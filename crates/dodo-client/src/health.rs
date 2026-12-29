@@ -157,6 +157,8 @@ impl HealthCounters {
         DatapathHealth {
             path_stats: Some(serde_json::json!({
                 "h3_datagram_enabled": self.h3_datagram_enabled,
+                "tun_packets": self.reader.packets.load(Ordering::Relaxed),
+                "tun_ingress": &self.reader.ingress,
                 "dns": &*self.dns,
                 "tcp": &*self.tcp,
                 "direct_udp": &*self.direct_udp,

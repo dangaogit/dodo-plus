@@ -1,5 +1,8 @@
 //! Connection lifecycle and capture ownership.
 use super::*;
+use dodo_core::CloudRulesWireSnapshot;
+use dodo_transport::RecvStream;
+use std::{future::Future, pin::Pin};
 
 // Allow the desktop's separate Disconnect and Connect commands to reuse a
 // healthy capture. Close the transport immediately. A second Disconnect,
@@ -751,18 +754,56 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         elapsed_ms = dial_started.elapsed().as_millis() as u64,
         "[DODO-DIAG] connect stage"
     );
-    let tunnel_streams = quic::await_stage(
+    let cloud_supported = (!user.is_empty() || session_tok.is_some())
+        && peer_capacity.as_ref().is_some_and(|caps| {
+            caps.features
+                .iter()
+                .any(|f| f == dodo_transport::CLOUD_RULES_FEATURE)
+        });
+    let (platform, prepare_routes) = {
+        let st = state.lock().await;
+        let platform = st.platform.is_some();
+        // The Android host must replace the VPN interface to change routes.
+        // Read the initial policy before asking it to publish the interface.
+        let prepare = cfg!(unix)
+            && platform
+            && !retained_capture
+            && st.config_doc.sync_cloud
+            && st.mode != Mode::Off;
+        (platform, prepare)
+    };
+    let mut cloud = cloud_supported.then(|| CloudFeed::new(conn.clone()));
+    let open_tunnel = quic::await_stage(
         "open_tunnel",
         server,
         tunnel::open_tunnel_framed(&conn, udp_datagram),
-    )
-    .await?;
+    );
+    let (tunnel_streams, initial_cloud) = tokio::try_join!(open_tunnel, async {
+        if prepare_routes && let Some(feed) = cloud.as_mut() {
+            let started = Instant::now();
+            let (status, snapshot) = match feed.initial_snapshot().await {
+                Ok(Some(snapshot)) => ("ready", Some(snapshot)),
+                Ok(None) => ("pending", None),
+                Err(error) => {
+                    cloud = None;
+                    debug!(%error, "initial cloud rules unavailable");
+                    ("unavailable", None)
+                }
+            };
+            crate::flight_recorder::record(
+                "initial_cloud_routes",
+                serde_json::json!({"status":status,"elapsed_ms":started.elapsed().as_millis(),
+                        "revision":snapshot.as_ref().map(|s| s.revision)}),
+            );
+            return Ok::<_, anyhow::Error>(snapshot);
+        }
+        Ok(None)
+    })?;
     let _ = token;
     info!(%server, elapsed_ms = dial_started.elapsed().as_millis() as u64, "connect verified via PING/PONG + tunnel stream");
 
     #[cfg(unix)]
     let mock_pair = state.lock().await.tun_mock_pair.clone();
-    let platform = state.lock().await.platform.is_some();
     #[cfg(unix)]
     let (tun_name, tun_fd) = if platform {
         (state.lock().await.tun_name.clone(), None)
@@ -939,6 +980,9 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         if !st.want_connected || revision != st.connect_revision {
             anyhow::bail!("connect cancelled");
         }
+        if let Some(snapshot) = initial_cloud {
+            install_cloud_rules(&mut st, snapshot)?;
+        }
         #[cfg(windows)]
         if platform {
             st.system_dns = crate::system_dns::discover();
@@ -1023,15 +1067,8 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
             st.tunnel = Some(tunnel_streams);
             st.tun_fd = tun_fd;
         }
-        if (!user.is_empty() || session_tok.is_some())
-            && peer_capacity.as_ref().is_some_and(|caps| {
-                caps.features
-                    .iter()
-                    .any(|f| f == dodo_transport::CLOUD_RULES_FEATURE)
-            })
-        {
-            let subscription =
-                subscribe_cloud_rules(Arc::downgrade(state), conn.clone(), st.session_gen);
+        if let Some(feed) = cloud {
+            let subscription = subscribe_cloud_rules(Arc::downgrade(state), st.session_gen, feed);
             st.cloud_rules_task = Some(tokio::spawn(async move {
                 if let Err(e) = subscription.await {
                     debug!(error = %e, "cloud rules subscription ended");
@@ -1347,6 +1384,7 @@ impl AppState {
         }
         self.invalidate_dns();
         if let Some(conn) = self.connection.as_ref() {
+            embedded::record_tun_state(self, "before_tun_teardown");
             crate::diagnostics::log_snapshot(
                 "teardown",
                 self.session_gen,
@@ -1379,26 +1417,124 @@ impl AppState {
     }
 }
 
+async fn read_cloud_rules(recv: &mut RecvStream) -> Result<CloudRulesWireSnapshot> {
+    let mut header = [0; 4];
+    recv.read_exact(&mut header).await?;
+    let len = u32::from_be_bytes(header) as usize;
+    anyhow::ensure!(
+        len <= dodo_core::MAX_CLOUD_WIRE_BYTES,
+        "cloud rules frame too large"
+    );
+    let mut body = vec![0; len];
+    recv.read_exact(&mut body).await?;
+    CloudRulesWireSnapshot::decode_frame_body(&body)
+}
+
+// The server grants one subscription per connection. Store the opening
+// future in the feed so timing out cannot discard a partially read frame.
+type OpeningCloudFeed =
+    Pin<Box<dyn Future<Output = Result<(CloudRulesWireSnapshot, RecvStream)>> + Send>>;
+enum CloudFeed {
+    Opening(OpeningCloudFeed),
+    Active(RecvStream),
+}
+
+impl CloudFeed {
+    fn new(conn: Connection) -> Self {
+        Self::Opening(Box::pin(async move {
+            let (mut send, mut recv) = conn
+                .open_stream(dodo_transport::StreamKind::CloudRules)
+                .await?;
+            send.finish()?;
+            Ok((read_cloud_rules(&mut recv).await?, recv))
+        }))
+    }
+
+    async fn next(&mut self) -> Result<CloudRulesWireSnapshot> {
+        match self {
+            Self::Opening(open) => {
+                let (snapshot, recv) = open.await?;
+                *self = Self::Active(recv);
+                Ok(snapshot)
+            }
+            Self::Active(recv) => read_cloud_rules(recv).await,
+        }
+    }
+
+    async fn initial_snapshot(&mut self) -> Result<Option<CloudRulesWireSnapshot>> {
+        // Bound startup even when a peer advertises cloud rules but stalls.
+        // A late first snapshot is handled by the normal live update path.
+        match tokio::time::timeout(Duration::from_millis(1500), self.next()).await {
+            Ok(snapshot) => snapshot.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+#[tokio::test]
+async fn delayed_cloud_snapshot_resumes_mid_frame_on_the_same_stream() {
+    use dodo_transport::{Limits, StreamKind};
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let (_ce, _se, Connection::Quic(c), Connection::Quic(s)) =
+            crate::proxy_test_support::quic_pair(16).await
+        else {
+            unreachable!()
+        };
+        let (client, server) = tokio::try_join!(
+            dodo_transport::connect_h3(c, "localhost".into()),
+            dodo_transport::accept_h3(s, Limits::default())
+        )
+        .unwrap();
+        let mut feed = CloudFeed::new(client.clone());
+        let snap = CloudRulesWireSnapshot::empty();
+        let frame = snap.encode_frame().unwrap();
+        let (first, mut send) = tokio::join!(feed.initial_snapshot(), async {
+            let (mut send, _recv) = server.accept_stream(StreamKind::CloudRules).await.unwrap();
+            send.write_all(&frame[..9]).await.unwrap();
+            send
+        });
+        assert!(first.unwrap().is_none());
+        send.write_all(&frame[9..]).await.unwrap();
+        assert_eq!(feed.next().await.unwrap(), snap);
+        let update = CloudRulesWireSnapshot {
+            revision: 2,
+            ..snap
+        };
+        send.write_all(&update.encode_frame().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(feed.next().await.unwrap(), update);
+    })
+    .await
+    .expect("cloud subscription did not resume");
+}
+
+fn install_cloud_rules(st: &mut AppState, snap: CloudRulesWireSnapshot) -> Result<()> {
+    let cfg = st.config_doc.clone();
+    let previous = std::mem::replace(&mut st.cloud_rules, snap.rules);
+    if let Err(error) = st.rebuild_effective_rules(cfg) {
+        st.cloud_rules = previous;
+        return Err(error.into());
+    }
+    st.cloud_rules_rev = snap.revision;
+    st.cloud_rules_endpoint = Some(st.transport_key.clone());
+    st.cloud_rules_synced = true;
+    info!(
+        rev = snap.revision,
+        count = st.cloud_rules.len(),
+        sync_cloud = st.config_doc.sync_cloud,
+        "cloud rules synced"
+    );
+    Ok(())
+}
+
 async fn subscribe_cloud_rules(
     state: std::sync::Weak<Mutex<AppState>>,
-    conn: Connection,
     session_id: u64,
+    mut feed: CloudFeed,
 ) -> Result<()> {
-    let (mut send, mut recv) = conn
-        .open_stream(dodo_transport::StreamKind::CloudRules)
-        .await?;
-    send.finish()?;
     loop {
-        let mut header = [0; 4];
-        recv.read_exact(&mut header).await?;
-        let len = u32::from_be_bytes(header) as usize;
-        anyhow::ensure!(
-            len <= dodo_core::MAX_CLOUD_WIRE_BYTES,
-            "cloud rules frame too large"
-        );
-        let mut body = vec![0; len];
-        recv.read_exact(&mut body).await?;
-        let snap = dodo_core::CloudRulesWireSnapshot::decode_frame_body(&body)?;
+        let snap = feed.next().await?;
         let Some(state) = state.upgrade() else {
             return Ok(());
         };
@@ -1407,18 +1543,7 @@ async fn subscribe_cloud_rules(
             if st.session_gen != session_id || !st.connected {
                 return Ok(());
             }
-            let cfg = st.config_doc.clone();
-            st.cloud_rules = snap.rules;
-            st.rebuild_effective_rules(cfg)?;
-            st.cloud_rules_rev = snap.revision;
-            st.cloud_rules_endpoint = Some(st.transport_key.clone());
-            st.cloud_rules_synced = true;
-            info!(
-                rev = snap.revision,
-                count = st.cloud_rules.len(),
-                sync_cloud = st.config_doc.sync_cloud,
-                "cloud rules synced"
-            );
+            install_cloud_rules(&mut st, snap)?;
             st.platform.is_some()
         };
         let route_sync = if is_platform {

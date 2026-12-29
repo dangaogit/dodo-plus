@@ -460,6 +460,15 @@ class DodoVpnRepository(
         repairDns()
         log("已刷新 DNS 与分流缓存")
     }
+    suspend fun rebuildVpnInterface() = serial {
+        val current = getStatus()
+        check(current.phase == MobileConnPhase.CONNECTED && current.tunActive) { "请先连接 VPN 并启用分流" }
+        val generation = platform.tunGeneration.get()
+        val next = reestablishTun()
+        check(platform.tunGeneration.get() > generation && next.tunActive) { "VPN 接口未能重建" }
+        refresh(next)
+        log("已重建 VPN 接口")
+    }
     suspend fun exportDiagnosticBundle(): String = serial {
         exportDiagnosticBundle(logs.value.map { "${it.time} ${it.message}" })
     }
