@@ -219,7 +219,7 @@ sudo systemctl status dodo-server --no-pager
 # 快速构建 Release 版 target/release/DodoPlus.app 并立即打开
 ./scripts/rebuild-macos-app.sh --release --embed-helpers --open
 
-# 或打包 Apple Silicon + Intel 通用二进制安装包 target/dmg/DodoPlus-macos.dmg
+# 打包仅适用于 Apple Silicon（arm64）的应用及辅助程序，输出到 target/dmg/DodoPlus-macos.dmg
 ./scripts/package-macos-dmg.sh
 ```
 
@@ -273,7 +273,7 @@ sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
 
 ### Connect 客户端路线图
 
-- [x] ✅ **macOS Connect Client** —— 基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 Metal GPU 原生自绘桌面客户端（`DodoPlus.app`）、LaunchDaemon 特权 Helper、`:53` DNS Stub 与通用 DMG 打包
+- [x] ✅ **macOS Connect Client** —— 基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 Metal GPU 原生自绘桌面客户端（`DodoPlus.app`）、LaunchDaemon 特权 Helper、`:53` DNS Stub 与 Apple Silicon DMG 打包
 - [x] ✅ **Android Connect Client** —— 支持 Android 16+（API 36）与 HarmonyOS 7.0+（卓易通兼容）的原生移动客户端（`app.dodoplus`），Jetpack Compose + `dodo-mobile` UniFFI，16 KB 页对齐 APK
 - [ ] **Windows Connect Client** —— 近期计划：基于 [`oxiview`](https://github.com/oxiview/oxiview) Win32/D3D12 的原生自绘桌面客户端 + Wintun 特权服务 Helper
 - [ ] **iOS Connect Client** —— 近期计划：遵循 [`DESIGN_APP.md`](DESIGN_APP.md) 规范的 SwiftUI 原生移动客户端 + Network Extension（`NEPacketTunnelProvider`）+ `dodo-mobile` UniFFI
@@ -282,7 +282,7 @@ sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
 
 | 组件 / 平台 | 当前状态 | 原生技术栈与覆盖范围 |
 | --- | --- | --- |
-| ✅ **macOS Connect Client**（`aarch64` 与 `x86_64`） | **已完整交付** | 基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 Metal GPU 原生自绘桌面端（`DodoPlus.app`）、`utun` + `SCM_RIGHTS` LaunchDaemon Helper、`:53` DNS Stub、通用 DMG 与签名公证脚本 |
+| ✅ **macOS Connect Client**（`aarch64` 与 `x86_64`） | **已完整交付** | 基于 [`oxiview`](https://github.com/oxiview/oxiview) 的 Metal GPU 原生自绘桌面端（`DodoPlus.app`）、`utun` + `SCM_RIGHTS` LaunchDaemon Helper、`:53` DNS Stub、arm64 DMG 与签名公证脚本 |
 | ✅ **Android Connect Client**（`Android 16+` API 36 与 `HarmonyOS 7.0+` 卓易通兼容） | **已完整交付（源码 APK）** | `arm64-v8a` 与 `x86_64` 16 KB 对齐 APK，Kotlin + Jetpack Compose + `crates/dodo-mobile` UniFFI；卓易通接管容器内 Android 应用。[移动端设计](DESIGN_APP.md) · [客户端架构](docs/android-client.md) |
 | **Windows Connect Client**（`x86_64` 与 `arm64`） | **近期计划** | 纯领域客户端与 UI 代码已具备跨平台可移植性；推进 Win32/D3D12 `oxiview` 原生桌面窗口与 Wintun 特权服务后端 |
 | **iOS Connect Client**（`arm64`） | **近期计划** | 共享 [`DESIGN_APP.md`](DESIGN_APP.md) 移动交互规范，采用 SwiftUI + Network Extension（`NEPacketTunnelProvider`）复用 `crates/dodo-mobile` UniFFI 核心 |

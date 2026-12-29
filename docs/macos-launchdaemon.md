@@ -5,7 +5,7 @@ Install `dodo-helper` and `dodo-dns-stub` once as system LaunchDaemons. After th
 ## User path (preferred)
 
 ```bash
-./scripts/package-macos-dmg.sh          # universal Release App + Helpers + DMG
+./scripts/package-macos-dmg.sh          # Apple Silicon (arm64) Release App + Helpers + DMG
 # open target/dmg/DodoPlus-macos.dmg → drag to Applications → Connect once (admin)
 # 钉钉/浏览器下载若提示「已损坏」：xattr -cr /Applications/DodoPlus.app
 ```

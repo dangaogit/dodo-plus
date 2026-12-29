@@ -30,7 +30,7 @@ UI 绿色、ping 成功、短连接 Docker 验收均不能单独证明慢流隔�
 **用户主路径（推荐）：**
 
 ```bash
-./scripts/package-macos-dmg.sh    # 通用二进制 Release App + DMG
+./scripts/package-macos-dmg.sh    # Apple Silicon（arm64）Release App + DMG
 # 打开 target/dmg/DodoPlus-macos.dmg → 拖到 Applications → Connect 一次（管理员密码）
 # 钉钉/浏览器若提示「已损坏」：xattr -cr /Applications/DodoPlus.app
 ```

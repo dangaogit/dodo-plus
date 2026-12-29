@@ -30,6 +30,8 @@ export DODO_NOTARY_PROFILE=dodo-notary
 
 ## App + DMG (preferred distribution)
 
+Both packaging commands build only the Apple Silicon target (`aarch64-apple-darwin`). The script checks that the app, client, helper and DNS stub each contain only `arm64` before creating the DMG.
+
 ```bash
 export DODO_SIGN_IDENTITY="Developer ID Application: …"
 export DODO_NOTARY_PROFILE=dodo-notary
@@ -37,7 +39,7 @@ export DODO_NOTARY_PROFILE=dodo-notary
 # → target/dmg/DodoPlus-macos.dmg (App embeds Helpers; first Connect installs LaunchDaemons)
 ```
 
-Unsigned local package (universal App + Helpers: arm64 + x86_64):
+For local testing, build an ad-hoc signed app in an unsigned DMG.
 
 ```bash
 ./scripts/package-macos-dmg.sh
@@ -45,7 +47,7 @@ Unsigned local package (universal App + Helpers: arm64 + x86_64):
 
 ## Gatekeeper 「已损坏」after DingTalk / browser download
 
-Modern macOS reports **“DodoPlus 已损坏，无法打开”** for a quarantined app that is ad-hoc signed or whose seal is invalid. This is Gatekeeper, not a corrupt file. Intel and Apple Silicon behave the same once `com.apple.quarantine` is set (钉钉 / 浏览器 / AirDrop).
+Modern macOS reports **“DodoPlus 已损坏，无法打开”** for a quarantined app that is ad-hoc signed or whose seal is invalid. Downloads via browsers, DingTalk or AirDrop can set `com.apple.quarantine`.
 
 After dragging to `/Applications`:
 

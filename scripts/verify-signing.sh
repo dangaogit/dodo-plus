@@ -11,7 +11,7 @@ test -x scripts/sign-and-notarize-app.sh
 test -x scripts/build-helper-pkg.sh
 test -x scripts/package-macos-dmg.sh
 test -x scripts/embed-app-helpers.sh
-test -f scripts/lib/macos-universal-bins.sh
+test -f scripts/lib/git-version.sh
 test -x deploy/macos/fix-gatekeeper.command
 test -f deploy/macos/OPEN-IF-DAMAGED.txt
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Release universal DodoPlus.app (pure-Rust oxiview UI + helpers) and create DMG.
+# Build a Release DMG for Apple Silicon (arm64 app and helpers).
 #
 # Usage:
 #   ./scripts/package-macos-dmg.sh
@@ -9,8 +9,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-# shellcheck source=lib/macos-universal-bins.sh
-source "${ROOT}/scripts/lib/macos-universal-bins.sh"
 
 DO_SIGN=0
 while [[ $# -gt 0 ]]; do
@@ -40,14 +38,21 @@ DMG_PATH="${OUT_DIR}/DodoPlus-macos.dmg"
 DMG_SIGNED_PATH="${OUT_DIR}/DodoPlus-macos-signed.dmg"
 APP_SRC="${OUT_DIR}/${APP_NAME}.app"
 
-echo "==> [1/4] cargo universal (arm64 + x86_64 ui/client/helper/dns-stub)"
-dodo_build_macos_universal_bins release
-UNI_BIN="${ROOT}/target/universal-apple-darwin/release"
+# Pin the target even when the packaging shell runs under Rosetta.
+TARGET="aarch64-apple-darwin"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
+BIN_DIR="${TARGET_DIR}/${TARGET}/release"
+echo "==> [1/4] build Apple Silicon binaries (${TARGET})"
+if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -Fxq "${TARGET}"; then
+  rustup target add "${TARGET}"
+fi
+cargo build --locked --release --target "${TARGET}" --target-dir "${TARGET_DIR}" \
+  -p dodo-ui -p dodo-client -p dodo-helper -p dodo-dns-stub
 
-echo "==> [2/4] assemble universal DodoPlus.app"
+echo "==> [2/4] assemble DodoPlus.app"
 rm -rf "${APP_SRC}"
 mkdir -p "${APP_SRC}/Contents/MacOS" "${APP_SRC}/Contents/Resources"
-cp "${UNI_BIN}/dodo-plus" "${APP_SRC}/Contents/MacOS/DodoPlus"
+cp "${BIN_DIR}/dodo-plus" "${APP_SRC}/Contents/MacOS/DodoPlus"
 chmod 0755 "${APP_SRC}/Contents/MacOS/DodoPlus"
 if [[ ! -f "${ROOT}/deploy/macos/AppIcon.icns" && -f "${ROOT}/logo.png" ]]; then
   echo "==> generate deploy/macos/AppIcon.icns"
@@ -76,13 +81,15 @@ cat >"${APP_SRC}/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> [3/4] embed universal helpers into App (signs helpers + writes version stamp + signs bundle)"
-chmod +x "${ROOT}/scripts/embed-app-helpers.sh"
-"${ROOT}/scripts/embed-app-helpers.sh" "${APP_SRC}" release "${UNI_BIN}"
-dodo_require_universal "${APP_SRC}/Contents/MacOS/DodoPlus"
-dodo_require_universal "${APP_SRC}/Contents/Helpers/dodo-helper"
-dodo_require_universal "${APP_SRC}/Contents/Helpers/dodo-dns-stub"
-dodo_require_universal "${APP_SRC}/Contents/Helpers/dodo-client"
+echo "==> [3/4] embed helpers and verify arm64 bundle"
+"${ROOT}/scripts/embed-app-helpers.sh" "${APP_SRC}" release "${BIN_DIR}"
+for bin in "${APP_SRC}/Contents/MacOS/DodoPlus" "${APP_SRC}/Contents/Helpers/"{dodo-helper,dodo-dns-stub,dodo-client}; do
+  archs="$(lipo -archs "${bin}")"
+  if [[ "${archs}" != arm64 ]]; then
+    echo "error: expected arm64 only in ${bin}, found ${archs}" >&2
+    exit 1
+  fi
+done
 codesign --verify --deep --strict "${APP_SRC}"
 
 if [[ "${DO_SIGN}" -eq 1 ]]; then

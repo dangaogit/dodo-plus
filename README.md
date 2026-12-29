@@ -219,7 +219,7 @@ On your Mac, inside the cloned `dodo-plus` directory, build `DodoPlus.app` from 
 # Fast release build into target/release/DodoPlus.app and launch immediately
 ./scripts/rebuild-macos-app.sh --release --embed-helpers --open
 
-# Or package a universal (Apple Silicon + Intel) DMG at target/dmg/DodoPlus-macos.dmg
+# Package the Apple Silicon (arm64) app and helpers at target/dmg/DodoPlus-macos.dmg
 ./scripts/package-macos-dmg.sh
 ```
 
@@ -273,7 +273,7 @@ When the GeoIP asset is absent, the script checks `$DODO_GEOIP_DB` then `~/.conf
 
 ### Connect Client Milestones
 
-- [x] ✅ **macOS Connect Client** — Native [`oxiview`](https://github.com/oxiview/oxiview) Metal GPU desktop app (`DodoPlus.app`), privileged LaunchDaemon helper, `:53` DNS stub, and universal DMG packaging
+- [x] ✅ **macOS Connect Client** — Native [`oxiview`](https://github.com/oxiview/oxiview) Metal GPU desktop app (`DodoPlus.app`), privileged LaunchDaemon helper, `:53` DNS stub, and Apple Silicon DMG packaging
 - [x] ✅ **Android Connect Client** — Native Android 16+ (API 36) & HarmonyOS 7.0+ (via DroiTong / 卓易通) mobile app (`app.dodoplus`), Jetpack Compose + `dodo-mobile` UniFFI, 16 KB page-aligned APK
 - [ ] **Windows Connect Client** — Short-term roadmap: native [`oxiview`](https://github.com/oxiview/oxiview) Win32/D3D12 desktop app + Wintun privileged service helper
 - [ ] **iOS Connect Client** — Short-term roadmap: native SwiftUI mobile app following [`DESIGN_APP.md`](DESIGN_APP.md) + Network Extension (`NEPacketTunnelProvider`) + `dodo-mobile` UniFFI
@@ -282,7 +282,7 @@ When the GeoIP asset is absent, the script checks `$DODO_GEOIP_DB` then `~/.conf
 
 | Component / Platform | Status | Stack & Coverage |
 | --- | --- | --- |
-| ✅ **macOS Connect Client** (`aarch64` & `x86_64`) | **Complete** | Native [`oxiview`](https://github.com/oxiview/oxiview) Metal GPU UI (`DodoPlus.app`), `utun` + `SCM_RIGHTS` LaunchDaemon helper, `:53` DNS stub, universal DMG & notarization scripts |
+| ✅ **macOS Connect Client** (`aarch64` & `x86_64`) | **Complete** | Native [`oxiview`](https://github.com/oxiview/oxiview) Metal GPU UI (`DodoPlus.app`), `utun` + `SCM_RIGHTS` LaunchDaemon helper, `:53` DNS stub, arm64 DMG & notarization scripts |
 | ✅ **Android Connect Client** (`Android 16+` API 36 & `HarmonyOS 7.0+` via DroiTong / 卓易通) | **Complete (Source APK)** | `arm64-v8a` & `x86_64` 16 KB aligned APK, Kotlin + Jetpack Compose + `crates/dodo-mobile` UniFFI. DroiTong capture covers Android apps inside the container. [Mobile design](DESIGN_APP.md) · [Client architecture](docs/android-client.md) |
 | **Windows Connect Client** (`x86_64` & `arm64`) | **Planned (Next)** | Pure-domain client/UI compiles portably; native Win32/D3D12 `oxiview` desktop UI + Wintun privileged helper service |
 | **iOS Connect Client** (`arm64`) | **Planned (Next)** | Shared [`DESIGN_APP.md`](DESIGN_APP.md) mobile UX + SwiftUI shell + Network Extension (`NEPacketTunnelProvider`) backed by `crates/dodo-mobile` UniFFI |
