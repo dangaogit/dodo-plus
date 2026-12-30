@@ -2273,6 +2273,7 @@ async fn inject_dns_until_match(
 ) -> Result<dns_stub::DnsAResolution> {
     use dodo_core::{FRAME_TYPE_IP, view_udp_v4};
 
+    let query = view_udp_v4(pkt).context("parse tunnel DNS query")?;
     tunnel::send_ip_frame_framed(&mut streams.send, pkt, streams.capsules, false).await?;
     let deadline = tokio::time::Instant::now() + TUNNEL_DNS_WAIT;
     loop {
@@ -2296,7 +2297,12 @@ async fn inject_dns_until_match(
         let Ok(udp) = view_udp_v4(&reply) else {
             continue;
         };
-        if udp.src_port != 53 {
+        // This stream can contain late replies, and the resolver may use a custom port.
+        if udp.src != query.dst
+            || udp.src_port != query.dst_port
+            || udp.dst != query.src
+            || udp.dst_port != query.src_port
+        {
             continue;
         }
         match dns_stub::match_a_resolution(&udp.payload, id, name) {

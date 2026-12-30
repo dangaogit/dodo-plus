@@ -23,6 +23,9 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+        with:
+          # v3 also requests the obsolete "tools" package by default.
+          packages: platform-tools
       - name: Install SDK and NDK
         run: |
           sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;$NDK_VERSION"

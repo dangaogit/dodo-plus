@@ -360,9 +360,12 @@ mod mock_pair_tests {
         let handoff = tokio::task::spawn_blocking(move || {
             let (stream, _) = listener.accept().unwrap();
             dodo_helper::send_fd(&stream, tun.as_raw_fd()).unwrap();
+            // On macOS, closing this endpoint before recvmsg completes can
+            // leave the other end of the datagram pair permanently unwritable.
+            tun
         });
         let fd = receive_mock_tun(path).await.unwrap();
-        handoff.await.unwrap();
+        drop(handoff.await.unwrap());
         peer.set_nonblocking(true).unwrap();
         let peer = tokio::net::UnixDatagram::from_std(peer).unwrap();
         let (_client, _server, conn, server_conn) = crate::proxy_test_support::quic_pair(4).await;

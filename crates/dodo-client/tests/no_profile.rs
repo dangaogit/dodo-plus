@@ -238,6 +238,9 @@ fn control_socket_recovers_without_replacing_session_or_foreign_listener() {
     let mut client = Client::start(None, &[]);
     let path = client.dir.join("control.sock");
     let mut existing = UnixStream::connect(&path).unwrap();
+    // connect() can succeed while bind_control is still checking the socket
+    // path. Wait for the accept loop before simulating external cleanup.
+    assert_eq!(client.request("ping")["op"], "pong");
     for name in ["control.sock", "control.sock.pid", "control.sock.lock"] {
         std::fs::remove_file(client.dir.join(name)).unwrap();
     }

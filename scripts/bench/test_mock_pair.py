@@ -71,13 +71,17 @@ def check(transport):
             connect.start()
             with listener.accept()[0] as handoff:
                 handoff.sendmsg([b'\0'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [tun.fileno()]))])
-            tun.close()
             connect.join(20)
             assert result and result[0].get('connected'), result
+            # Keep the original endpoint alive until the client has received
+            # the descriptor. Closing it during SCM_RIGHTS handoff races on macOS.
+            tun.close()
+            # Echo a numeric destination outside the synthetic Fake-IP pool.
+            destination = socket.inet_aton('203.0.113.1')
             # A DNS query in an IPv4/UDP packet; UDP checksum zero is legal on IPv4.
             query = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04test\x07invalid\x00\x00\x01\x00\x01'
             udp = struct.pack('!HHHH', 31000, 53, 8 + len(query), 0) + query
-            ip = bytearray(struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20+len(udp), 1, 0, 64, 17, 0, socket.inet_aton('10.8.0.2'), socket.inet_aton('198.18.0.1')))
+            ip = bytearray(struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20+len(udp), 1, 0, 64, 17, 0, socket.inet_aton('10.8.0.2'), destination))
             total = sum(struct.unpack('!10H', ip))
             while total >> 16:
                 total = (total & 65535) + (total >> 16)
@@ -102,7 +106,7 @@ def check(transport):
             status = rpc('get_status')
             assert status['bytes_up'] >= len(ip) + len(udp), status
             assert status['bytes_down'] >= len(ip) + len(udp), status
-            assert packet[20:24] == socket.inet_aton('198.18.0.1')
+            assert packet[20:24] == destination
             assert rpc('disconnect').get('connected') is False
             print(f'PASS {transport}: DNS-port echo through SCM_RIGHTS + tunnel pump; {out}')
         finally:

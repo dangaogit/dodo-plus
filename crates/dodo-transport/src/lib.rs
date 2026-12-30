@@ -2599,7 +2599,7 @@ mod tests {
 
     #[tokio::test]
     async fn h2_refused_stream_flood_triggers_enhance_your_calm() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         tokio::time::timeout(Duration::from_secs(5), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -2637,8 +2637,9 @@ mod tests {
                         break;
                     }
                 }
-                let mut sink = [0u8; 512];
-                let _ = raw_c.read(&mut sink).await;
+                // The first read could return only SETTINGS. Keep the socket
+                // alive until the server reports its HTTP/2 error below.
+                raw_c
             });
 
             let mut h2_s = h2::server::Builder::new()
@@ -2659,7 +2660,7 @@ mod tests {
             };
             assert_eq!(err.reason(), Some(h2::Reason::ENHANCE_YOUR_CALM));
             drop(held);
-            let _ = client_task.await;
+            drop(client_task.await.unwrap());
         })
         .await
         .unwrap();

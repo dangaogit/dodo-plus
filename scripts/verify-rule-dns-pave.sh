@@ -31,29 +31,31 @@ STUB_LISTEN=127.0.0.1:18553
 LISTEN=127.0.0.1:4467
 rm -f "${HELPER}" "${CONTROL}"
 
-./target/debug/dodo-server --listen "${LISTEN}" >/tmp/dodo-server-dns-pave.log 2>&1 &
+# The PROXY lookup reaches the loopback fixture through this test server.
+./target/debug/dodo-server --listen "${LISTEN}" --datapath udp --allow-local-egress \
+  >/tmp/dodo-server-dns-pave.log 2>&1 &
 SPID=$!
 ./target/debug/dodo-helper --sock "${HELPER}" --mock-tun --replace \
   >/tmp/dodo-helper-dns-pave.log 2>&1 &
 HPID=$!
 
 RULES_YAML=$(mktemp)
-cat >"${RULES_YAML}" <<'EOF'
+cat >"${RULES_YAML}" <<EOF
 mode: rule
 default_outbound: DIRECT
 outbounds:
   - name: DIRECT
     type: direct
-    dns_server: 114.114.114.114
+    dns_server: "${STUB_LISTEN}"
   - name: PROXY
     type: tunnel
-    dns_server: 8.8.8.8
+    dns_server: "${STUB_LISTEN}"
 dns:
   default:
-    server: 114.114.114.114
+    server: "${STUB_LISTEN}"
     via: DIRECT
 rules:
-  - domain: google.com
+  - domain: tunnel.fixture.test
     outbound: PROXY
 EOF
 
@@ -68,17 +70,17 @@ DODO_DNS_PAVE=1 DODO_ROUTE_DEST=198.51.100.99 DODO_ROUTE_GATEWAY=10.0.0.1 \
   >/tmp/dodo-client-dns-pave.log 2>&1 &
 CPID=$!
 
+# Act as a standalone upstream for both outbounds. Never send misses back
+# to the client or forward them to public resolvers.
 ./target/debug/dodo-dns-stub \
-  --listen "${STUB_LISTEN}" \
-  --control-sock "${CONTROL}" \
-  --records-file fixtures/dns-records.txt \
+  --listen "${STUB_LISTEN}" --test-fixtures --no-forward \
   >/tmp/dodo-dns-stub-dns-pave.log 2>&1 &
 DPID=$!
 
 for _ in $(seq 1 50); do [[ -S "${CONTROL}" ]] && break; sleep 0.05; done
 
 CONTROL="${CONTROL}" RULES_YAML="${RULES_YAML}" STUB_LISTEN="${STUB_LISTEN}" python3 - <<'PY'
-import json, os, socket, subprocess, time
+import json, os, socket, time
 
 path = os.environ["CONTROL"]
 rules = open(os.environ["RULES_YAML"]).read()
@@ -98,6 +100,21 @@ def req(obj):
     s.close()
     return json.loads(buf.split(b"\n", 1)[0])
 
+def get_routes():
+    n = req({"op": "get_netcfg"})
+    assert n.get("op") == "netcfg" and n["mock"], n
+    return n["routes"]
+
+def wait_for_route(ip, present):
+    deadline = time.monotonic() + 5
+    while True:
+        routes = get_routes()
+        if (ip in routes) == present:
+            return routes
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"expected {ip} present={present}, got {routes}")
+        time.sleep(0.1)
+
 r = req({"op": "connect"})
 assert r.get("connected") is True, r
 assert (r.get("tun_name") or "").startswith("mock") or r.get("tun_name"), r
@@ -111,51 +128,44 @@ assert r.get("op") == "ok", r
 # Direct notify: PROXY domain A → paved
 r = req({
     "op": "notify_dns_answers",
-    "domain": "www.google.com",
-    "ips": ["142.251.45.14", "10.0.0.9"],
+    "domain": "tunnel.fixture.test",
+    "ips": ["203.0.113.10", "10.0.0.9"],
 })
 assert r.get("op") == "ok", r
-n = req({"op": "get_netcfg"})
-routes = n.get("routes") or []
-assert "142.251.45.14" in routes, routes
+routes = get_routes()
+assert "203.0.113.10" in routes, routes
 assert "10.0.0.9" not in routes, routes  # private skipped
 
 # dns_query routing decision (outbound-aware)
-dq = req({"op": "dns_query", "name": "www.google.com"})
+dq = req({"op": "dns_query", "name": "tunnel.fixture.test"})
 assert dq.get("op") == "dns_query_result", dq
 assert dq.get("via_tunnel") is True, dq
 assert dq.get("outbound") == "PROXY", dq
-assert "8.8.8.8" in (dq.get("upstream") or "") or "1.1.1.1" in (dq.get("upstream") or "") or dq.get("ips"), dq
+assert dq["upstream"] in (stub, "fake-ip") and dq["ips"], dq
+# Fake-IP sessions resolve the real A record in the background.
+wait_for_route("198.51.100.10", True)
 
-dq2 = req({"op": "dns_query", "name": "www.baidu.com"})
+dq2 = req({"op": "dns_query", "name": "direct.fixture.test"})
 assert dq2.get("op") == "dns_query_result", dq2
 assert dq2.get("via_tunnel") is False, dq2
 assert dq2.get("outbound") == "DIRECT", dq2
+assert dq2["upstream"] == stub and dq2["ips"] == ["198.51.100.20"], dq2
 
 # DIRECT domain → not paved
 r = req({
     "op": "notify_dns_answers",
-    "domain": "baidu.com",
-    "ips": ["39.156.66.10"],
+    "domain": "direct.fixture.test",
+    "ips": ["203.0.113.20"],
 })
 assert r.get("op") == "ok", r
-n = req({"op": "get_netcfg"})
-routes = n.get("routes") or []
-assert "39.156.66.10" not in routes, routes
-
-# Stub → control pave path (static fixture example.com is DIRECT by default)
-# Add PROXY for tunnel.fixture.test via notify after dig
-host, port = stub.split(":")
-# dig may be unavailable; use client resolve against stub then notify already covered.
-# End-to-end: dig A for a name we mark PROXY via config — use google via notify only.
+routes = get_routes()
+assert "203.0.113.20" not in routes and "198.51.100.20" not in routes, routes
 
 r = req({"op": "disconnect"})
 assert r.get("op") in ("ok", "state"), r
-# After disconnect, ResetNetcfg clears paved DNS routes
-time.sleep(0.2)
-n = req({"op": "get_netcfg"})
-routes = n.get("routes") or []
-assert "142.251.45.14" not in routes, routes
+# macOS keeps capture for a 2s reconnect grace before ResetNetcfg.
+routes = wait_for_route("203.0.113.10", False)
+assert "198.51.100.10" not in routes, routes
 print("dns pave ok")
 PY
 
