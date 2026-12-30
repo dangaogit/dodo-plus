@@ -784,7 +784,7 @@ async fn tun_dispatch_slot(
                         dst: p.dst,
                         dport: p.dst_port,
                     }) {
-                        relay.try_handle(packet)?;
+                        relay.try_handle_with_reset(packet, delivery::rst_tcp)?;
                         continue;
                     }
                 }
@@ -824,7 +824,7 @@ async fn tun_dispatch_slot(
             match action {
                 L3Action::TcpPending => {
                     if let Some((relay, _)) = &pending {
-                        relay.try_handle(packet)?;
+                        relay.try_handle_with_reset(packet, delivery::rst_tcp)?;
                     }
                 }
                 L3Action::RejectV6 => {
@@ -837,18 +837,14 @@ async fn tun_dispatch_slot(
                 }
                 L3Action::Tunnel => {
                     let Some(ref session) = session else {
-                        if dodo_core::view_tcp_v4(packet)
-                            .is_ok_and(|p| p.flags & dodo_core::TCP_SYN != 0)
-                        {
-                            if let Some(rst) = flow_mux::reset_for(packet) {
-                                let _ = direct_tx.try_send(rst);
-                            }
+                        if let Some(rst) = delivery::rst_tcp(packet) {
+                            let _ = direct_tx.try_send(rst);
                         }
                         continue;
                     };
                     if session.tcp_connect && flow_mux::ipv4_is_tcp(packet) {
                         if let Some(relay) = &tunnel_tcp {
-                            if let Err(e) = relay.try_handle(packet) {
+                            if let Err(e) = relay.try_handle_with_reset(packet, delivery::rst_tcp) {
                                 warn!(error = %e, "tunnel TCP relay");
                             }
                         }
@@ -911,7 +907,7 @@ async fn tun_dispatch_slot(
                     drop(session);
                     if let Some(ref relay) = tcp {
                         health.reader.mark(3);
-                        if let Err(e) = relay.try_handle(packet) {
+                        if let Err(e) = relay.try_handle_with_reset(packet, delivery::rst_tcp) {
                             warn!(error = %e, "direct tcp relay");
                             if let Some(rst) = delivery::rst_tcp(packet) {
                                 let _ = direct_tx.try_send(rst);
@@ -1789,6 +1785,71 @@ mod proxy_tests {
                 Err(e) => panic!("simulated TUN send: {e}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn handover_resets_unowned_tcp_during_hold_and_after_reconnect() {
+        use dodo_core::{TCP_ACK, TCP_RST, build_tcp_v4, parse_tcp_v4};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, server) = h2_pair().await;
+            let (streams, _server_streams) = tokio::try_join!(
+                tunnel::open_tunnel_framed(&client, false),
+                server.accept_stream(StreamKind::Ip)
+            )
+            .unwrap();
+            let (tun, peer) = tun_pair();
+            let cfg = dodo_core::Config::example();
+            let engine = dodo_core::RuleEngine::from_config(&cfg).unwrap();
+            let delivery = DeliveryHandle::from_parts(cfg, engine, None);
+            delivery.set_mode(dodo_core::Mode::Global);
+            let opts = PumpOpts {
+                tun_framing: Default::default(),
+                socket_protector: None,
+                virtual_dns: None,
+                traffic: Default::default(),
+                health: Default::default(),
+                delivery,
+                ifindex: Some(crate::direct_udp::tests::loopback_index()),
+                quic: Some(client),
+                tcp_connect: true,
+                connect_host: false,
+                fake_zone: None,
+                fake_udp: None,
+                sni_peek: false,
+            };
+            // A physical handover starts a new reader with empty relay tables
+            // on the retained descriptor. Applications still have old sockets.
+            let (pump, session) = start_capture(tun, None, opts.clone());
+            let mut stale = parse_tcp_v4(&syn(42000)).unwrap();
+            stale.seq += 1;
+            stale.ack = 42;
+            stale.payload = b"retry".to_vec();
+            for next in [None, Some(streams)] {
+                if let Some(streams) = next {
+                    session.install(streams, &opts);
+                }
+                for dst in ["8.8.8.8", "127.0.0.1", "198.18.0.2"] {
+                    stale.dst = dst.parse().unwrap();
+                    // An incoming reset must never elicit another reset.
+                    stale.flags = TCP_RST;
+                    send_tun(&peer, &build_tcp_v4(&stale).unwrap()).await;
+                    stale.flags = TCP_ACK;
+                    stale.ack += 1;
+                    send_tun(&peer, &build_tcp_v4(&stale).unwrap()).await;
+                    let mut reply = [0; 1500];
+                    let n = peer.recv(&mut reply).await.unwrap();
+                    let rst = parse_tcp_v4(&reply[4..n]).unwrap();
+                    assert_eq!(
+                        (rst.flags, rst.seq, rst.src),
+                        (TCP_RST, stale.ack, stale.dst)
+                    );
+                }
+            }
+            pump.abort();
+            let _ = pump.await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

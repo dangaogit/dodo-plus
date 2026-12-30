@@ -6,7 +6,7 @@
 |----|-------|---------|
 | D1 | Own VPN platform | Yes — QUIC/HTTP/3 + TLS-TCP server + clients |
 | D2 | Stack | Pure Rust workspace (core, transport, bridge, client, server, helper, dns-stub, bench, desktop UI) |
-| D3 | Desktop Connect clients | macOS and Windows share [Linear Precision](../DESIGN.md) `.oxi` views and `theme.toml` in `crates/dodo-ui`. [Windows](windows-client.md) packages include the native `oxiview 0.0.1-alpha.4` Win32/D3D12 UI with automatic WARP/CPU fallback. Closing the window keeps the app in the system tray. Relaunching restores the running instance. |
+| D3 | Desktop Connect clients | macOS and Windows share [Linear Precision](../DESIGN.md) `.oxi` views and `theme.toml` in `crates/dodo-ui`. [Windows](windows-client.md) packages include the native `oxiview 0.0.1-beta.2` Win32/D3D12 UI with automatic WARP/CPU fallback. Closing the window keeps the app in the system tray. Relaunching restores the running instance. |
 | D4 | Mobile App UI & Connect clients | Mobile UI governed by [`DESIGN_APP.md`](../DESIGN_APP.md) (OpenVPN Connect paradigm, Stitch `projects/13699528872484726557`, shared across Android/iOS/mobile); ✅ **Android Connect Client** (`Android 16+ minSdk 36` & `HarmonyOS 7.0+` via DroiTong) shipped via Jetpack Compose + `crates/dodo-mobile` UniFFI ([`docs/android-client.md`](android-client.md)); **iOS Connect Client** (`NEPacketTunnelProvider` + SwiftUI + `dodo-mobile` UniFFI) planned next |
 | D5 | Brand icons | macOS, Windows and Android share the dog and plus mark from [`logo.png`](../logo.png). Windows executables and Setup use [`AppIcon.ico`](../deploy/windows/AppIcon.ico). Android notifications and Quick Settings use [a monochrome vector](../android/app/src/main/res/drawable/dodo.xml). |
 

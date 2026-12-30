@@ -1,7 +1,7 @@
 //! Userspace Delivery: classify L3 then TUNNEL / DIRECT / REJECT.
 
 #[cfg(test)]
-use dodo_core::ipv4_tcp::parse_tcp_v4;
+use dodo_core::ipv4_tcp::{TcpV4Packet, build_tcp_v4, parse_tcp_v4};
 
 use dodo_core::lru::LruMap;
 use dodo_core::tcp_relay::FlowKey;
@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use dodo_core::classify::{Delivery, classify_geo, ipv4_l3_dest};
 use dodo_core::ipv4_icmp::echo_reply_v4;
-use dodo_core::ipv4_tcp::{TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TcpV4Packet, build_tcp_v4};
+use dodo_core::ipv4_tcp::{TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN};
 use dodo_core::{Config, DnsIdent, GeoDb, Mode, RuleEngine};
 
 const FLOW_CAP: usize = 4096;
@@ -352,21 +352,13 @@ pub fn direct_icmp_reply(packet: &[u8]) -> Option<Vec<u8>> {
     echo_reply_v4(packet).ok().flatten()
 }
 
-/// RST the TCP flow toward the tun client. Bind/relay failure must not fall through to Tunnel.
+/// Reset the TCP flow toward the TUN client. Established sockets require
+/// SEQ = SEG.ACK, whereas a fresh SYN needs RST+ACK.
 pub fn rst_tcp(packet: &[u8]) -> Option<Vec<u8>> {
-    let pkt = dodo_core::ipv4_tcp::view_tcp_v4(packet).ok()?;
-    let rst = TcpV4Packet {
-        src: pkt.dst,
-        dst: pkt.src,
-        src_port: pkt.dst_port,
-        dst_port: pkt.src_port,
-        seq: 0,
-        ack: pkt.seq.wrapping_add(1),
-        flags: TCP_RST | TCP_ACK,
-        window: 0,
-        payload: Vec::new(),
-    };
-    build_tcp_v4(&rst).ok()
+    if !dodo_core::verify_tcp_v4_checksums(packet) {
+        return None;
+    }
+    crate::flow_mux::reset_for(packet)
 }
 
 fn env_flag(name: &str) -> bool {

@@ -47,6 +47,24 @@ pub fn profile_credential_target(profile_yaml: &str) -> Option<String> {
     Some(format!("DodoPlus/v1/{}/{hash:032x}", profile.remote))
 }
 
+/// Legacy installations retain their existing key. Two profiles pointing at
+/// the same endpoint may use different accounts in the same user's vault.
+pub fn saved_credential_target(yaml: &str, id: Option<&str>) -> Option<String> {
+    let target = profile_credential_target(yaml)?;
+    match id {
+        None | Some("legacy") => Some(target),
+        Some(id) => Some(format!("{target}/{id}")),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub remote: String,
+    pub active: bool,
+}
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -181,6 +199,20 @@ pub enum ControlRequest {
     /// Import full client connection profile YAML (tls/auth/camouflage).
     ImportProfile {
         yaml: String,
+    },
+    ListProfiles,
+    /// Without an id create a new profile. Updates must identify the active profile.
+    SaveProfile {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        yaml: String,
+    },
+    SelectProfile {
+        id: String,
+    },
+    DeleteProfile {
+        id: String,
     },
     /// Export last imported / loaded connection profile YAML.
     GetProfile,
@@ -388,6 +420,14 @@ pub enum ControlResponse {
     /// Reply to `get_profile`.
     ProfileYaml {
         yaml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+    },
+    Profiles {
+        profiles: Vec<ProfileSummary>,
+        /// Retire this user's previous Windows vault entry on delete or identity change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retired_target: Option<String>,
     },
     /// Reply to `get_prefs` / `set_prefs`.
     Prefs {

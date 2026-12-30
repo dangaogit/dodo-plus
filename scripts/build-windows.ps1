@@ -36,7 +36,7 @@ if ($SkipUi -and $Installer) {
     throw 'Conflicting options: -Installer packages the oxiview desktop application and cannot be combined with -SkipUi.'
 }
 if ($Installer -and $Arch -eq 'aarch64') {
-    throw 'oxiview-bundler 0.0.1-alpha.5 currently packages Windows x86_64 installers only.'
+    throw 'oxiview-bundler 0.0.1-beta.2 currently packages Windows x86_64 installers only.'
 }
 if ($InstallerRevision -lt 1) {
     throw '-InstallerRevision must be >= 1.'

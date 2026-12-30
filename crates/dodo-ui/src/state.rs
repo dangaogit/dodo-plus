@@ -9,6 +9,7 @@ use crate::rules::{
     sync_cloud_from_config_yaml, username_from_profile_yaml, validate_sync_cloud_yaml,
 };
 use dodo_bridge::control::{CloudRuleInfo, ControlRequest, ControlResponse, DatapathHealth, DnsLogEntry};
+pub use dodo_bridge::control::ProfileSummary;
 use dodo_core::Mode;
 use dodo_core::capacity::ClientCapacity;
 use dodo_core::profile::TransportMode;
@@ -177,6 +178,17 @@ struct TrafficSample {
     down: u64,
 }
 
+// The worker returns requests in order. A failed transport/vault operation may
+// have committed, so wait for an authoritative catalog before unlocking writes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ProfileRefresh {
+    #[default]
+    Idle,
+    AwaitingCatalog,
+    AwaitingPrefs,
+    RetryOnPoll,
+}
+
 /// Complete reactive model owned by the window thread.
 #[derive(Clone)]
 pub struct AppModel {
@@ -268,7 +280,12 @@ pub struct AppModel {
     pub cap_conn_win: Signal<String>,
     pub capacity_msg: Signal<Option<String>>,
 
+    pub profiles: Signal<Vec<ProfileSummary>>,
+    pub profile_name: Signal<String>,
+    pub profile_busy: Signal<bool>,
+    profile_refresh: Rc<std::cell::Cell<ProfileRefresh>>,
     pub profile_yaml: Signal<String>,
+    loaded_profile_yaml: Rc<RefCell<String>>,
     pub profile_msg: Signal<Option<String>>,
     pub auth_user: Signal<String>,
     pub auth_pass: Signal<String>,
@@ -372,7 +389,12 @@ impl AppModel {
             cap_conn_win: signal(String::new())?,
             capacity_msg: signal(None)?,
 
+            profiles: signal(vec![])?,
+            profile_name: signal(String::new())?,
+            profile_busy: signal(false)?,
+            profile_refresh: Rc::default(),
             profile_yaml: signal(String::new())?,
+            loaded_profile_yaml: Rc::default(),
             profile_msg: signal(None)?,
             auth_user: signal(String::new())?,
             auth_pass: signal(String::new())?,
@@ -502,6 +524,18 @@ impl AppModel {
         let _ = self
             .profile_yaml
             .set("kind: client\nremote: hk.dodo.plus:4433\ntls:\n  mode: inline\nauth:\n  username: alice\n".into());
+        let _ = self.profiles.set(
+            [("香港 · 工作", "hk"), ("新加坡", "sg"), ("东京 · 备用", "jp")]
+                .into_iter()
+                .map(|(name, region)| ProfileSummary {
+                    id: region.into(),
+                    name: name.into(),
+                    remote: format!("{region}.dodo.plus:4433"),
+                    active: region == "hk",
+                })
+                .collect(),
+        );
+        let _ = self.profile_name.set("香港 · 工作".into());
         let _ = self.auth_user.set("alice".into());
         let _ = self.has_password.set(true);
     }
@@ -528,6 +562,7 @@ impl AppModel {
     }
 
     pub fn request_initial_sync(&self) {
+        self.bridge.send(RequestTag::ListProfiles, ControlRequest::ListProfiles);
         // Restore this user's credentials before displaying service status.
         #[cfg(windows)]
         self.bridge
@@ -598,6 +633,9 @@ impl AppModel {
     }
 
     pub(crate) fn connect(&self) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let _ = self.conn_state.set(ConnState::Connecting);
         self.bridge.send(RequestTag::Connect, ControlRequest::Connect);
         self.push_log(LogLevel::Info, LogModule::Core, "Connecting to Dodo server…");
@@ -609,6 +647,9 @@ impl AppModel {
     }
 
     pub fn set_mode(&self, mode: Mode) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let _ = self.routing_mode.set_if_changed(mode);
         self.bridge.send(RequestTag::SetMode, ControlRequest::SetMode { mode });
         self.push_log(LogLevel::Info, LogModule::Rule, format!("Mode -> {mode:?}"));
@@ -635,6 +676,9 @@ impl AppModel {
     }
 
     pub fn add_rule_from_form(&self) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let kind = self.new_rule_kind.get().unwrap_or(RuleKind::DomainSuffix);
         let raw_payload = self.new_rule_payload.get().unwrap_or_default();
         let payload = if kind == RuleKind::Match {
@@ -693,6 +737,9 @@ impl AppModel {
     }
 
     pub fn delete_rule(&self, id: &str) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let mut current = self.rules.get().unwrap_or_default();
         let Some(index) = current.iter().position(|r| r.id == id) else {
             return;
@@ -739,6 +786,9 @@ impl AppModel {
     }
 
     pub fn set_sync_cloud(&self, enabled: bool) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         self.update_sync_cloud(enabled);
         let _ = self.yaml_feedback.set(None);
         self.bridge.send(
@@ -793,6 +843,9 @@ impl AppModel {
     }
 
     pub fn apply_yaml_rules(&self) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let yaml = self.yaml_text.get().unwrap_or_default();
         let loc = self.locale.get().unwrap_or(Locale::Zh);
         let Ok(enabled) = validate_sync_cloud_yaml(&yaml) else {
@@ -906,6 +959,9 @@ impl AppModel {
     }
 
     pub fn pin_dns_domain(&self, suffix: String, outbound: &'static str) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         self.bridge.send(
             RequestTag::PinDomain {
                 suffix: suffix.clone(),
@@ -947,6 +1003,9 @@ impl AppModel {
     }
 
     pub fn save_transport_prefs(&self) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let mode = self.transport_mode.get().unwrap_or(TransportMode::Quic);
         let flush = self.flush_dns_on_start.get().unwrap_or(true);
         let choice = self.tcp_channels_choice.get().unwrap_or_else(|_| "auto".into());
@@ -983,6 +1042,9 @@ impl AppModel {
     }
 
     pub fn save_capacity_prefs(&self) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let loc = self.locale.get().unwrap_or(Locale::Zh);
         let mut cap = match self.build_capacity_from_inputs() {
             Ok(c) => c,
@@ -1054,7 +1116,69 @@ impl AppModel {
         })
     }
 
+    fn refresh_after_profile_change(&self, catalog: Option<Vec<ProfileSummary>>) {
+        self.profile_refresh.set(if catalog.is_some() {
+            ProfileRefresh::AwaitingPrefs
+        } else {
+            ProfileRefresh::AwaitingCatalog
+        });
+        let _ = self.profile_busy.set(self.bridge.is_live());
+        let profiles = catalog.unwrap_or_default();
+        let active = profiles.iter().find(|p| p.active);
+        let _ = self.endpoint.set(active.map(|p| p.remote.clone()));
+        let _ = self.profile_name.set(active.map(|p| p.name.clone()).unwrap_or_default());
+        let _ = self.profiles.set_if_changed(profiles);
+        let _ = self.auth_user.set(String::new());
+        let _ = self.auth_pass.set(String::new());
+        let _ = self.has_password.set(false);
+        let _ = self.auth_msg.set(None);
+        self.loaded_profile_yaml.borrow_mut().clear();
+        let _ = self.profile_yaml.set(String::new());
+        let _ = self.latency.set(None);
+        let _ = self.cloud_rules.set(vec![]);
+        let _ = self.rules.set(vec![]);
+        let _ = self.yaml_text.set(String::new());
+        let _ = self.last_error.set(None);
+        self.request_initial_sync();
+    }
+
+    fn change_profile(&self, tag: RequestTag, request: ControlRequest) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
+        if self.want_connected.get().unwrap_or(false)
+            || self.conn_state.get().unwrap_or_default().can_disconnect()
+        {
+            let loc = self.locale.get().unwrap_or(Locale::Zh);
+            let _ = self.profile_msg.set(Some(
+                loc.pick("请先断开连接，再管理配置。", "Disconnect before managing profiles.").into(),
+            ));
+            return;
+        }
+        let _ = self.profile_busy.set(self.bridge.is_live());
+        let _ = self.profile_msg.set(None);
+        self.bridge.send(tag, request);
+    }
+
+    pub fn switch_profile(&self, id: String) {
+        self.change_profile(RequestTag::SelectProfile, ControlRequest::SelectProfile { id });
+    }
+
+    pub fn delete_profile(&self, id: String) {
+        self.change_profile(RequestTag::DeleteProfile, ControlRequest::DeleteProfile { id });
+    }
+
     pub fn import_profile_yaml(&self) {
+        self.save_profile(None);
+    }
+
+    pub fn update_profile_yaml(&self) {
+        if let Some(profile) = self.profiles.get().unwrap_or_default().iter().find(|p| p.active) {
+            self.save_profile(Some(profile.id.clone()));
+        }
+    }
+
+    fn save_profile(&self, id: Option<String>) {
         let yaml = self.profile_yaml.get().unwrap_or_default();
         let trimmed = yaml.trim().to_string();
         if trimmed.is_empty() {
@@ -1065,13 +1189,57 @@ impl AppModel {
             ));
             return;
         }
-        self.bridge.send(
-            RequestTag::ImportProfile,
-            ControlRequest::ImportProfile { yaml: trimmed },
+        let name = self.profile_name.get().unwrap_or_default();
+        // A name-only update must not restore an outdated rules snapshot from
+        // the editor. Read after all queued rule edits, without touching drafts.
+        if let Some(id) = &id
+            && yaml == *self.loaded_profile_yaml.borrow()
+        {
+            self.change_profile(
+                RequestTag::RulesForProfileUpdate { id: id.clone(), name },
+                ControlRequest::GetConfigYaml,
+            );
+            return;
+        }
+        self.change_profile(
+            if id.is_some() { RequestTag::UpdateProfile } else { RequestTag::ImportProfile },
+            ControlRequest::SaveProfile { id, name, yaml: trimmed },
         );
     }
 
+    fn finish_profile_update(
+        &self,
+        id: String,
+        name: String,
+        response: Result<ControlResponse, String>,
+    ) -> Result<(), String> {
+        let loc = self.locale.get().unwrap_or_default();
+        let draft = self.profile_yaml.get().unwrap_or_default();
+        if draft != *self.loaded_profile_yaml.borrow()
+            || self.profile_name.get().unwrap_or_default() != name
+            || !self.profiles.with(|ps| ps.iter().any(|p| p.active && p.id == id)).unwrap_or(false)
+        {
+            return Err(loc.pick("配置已变更，请检查后重新保存。", "Profile changed. Review and save again.").into());
+        }
+        let rules = match response? {
+            ControlResponse::ConfigYaml { yaml } => yaml,
+            ControlResponse::Error { message, .. } => return Err(message),
+            _ => return Err(loc.pick("无法读取最新规则。", "Could not read the latest rules.").into()),
+        };
+        let mut profile = dodo_core::ClientProfile::from_yaml_str(&draft).map_err(|e| e.to_string())?;
+        profile.rules = Some(dodo_core::parse_config_yaml(&rules).map_err(|e| e.to_string())?);
+        let yaml = dodo_core::client_profile_to_yaml(&profile).map_err(|e| e.to_string())?;
+        self.change_profile(
+            RequestTag::UpdateProfile,
+            ControlRequest::SaveProfile { id: Some(id), name, yaml },
+        );
+        Ok(())
+    }
+
     pub fn save_credentials(&self) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let user = self.auth_user.get().unwrap_or_default().trim().to_string();
         let pass = self.auth_pass.get().unwrap_or_default();
         if user.is_empty() || pass.is_empty() {
@@ -1098,6 +1266,9 @@ impl AppModel {
     }
 
     pub fn toggle_flush_dns(&self, on: bool) {
+        if self.profile_busy.get().unwrap_or(false) {
+            return;
+        }
         let _ = self.flush_dns_on_start.set(on);
         let mode = self.transport_mode.get().unwrap_or(TransportMode::Quic);
         self.bridge.send(
@@ -1165,7 +1336,7 @@ impl AppModel {
         true
     }
 
-    fn handle_response(&self, tag: RequestTag, elapsed_ms: u64, res: Result<ControlResponse, String>) {
+    pub(crate) fn handle_response(&self, tag: RequestTag, elapsed_ms: u64, res: Result<ControlResponse, String>) {
         let loc = self.locale.get().unwrap_or(Locale::Zh);
         if matches!(
             tag,
@@ -1179,7 +1350,49 @@ impl AppModel {
             self.bridge
                 .send(RequestTag::PollCloudRules, ControlRequest::GetCloudRules);
         }
+        if let RequestTag::RulesForProfileUpdate { id, name } = tag {
+            let _ = self.profile_busy.set(false);
+            if let Err(message) = self.finish_profile_update(id, name, res) {
+                let _ = self.profile_msg.set(Some(message));
+            }
+            return;
+        }
+        let profile_change = matches!(
+            tag,
+            RequestTag::ImportProfile | RequestTag::UpdateProfile
+                | RequestTag::SelectProfile | RequestTag::DeleteProfile
+        );
+        if profile_change {
+            match &res {
+                // The service can commit before a Windows vault operation or IPC reply fails.
+                Err(_) => self.refresh_after_profile_change(None),
+                Ok(ControlResponse::Profiles { .. }) => {}
+                // A definite service rejection leaves the draft available for correction.
+                Ok(_) => { let _ = self.profile_busy.set(false); }
+            }
+        } else if matches!(tag, RequestTag::InitialPrefs) {
+            match self.profile_refresh.get() {
+                ProfileRefresh::AwaitingPrefs => {
+                    self.profile_refresh.set(ProfileRefresh::Idle);
+                    let _ = self.profile_busy.set(false);
+                }
+                ProfileRefresh::AwaitingCatalog => {
+                    self.profile_refresh.set(ProfileRefresh::RetryOnPoll);
+                }
+                _ => {}
+            }
+        } else if matches!(tag, RequestTag::PollStatus)
+            && matches!(&res, Ok(ControlResponse::Status { .. }))
+            && self.profile_refresh.get() == ProfileRefresh::RetryOnPoll
+        {
+            self.refresh_after_profile_change(None);
+        }
         if let Err(message) | Ok(ControlResponse::Error { message, .. }) = &res {
+            if profile_change || (matches!(tag, RequestTag::ListProfiles)
+                && self.profile_refresh.get() == ProfileRefresh::Idle)
+            {
+                let _ = self.profile_msg.set(Some(message.clone()));
+            }
             match tag {
                 RequestTag::ApplyYaml { .. } => {
                     let _ = self.yaml_feedback.set(Some(YamlFeedback {
@@ -1240,9 +1453,6 @@ impl AppModel {
                         out.push(format!("{} ({err})", loc.control_unavailable()));
                         let _ = self.diag_output.set(out);
                     }
-                    RequestTag::ImportProfile => {
-                        let _ = self.profile_msg.set(Some(err.clone()));
-                    }
                     RequestTag::SetCredentials { .. } => {
                         let _ = self.auth_msg.set(Some(err.clone()));
                     }
@@ -1295,9 +1505,6 @@ impl AppModel {
                             out.push(format!("error ({code}): {message}"));
                         }
                         let _ = self.diag_output.set(out);
-                    }
-                    RequestTag::ImportProfile => {
-                        let _ = self.profile_msg.set(Some(message.clone()));
                     }
                     RequestTag::SetCredentials { .. } => {
                         let _ = self.auth_msg.set(Some(message.clone()));
@@ -1435,7 +1642,27 @@ impl AppModel {
                     let _ = self.conn_state.set_if_changed(ConnState::Disconnected);
                 }
             }
-            Ok(ControlResponse::ProfileYaml { yaml }) => {
+            Ok(ControlResponse::Profiles { profiles, .. }) => {
+                if profile_change {
+                    self.refresh_after_profile_change(Some(profiles));
+                    let message = match tag {
+                        RequestTag::SelectProfile => loc.pick("配置已切换。", "Profile selected."),
+                        RequestTag::UpdateProfile => loc.pick("配置已更新。", "Profile updated."),
+                        RequestTag::DeleteProfile => loc.pick("配置已删除。", "Profile removed."),
+                        _ => loc.pick("配置已导入。", "Profile imported."),
+                    };
+                    let _ = self.profile_msg.set(Some(message.into()));
+                } else {
+                    let active = profiles.iter().find(|p| p.active);
+                    if self.profile_refresh.get() == ProfileRefresh::AwaitingCatalog {
+                        self.profile_refresh.set(ProfileRefresh::AwaitingPrefs);
+                        let _ = self.endpoint.set(active.map(|p| p.remote.clone()));
+                    }
+                    let _ = self.profile_name.set(active.map(|p| p.name.clone()).unwrap_or_default());
+                    let _ = self.profiles.set_if_changed(profiles);
+                }
+            }
+            Ok(ControlResponse::ProfileYaml { yaml, .. }) => {
                 if !yaml.trim().is_empty() {
                     if let Some(remote) = remote_from_profile_yaml(&yaml) {
                         let _ = self.endpoint.set(Some(remote));
@@ -1444,6 +1671,21 @@ impl AppModel {
                         && self.auth_user.get().unwrap_or_default().is_empty() {
                             let _ = self.auth_user.set(user);
                         }
+                    if let Some(active) = self.profiles.get().unwrap_or_default().iter().find(|p| p.active) {
+                        let _ = self.profile_name.set(active.name.clone());
+                    }
+                    // Legacy profiles may still carry inline secrets. Do not
+                    // duplicate them into a second profile through the editor.
+                    let yaml = if let Ok(mut profile) = dodo_core::ClientProfile::from_yaml_str(&yaml)
+                        && (profile.auth.password.is_some() || profile.auth.session_token.is_some())
+                    {
+                        profile.auth.password = None;
+                        profile.auth.session_token = None;
+                        dodo_core::client_profile_to_yaml(&profile).unwrap_or_default()
+                    } else {
+                        yaml
+                    };
+                    self.loaded_profile_yaml.replace(yaml.clone());
                     let _ = self.profile_yaml.set(yaml);
                 }
             }
@@ -1674,19 +1916,6 @@ impl AppModel {
                     let _ = self.rules.set(rules_from_config_yaml(&yaml));
                     let _ = self.sync_cloud.set_if_changed(sync_cloud_from_config_yaml(&yaml));
                     self.compile_feedback();
-                }
-                RequestTag::ImportProfile => {
-                    #[cfg(windows)]
-                    {
-                        let _ = self.has_password.set(false);
-                        let _ = self.auth_msg.set(None);
-                        let _ = self.auth_pass.set(String::new());
-                        let _ = self.auth_user.set(String::new());
-                    }
-                    let _ = self.profile_msg.set(Some(
-                        loc.pick("配置已导入。", "Profile imported.").into(),
-                    ));
-                    self.request_initial_sync();
                 }
                 RequestTag::SetCredentials { username } => {
                     let _ = self.auth_pass.set(String::new());

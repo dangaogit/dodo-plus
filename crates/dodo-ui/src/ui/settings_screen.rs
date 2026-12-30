@@ -1,7 +1,7 @@
 //! S6a/S6b Settings screen: Transport (QUIC/TLS-TCP + channels), Capacity (7 fields), Profile YAML, Credentials, System & Reset.
 
 use crate::i18n::Locale;
-use crate::state::{AppModel, PlatformIntent, SettingsSection};
+use crate::state::{AppModel, SettingsSection};
 use crate::ui::{
     LayoutExt, ViewThemeExt, action_chip, card_patch, dlabel, hdivider, label, localized_control,
     primary_action, px, roles, secondary_action, seg_option_fill, seg_track_full, show, tlabel,
@@ -12,7 +12,7 @@ use oxiview::base::PointerCursor;
 use oxiview::input::{FocusPolicy, NodeSemantics, PointerEventKind, SemanticRole};
 use oxiview::style::linear::TypeRole;
 use oxiview::style::{Alignment, ContentAlignment, Edges, LayoutPatch, Length, StylePatch};
-use oxiview::{Select, SelectOption, Signal, TextArea, TextField, Toggle, ToggleKind, View, node};
+use oxiview::{Select, SelectOption, Signal, TextField, Toggle, ToggleKind, View, node};
 
 mod oxi {
     oxiview::oxi_module!("src/ui/settings_screen.oxi", "theme.toml");
@@ -51,8 +51,8 @@ pub(crate) fn settings_subnav(model: &AppModel) -> View {
         .child(subnav_item(
             model,
             SettingsSection::ProfileSystem,
-            "配置文件、凭据与系统",
-            "Profile, Auth & System",
+            "连接配置、凭据与系统",
+            "Profiles, Auth & System",
         ))
 }
 
@@ -424,17 +424,17 @@ pub(crate) fn profile_system_branch(model: &AppModel) -> View {
         move || {
             Ok(node()
                 .style_patch(StylePatch::layout(
-                    LayoutPatch::row(px(16.0)).align_items(Alignment::Start),
+                    crate::ui::wrapping_row(16.0),
                 ))
                 .child(
                     node()
                         .style_patch(StylePatch::layout(
                             LayoutPatch::column(px(16.0))
                                 .flex_grow(7.0)
-                                .flex_basis(px(0.0))
+                                .flex_basis(px(336.0))
                                 .min_width(px(0.0)),
                         ))
-                        .child(profile_card(&m))
+                        .child(crate::ui::profiles::profile_card(&m))
                         .child(credentials_card(&m)),
                 )
                 .child(
@@ -442,7 +442,7 @@ pub(crate) fn profile_system_branch(model: &AppModel) -> View {
                         .style_patch(StylePatch::layout(
                             LayoutPatch::column(px(16.0))
                                 .flex_grow(5.0)
-                                .flex_basis(px(0.0))
+                                .flex_basis(px(264.0))
                                 .min_width(px(0.0)),
                         ))
                         .child(system_card(&m))
@@ -450,84 +450,6 @@ pub(crate) fn profile_system_branch(model: &AppModel) -> View {
                 ))
         },
     )
-}
-
-fn profile_card(model: &AppModel) -> View {
-    let loc = model.locale;
-    let yaml_sig = model.profile_yaml;
-    let msg_sig = model.profile_msg;
-    let m_pick = model.clone();
-    let m_reload = model.clone();
-    let m_apply = model.clone();
-
-    let editor = TextArea::new("")
-        .with_placeholder("kind: client\nremote: host:4433\ntls:\n  mode: inline\n...")
-        .min_height(180.0)
-        .bound_view("Profile YAML", typeface(TypeRole::CodeMd), yaml_sig);
-
-    let feedback = dlabel(TypeRole::BodySm, roles::ACCENT_TEXT, move || {
-        Ok(msg_sig.get()?.unwrap_or_default())
-    });
-
-    node()
-        .theme_type(roles::CARD)
-        .style_patch(card_patch(10.0, 16.0))
-        .child(tlabel(loc, "导入连接配置", "Import Profile YAML", TypeRole::TitleSm, roles::INK))
-        .child(tlabel(
-            loc,
-            "粘贴客户端 Profile YAML（含 remote:、TLS、认证）或选择 .yaml 文件。",
-            "Paste client Profile YAML or pick a .yaml file.",
-            TypeRole::BodySm,
-            roles::SECONDARY,
-        ))
-        .child(editor)
-        .child(
-            node()
-                .style_patch(StylePatch::layout(
-                    LayoutPatch::row(px(8.0))
-                        .align_items(Alignment::Center)
-                        .justify_content(ContentAlignment::SpaceBetween),
-                ))
-                .child(
-                    node()
-                        .style_patch(StylePatch::layout(LayoutPatch::row(px(8.0))))
-                        .child(secondary_action(
-                            "Choose YAML file",
-                            tlabel(loc, "选择 .yaml", "Choose .yaml", TypeRole::LabelSm, roles::INK),
-                            30.0,
-                            12.0,
-                            move || {
-                                m_pick.queue_platform(PlatformIntent::PickProfileYaml);
-                            },
-                        ))
-                        .child(secondary_action(
-                            "Load current profile",
-                            tlabel(loc, "加载当前", "Load Current", TypeRole::LabelSm, roles::INK),
-                            30.0,
-                            12.0,
-                            move || {
-                                m_reload.bridge.send(
-                                    crate::client::RequestTag::GetProfile,
-                                    dodo_bridge::control::ControlRequest::GetProfile,
-                                );
-                            },
-                        )),
-                )
-                .child(primary_action(
-                    "Apply profile YAML",
-                    tlabel(
-                        loc,
-                        "应用配置",
-                        "Apply Profile",
-                        TypeRole::LabelSm,
-                        roles::ON_ACCENT_TEXT,
-                    ),
-                    30.0,
-                    14.0,
-                    move || m_apply.import_profile_yaml(),
-                )),
-        )
-        .child(feedback)
 }
 
 fn credentials_card(model: &AppModel) -> View {
@@ -561,8 +483,8 @@ fn credentials_card(model: &AppModel) -> View {
         .child(tlabel(loc, "登录账号", "Login Credentials", TypeRole::TitleSm, roles::INK))
         .child(tlabel(
             loc,
-            "签发的 YAML 不含密码。连接前必须在此保存用户名和密码。",
-            "Issued YAML omits passwords. Save credentials here before connecting.",
+            "登录凭据只用于当前配置。",
+            "Credentials are saved for the active profile.",
             TypeRole::BodySm,
             roles::SECONDARY,
         ))
@@ -723,14 +645,14 @@ fn danger_card(model: &AppModel) -> View {
         ))
         .child(tlabel(
             loc,
-            "仅清空界面连接状态；磁盘上的 Profile 与凭据需手动删除 ~/.config/dodo-plus/。",
-            "Clears UI state only; disk files in ~/.config/dodo-plus/ remain untouched.",
+            "仅重置界面连接状态，保留已保存的配置与凭据。",
+            "Resets the display and keeps saved profiles and credentials.",
             TypeRole::BodySm,
             roles::SECONDARY,
         ))
         .child(action_chip(
             "Reset UI state",
-            tlabel(loc, "清空节点数据库", "Clear Endpoint State", TypeRole::LabelLg, roles::ERR_TEXT),
+            tlabel(loc, "重置界面状态", "Reset UI state", TypeRole::LabelLg, roles::ERR_TEXT),
             roles::DANGER_BUTTON,
             32.0,
             12.0,

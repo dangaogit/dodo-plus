@@ -1,8 +1,8 @@
 //! Credential identity is derived from the profile alone, never UI edits,
 //! routing preferences, DNS lookups or the interactive user's environment.
 
-use dodo_bridge::control::profile_credential_target;
 use dodo_bridge::control::{ControlRequest, ControlResponse, ERR_NO_PROFILE};
+use dodo_bridge::control::{profile_credential_target, saved_credential_target};
 use dodo_core::ClientProfile;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -204,7 +204,9 @@ pub(crate) fn clear_request(request: ControlRequest) {
                 wipe(&mut token.into_bytes());
             }
         }
-        ControlRequest::ImportProfile { yaml } => wipe(&mut yaml.into_bytes()),
+        ControlRequest::ImportProfile { yaml } | ControlRequest::SaveProfile { yaml, .. } => {
+            wipe(&mut yaml.into_bytes())
+        }
         _ => {}
     }
 }
@@ -221,7 +223,9 @@ type Reply = Result<ControlResponse, String>;
 impl Session {
     fn observe(&mut self, reply: &ControlResponse) -> Result<(), String> {
         let target = match reply {
-            ControlResponse::ProfileYaml { yaml } => profile_credential_target(yaml),
+            ControlResponse::ProfileYaml { yaml, profile_id } => {
+                saved_credential_target(yaml, profile_id.as_deref())
+            }
             ControlResponse::Error { code, .. } if code == ERR_NO_PROFILE => None,
             _ => return Err("Cannot verify the active profile".into()),
         };
@@ -324,7 +328,7 @@ impl Session {
             return Ok(reply);
         }
         let mut imported = None;
-        if let ImportProfile { yaml } = request {
+        if let ImportProfile { yaml } | SaveProfile { yaml, .. } = request {
             if let Ok(profile) = ClientProfile::from_yaml_str(yaml) {
                 let auth = profile.auth;
                 let value = Credential {
@@ -340,7 +344,7 @@ impl Session {
                     imported = Some((key, value));
                 }
             }
-            if self.target.is_none() {
+            if matches!(request, ImportProfile { .. }) && self.target.is_none() {
                 self.observe(&send(&GetProfile)?)?;
             }
         }
@@ -350,6 +354,36 @@ impl Session {
             (GetProfile, ControlResponse::ProfileYaml { .. } | ControlResponse::Error { .. }) => {
                 self.observe(&reply)?;
                 self.inject(vault, &mut send)?;
+            }
+            (
+                SaveProfile { .. } | SelectProfile { .. } | DeleteProfile { .. },
+                ControlResponse::Profiles {
+                    profiles,
+                    retired_target,
+                },
+            ) => {
+                self.target = None;
+                self.injected_user = None;
+                let cleanup = retired_target
+                    .as_deref()
+                    .filter(|old| old.starts_with("DodoPlus/v1/"))
+                    .map(|old| vault.delete(old))
+                    .transpose();
+                if let SaveProfile { yaml, .. } = request {
+                    let active = profiles
+                        .iter()
+                        .find(|p| p.active)
+                        .ok_or("Missing saved profile")?;
+                    self.target = saved_credential_target(yaml, Some(&active.id));
+                    if let Some((_, value)) = imported {
+                        let key = self.target.as_deref().ok_or("Invalid credential target")?;
+                        vault.save(key, &value).map_err(|e| {
+                            format!("Profile imported, Windows Credential Manager save failed: {e}")
+                        })?;
+                        self.injected_user = Some(value.username.clone());
+                    }
+                }
+                cleanup.map_err(|e| format!("Windows credential removal failed: {e}"))?;
             }
             (ImportProfile { yaml }, ControlResponse::Ok) => {
                 let next = profile_credential_target(yaml);
@@ -496,6 +530,7 @@ mod tests {
     fn profile() -> ControlResponse {
         ControlResponse::ProfileYaml {
             yaml: PROFILE.into(),
+            profile_id: None,
         }
     }
 
@@ -597,6 +632,7 @@ mod tests {
         let result = session.dispatch(&Reconnect, &vault, |req| match req {
             GetProfile => Ok(ControlResponse::ProfileYaml {
                 yaml: PROFILE.replace("CA1", "CA2"),
+                profile_id: None,
             }),
             GetStatus => Ok(status("other")),
             _ => panic!("must not use previous user or target"),
@@ -705,5 +741,72 @@ mod tests {
             panic!("unexpected request")
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn same_server_profiles_use_separate_windows_vault_keys_and_keep_the_legacy_login() {
+        use ControlRequest::*;
+        let vault = MemoryVault::default();
+        let mut session = Session::default();
+        let previous = target(PROFILE).unwrap();
+        assert_eq!(
+            saved_credential_target(PROFILE, Some("legacy")).unwrap(),
+            previous
+        );
+        vault.save(&previous, &login("old", "first")).unwrap();
+        for id in ["a", "b"] {
+            let add = SaveProfile {
+                id: None,
+                name: id.into(),
+                yaml: format!("{PROFILE}auth: {{username: {id}, password: {id}-pass}}"),
+            };
+            session
+                .dispatch(&add, &vault, |_| {
+                    Ok(ControlResponse::Profiles {
+                        profiles: vec![dodo_bridge::control::ProfileSummary {
+                            id: id.into(),
+                            name: id.into(),
+                            remote: "vpn.example:443".into(),
+                            active: true,
+                        }],
+                        retired_target: None,
+                    })
+                })
+                .unwrap();
+        }
+        for id in ["a", "b", "legacy"] {
+            session
+                .dispatch(&GetProfile, &vault, |request| match request {
+                    GetProfile => Ok(ControlResponse::ProfileYaml {
+                        yaml: PROFILE.into(),
+                        profile_id: Some(id.into()),
+                    }),
+                    SetCredentials {
+                        username, password, ..
+                    } => {
+                        if id == "legacy" {
+                            assert_eq!((username.as_str(), password.as_str()), ("old", "first"));
+                        } else {
+                            assert_eq!(username, id);
+                            assert_eq!(password, &format!("{id}-pass"));
+                        }
+                        Ok(ControlResponse::Ok)
+                    }
+                    _ => panic!("unexpected request"),
+                })
+                .unwrap();
+        }
+        let a = saved_credential_target(PROFILE, Some("a")).unwrap();
+        let b = saved_credential_target(PROFILE, Some("b")).unwrap();
+        session
+            .dispatch(&DeleteProfile { id: "a".into() }, &vault, |_| {
+                Ok(ControlResponse::Profiles {
+                    profiles: vec![],
+                    retired_target: Some(a.clone()),
+                })
+            })
+            .unwrap();
+        assert!(vault.load(&a).is_none());
+        assert!(vault.load(&b).is_some() && vault.load(&previous).is_some());
     }
 }

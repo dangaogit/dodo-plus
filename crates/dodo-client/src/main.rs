@@ -266,15 +266,11 @@ async fn run(
     let mut profile_yaml: Option<String> = None;
     let mut server = args.server;
     let mut helper_sock = args.helper_sock;
-    #[cfg(unix)]
-    let mut no_helper = args.no_helper;
-    let mut apply_netcfg = args.apply_netcfg
+    let apply_netcfg = args.apply_netcfg
         || std::env::var("DODO_APPLY_NETCFG")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-    #[cfg(unix)]
-    let mut no_tun_pump = args.no_tun_pump;
-    let mut dns_stub = args.dns_stub.or_else(|| {
+    let dns_stub = args.dns_stub.or_else(|| {
         std::env::var("DODO_DNS_STUB")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -361,18 +357,6 @@ async fn run(
             server = args.server.or(Some(profile.remote_addr()?));
         }
         helper_sock = profile.helper_sock.clone();
-        #[cfg(unix)]
-        {
-            no_helper = profile.no_helper;
-        }
-        apply_netcfg = apply_netcfg || profile.apply_netcfg;
-        #[cfg(unix)]
-        {
-            no_tun_pump = no_tun_pump || profile.no_tun_pump;
-        }
-        if let Some(ref stub) = profile.dns_stub {
-            dns_stub = Some(stub.parse().context("profile dns_stub")?);
-        }
         if args.config.is_none() {
             let profile_rules = profile.load_rules().ok();
             let disk = persist::load_disk_rules().ok().flatten();
@@ -399,9 +383,16 @@ async fn run(
         loaded_profile = Some(profile);
     }
 
-    // Restore saved AUTH credentials (not stored inside profile YAML), unless dialing an ad-hoc --server without --profile.
-    if args.profile.is_some() || args.server.is_none() {
+    // Only the selected profile owns this sidecar. An unrelated --profile
+    // or an ad-hoc --server must never inherit the interactive user's secrets.
+    if args.server.is_none()
+        && profile_arg.as_ref() == Some(&persist::default_profile_path())
+        && loaded_profile.is_some()
+    {
         if let Ok(Some(creds)) = persist::load_credentials() {
+            if session_token.is_none() {
+                session_token = creds.session_token;
+            }
             if username.is_none() && !creds.username.is_empty() {
                 username = Some(creds.username);
             }
@@ -438,7 +429,13 @@ async fn run(
         .unwrap_or_default();
     let transport_key = loaded_profile
         .as_ref()
-        .map(|p| p.transport_key())
+        .map(|p| {
+            if profile_arg.as_ref() == Some(&persist::default_profile_path()) {
+                persist::desktop_transport_key(p)
+            } else {
+                p.transport_key()
+            }
+        })
         .unwrap_or_else(|| server.map(|s| s.to_string()).unwrap_or_default());
     let tcp_server = if args.tls_tcp_remote.is_some() {
         args.tls_tcp_remote
@@ -510,15 +507,8 @@ async fn run(
         return Ok(());
     }
 
-    // Apply after profiles and environment overrides: benchmarks never configure the OS.
-    #[cfg(unix)]
-    if args.tun_mock_pair.is_some() {
-        no_helper = true;
-        apply_netcfg = false;
-        no_tun_pump = false;
-    }
-    #[cfg(windows)]
-    let (no_helper, no_tun_pump) = (args.no_helper, args.no_tun_pump);
+    // Keep launch options separate. AppState combines them with the
+    // selected profile at startup and on every subsequent switch.
     let cfg = control_server::ControlConfig {
         sock_path: args.control_sock,
         server,
@@ -527,10 +517,10 @@ async fn run(
         tcp_server,
         transport_key,
         helper_sock,
-        no_helper,
+        no_helper: args.no_helper,
         tun_mock_pair: args.tun_mock_pair,
         apply_netcfg,
-        no_tun_pump,
+        no_tun_pump: args.no_tun_pump,
         initial_config,
         dns_stub,
         session_token,

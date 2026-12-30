@@ -1,6 +1,7 @@
 //! `.oxi` view modules and shared Linear Precision helpers for Dodo Plus.
 
 pub mod advanced_screen;
+mod profiles;
 pub mod rules_screen;
 pub mod settings_screen;
 pub mod shell;
@@ -10,10 +11,13 @@ pub mod status_screen;
 #[cfg(test)]
 mod clipboard_tests;
 
+#[cfg(test)]
+mod profile_tests;
+
 use crate::i18n::Locale;
 use crate::state::AppModel;
 use oxiview::base::{Color, PointerCursor};
-use oxiview::input::{FocusPolicy, NodeSemantics, PointerEventKind, SemanticRole};
+use oxiview::input::{Action, FocusPolicy, NodeSemantics, PointerEventKind, SemanticRole};
 use oxiview::style::linear::TypeRole;
 use oxiview::style::{
     Alignment, ContentAlignment, Edges, FlexDirection, LayoutPatch, LayoutStyle, Length,
@@ -341,12 +345,9 @@ pub fn action_chip(
             ..Default::default()
         })
         .focusable(FocusPolicy::Tab)
-        .semantics(NodeSemantics::new(SemanticRole::Button, acc_name))
-        .on_pointer(move |evt, _, _| {
-            if evt.kind == PointerEventKind::Up {
-                on_click();
-            }
-        })
+        .semantics(NodeSemantics::new(SemanticRole::Button, &acc_name))
+        .on_action(Action::new("dodo.activate", acc_name), move |_, _, _| on_click())
+        .activate_with("dodo.activate")
         .child(label_view)
 }
 

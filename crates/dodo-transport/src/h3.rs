@@ -790,14 +790,18 @@ impl fmt::Debug for H3Recv {
 enum RecvInner {
     Client(client::RequestStream<h3_quinn::RecvStream, Bytes>),
     Server(server::RequestStream<h3_quinn::RecvStream, Bytes>),
+    Stopped,
 }
 impl H3Recv {
     pub(crate) fn stop(&mut self) {
         self.datagram_guard.take();
-        match &mut self.inner {
-            RecvInner::Client(s) => s.stop_sending(Code::H3_REQUEST_CANCELLED),
-            RecvInner::Server(s) => s.stop_sending(Code::H3_REQUEST_CANCELLED),
-        }
+        // h3-quinn 0.0.10 moves the QUIC stream into a future while reading
+        // headers or DATA. Calling stop_sending there unwraps an empty slot.
+        // Drop the owner instead: Quinn stops unread streams even when the
+        // in-flight read owns them. The paired send half is reset separately.
+        self.inner = RecvInner::Stopped;
+        self.pending_response = None;
+        self.error = None;
     }
     fn new(inner: RecvInner, datagram_guard: Option<Direction>) -> Self {
         Self {
@@ -827,6 +831,7 @@ impl H3Recv {
                 let len = b.remaining();
                 b.copy_to_bytes(len)
             }),
+            RecvInner::Stopped => None,
         };
         Poll::Ready(Ok(bytes))
     }
@@ -835,6 +840,9 @@ impl H3Recv {
         out: &mut [u8],
         pending: &mut Bytes,
     ) -> Result<Option<usize>> {
+        if matches!(self.inner, RecvInner::Stopped) {
+            return Ok(None);
+        }
         // A cancelled first read must leave the response check pending.
         if let Some(kind) = self.pending_response.as_ref()
             && let RecvInner::Client(ref mut s) = self.inner

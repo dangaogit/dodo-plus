@@ -52,6 +52,11 @@ pub enum RequestTag {
     ClearDnsLog,
     PinDomain { suffix: String, outbound: String },
     ImportProfile,
+    RulesForProfileUpdate { id: String, name: String },
+    UpdateProfile,
+    DeleteProfile,
+    SelectProfile,
+    ListProfiles,
     GetProfile,
     SetCredentials { username: String },
     SetPrefs { kind: PrefSaveKind },
@@ -323,6 +328,10 @@ pub fn send_control_request(
     let mut payload = match req {
         #[cfg(windows)]
         ControlRequest::ImportProfile { yaml } => Vec::with_capacity(64 + 6 * yaml.len()),
+        #[cfg(windows)]
+        ControlRequest::SaveProfile { id, name, yaml } => Vec::with_capacity(
+            128 + 6 * (yaml.len() + name.len() + id.as_ref().map_or(0, String::len)),
+        ),
         ControlRequest::SetCredentials {
             username,
             password,
@@ -347,7 +356,9 @@ pub fn send_control_request(
     #[cfg(windows)]
     if matches!(
         req,
-        ControlRequest::SetCredentials { .. } | ControlRequest::ImportProfile { .. }
+        ControlRequest::SetCredentials { .. }
+            | ControlRequest::ImportProfile { .. }
+            | ControlRequest::SaveProfile { .. }
     ) {
         crate::credentials_win::wipe(&mut payload);
     }

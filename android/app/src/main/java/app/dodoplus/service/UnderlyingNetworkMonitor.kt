@@ -5,6 +5,7 @@ import android.net.NetworkCapabilities.*
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import app.dodoplus.ffi.MobileNetworkUpdate
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
@@ -18,7 +19,19 @@ internal class UnderlyingNetworkMonitor(private val service: VpnService) {
         .addCapability(NET_CAPABILITY_NOT_VPN).build()
     private val caps = mutableMapOf<Network, NetworkCapabilities>()
     private val links = mutableMapOf<Network, LinkProperties>()
-    private var selected: Network? = null
+    private val blocked = mutableSetOf<Network>()
+    @Volatile private var route: SocketRoute<Network> = SocketRoute.Default
+    private val selected get() = (route as? SocketRoute.Bound)?.network
+    private val window = HandoverWindow { deliver -> handler.postDelayed({ deliver() }, 250) }
+
+    fun protectSocket(fd: Int) {
+        // Some containers never expose a NOT_VPN network. Until the first such
+        // network is observed, protect alone retains the platform default.
+        prepareSocket({ route }, { service.protect(fd) }) { network ->
+            ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
+        }
+    }
+
     private var registered = false
     val updates = MutableStateFlow<MobileNetworkUpdate?>(null)
     @Volatile private var summary: String? = null
@@ -67,7 +80,12 @@ internal class UnderlyingNetworkMonitor(private val service: VpnService) {
             links[network] = linkProperties
             publish()
         }
+        override fun onBlockedStatusChanged(network: Network, isBlocked: Boolean) {
+            if (isBlocked) blocked.add(network) else blocked.remove(network)
+            publish()
+        }
         override fun onLost(network: Network) {
+            blocked.remove(network)
             caps.remove(network)
             links.remove(network)
             publish()
@@ -96,6 +114,11 @@ internal class UnderlyingNetworkMonitor(private val service: VpnService) {
         if (defaultRegistered) runCatching { manager.unregisterNetworkCallback(defaultCallback) }
         vpnRegistered = false
         defaultRegistered = false
+        handler.removeCallbacksAndMessages(null)
+        caps.clear()
+        links.clear()
+        blocked.clear()
+        route = SocketRoute.Lost
         vpnLinks.clear()
         vpnValidated.clear()
         appDefault = null
@@ -143,18 +166,17 @@ internal class UnderlyingNetworkMonitor(private val service: VpnService) {
 
     private fun publish() {
         if (!registered) return
-        val network = caps.keys.filter { it in links }.maxByOrNull {
+        // Explicitly bound sockets cannot escape an app-specific network block.
+        // Prefer an unsuspended carrier if a voice call suspended mobile data.
+        val network = caps.keys.filter { it in links && it !in blocked }.maxByOrNull {
             val c = caps.getValue(it)
-            (if (c.hasCapability(NET_CAPABILITY_VALIDATED)) 10 else 0) + when {
+            val available = if (c.hasCapability(NET_CAPABILITY_NOT_SUSPENDED)) 20 else 0
+            available + (if (c.hasCapability(NET_CAPABILITY_VALIDATED)) 10 else 0) + when {
                 c.hasTransport(TRANSPORT_ETHERNET) -> 3
                 c.hasTransport(TRANSPORT_WIFI) -> 2
                 c.hasTransport(TRANSPORT_CELLULAR) -> 1
                 else -> 0
             }
-        }
-        if (network != selected) {
-            selected = network
-            bindUnderlying()
         }
         val lp = links[network]
         val c = caps[network]
@@ -174,15 +196,25 @@ internal class UnderlyingNetworkMonitor(private val service: VpnService) {
         }.map { it.destination.toString() }
         val local = lp?.linkAddresses.orEmpty().filter { it.address is Inet4Address && it.prefixLength > 0 }
             .map { IpPrefix(it.address, it.prefixLength).toString() }
-        updates.value = MobileNetworkUpdate(
-            network?.networkHandle?.toString(), kind,
-            if (container && dns.isEmpty()) listOf("223.5.5.5", "119.29.29.29") else dns,
-            (local + routes).distinct(), lp?.mtu?.takeIf { it > 0 }?.toUInt(),
-            lp?.isPrivateDnsActive == true && lp.privateDnsServerName != null, lp?.privateDnsServerName,
-            c?.hasCapability(NET_CAPABILITY_VALIDATED) == true,
-            c?.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL) == true,
-            c?.hasCapability(NET_CAPABILITY_NOT_METERED) == false, container, observedSummary(),
-        )
+        val prefixes = (local + routes).distinct().sorted()
+        val validated = c?.hasCapability(NET_CAPABILITY_VALIDATED) == true
+        val path = network?.let { "${it.networkHandle}/$kind/$prefixes" }
+        window.offer(path, validated) { epoch ->
+            if (!registered) return@offer
+            if (network != selected) {
+                route = if (network == null) SocketRoute.Lost else SocketRoute.Bound(network)
+                bindUnderlying()
+            }
+            updates.value = MobileNetworkUpdate(
+                network?.networkHandle?.toString(), kind,
+                if (container && dns.isEmpty()) listOf("223.5.5.5", "119.29.29.29") else dns,
+                prefixes, lp?.mtu?.takeIf { it > 0 }?.toUInt(),
+                lp?.isPrivateDnsActive == true && lp.privateDnsServerName != null, lp?.privateDnsServerName,
+                validated,
+                c?.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL) == true,
+                c?.hasCapability(NET_CAPABILITY_NOT_METERED) == false, container, observedSummary(), epoch,
+            )
+        }
     }
 
     private fun isDroitong(iface: String?): Boolean {

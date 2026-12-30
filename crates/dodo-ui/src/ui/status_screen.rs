@@ -1,8 +1,8 @@
-//! S1/S2 Status screen: unconfigured card, holding banner, single endpoint strip, 30s throughput, and datapath health.
+//! S1/S2 Status screen: unconfigured card, holding banner, active profile strip, 30s throughput, and datapath health.
 
 use crate::chart::{GaugeTone, gauge_bar_primitives, throughput_primitives};
 use crate::i18n::{Locale, format_speed};
-use crate::state::{AppModel, ConnState, Latency, MainTab};
+use crate::state::{AppModel, ConnState, Latency};
 use crate::ui::{
     LayoutExt, ViewThemeExt, action_chip, card_patch, dlabel, keyed_for, label, primary_action, px,
     roles, secondary_action, show, tlabel,
@@ -35,11 +35,11 @@ pub(crate) fn telemetry_row() -> StylePatch {
 pub(crate) fn noconfig_card(model: &AppModel) -> View {
     let conn = model.conn_state;
     let loc = model.locale;
-    let tab = model.tab;
+    let manage = model.clone();
     show(
         move || Ok(conn.get()? == ConnState::NoConfig),
         move || {
-            let tab_go = tab;
+            let target = manage.clone();
             let go_btn = primary_action(
                 "Go to Settings",
                 tlabel(
@@ -52,7 +52,7 @@ pub(crate) fn noconfig_card(model: &AppModel) -> View {
                 34.0,
                 16.0,
                 move || {
-                    let _ = tab_go.set_if_changed(MainTab::Settings);
+                    crate::ui::profiles::open_manager(&target);
                 },
             );
             Ok(node()
@@ -67,7 +67,7 @@ pub(crate) fn noconfig_card(model: &AppModel) -> View {
                 ))
                 .child(tlabel(
                     loc,
-                    "尚未检测到有效的客户端配置文件。请前往「设置 → 导入连接配置」粘贴或选择 Profile YAML。",
+                    "请先导入连接配置，支持选择 YAML 文件或粘贴内容。",
                     "No client profile loaded yet. Go to Settings to paste or select a client Profile YAML.",
                     TypeRole::BodyMd,
                     roles::SECONDARY,
@@ -150,6 +150,7 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
     let ep_sig = model.endpoint;
     let proto_sig = model.protocol_label;
     let lat_sig = model.latency;
+    let profiles = model.profiles;
     let m_probe = model.clone();
     let m_toggle = model.clone();
 
@@ -159,20 +160,26 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
             Ok(s != ConnState::NoConfig && s != ConnState::Holding)
         },
         move || {
-            let title = dlabel(TypeRole::TitleSm, roles::INK, move || {
-                let l = loc.get()?;
-                let s = match conn.get()? {
-                    ConnState::Stale => l.pick("连接状态未知", "Connection status unknown"),
-                    ConnState::Connected => l.pick("保护隧道已激活", "Tunnel Active"),
-                    ConnState::Connecting => l.pick("正在准备隧道…", "Establishing Tunnel…"),
-                    ConnState::Holding => l.pick("重连中，流量已暂停", "Holding — Reconnecting"),
-                    ConnState::Error => l.pick("连接认证或握手失败", "Connection Error"),
-                    ConnState::Disconnected | ConnState::NoConfig => {
-                        l.pick("Dodo 核心未激活", "Core Inactive")
+            let title = oxiview::text("", crate::ui::typeface_single_line(TypeRole::TitleSm))
+                .theme_type(roles::INK)
+                .bind_text(move || {
+                    let l = loc.get()?;
+                    if matches!(conn.get()?, ConnState::Connected | ConnState::Disconnected)
+                        && let Some(p) = profiles.get()?.into_iter().find(|p| p.active) {
+                        return Ok(p.name);
                     }
-                };
-                Ok(s.to_string())
-            });
+                    let s = match conn.get()? {
+                        ConnState::Stale => l.pick("连接状态未知", "Connection status unknown"),
+                        ConnState::Connected => l.pick("保护隧道已激活", "Tunnel Active"),
+                        ConnState::Connecting => l.pick("正在准备隧道…", "Establishing Tunnel…"),
+                        ConnState::Holding => l.pick("重连中，流量已暂停", "Holding — Reconnecting"),
+                        ConnState::Error => l.pick("连接认证或握手失败", "Connection Error"),
+                        ConnState::Disconnected | ConnState::NoConfig => {
+                            l.pick("Dodo 核心未激活", "Core Inactive")
+                        }
+                    };
+                    Ok(s.to_string())
+                });
 
             let subtitle = dlabel(TypeRole::BodySm, roles::SECONDARY, move || {
                 let l = loc.get()?;
@@ -194,11 +201,14 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
                 Ok(s.to_string())
             });
 
-            let endpoint_info = dlabel(TypeRole::CodeSm, roles::INK, move || {
-                let ep = ep_sig.get()?.unwrap_or_else(|| "—".into());
-                let proto = proto_sig.get()?;
-                Ok(format!("{ep}  ·  {proto}"))
-            });
+            let endpoint_info = oxiview::text("", crate::ui::typeface_single_line(TypeRole::CodeSm))
+                .theme_type(roles::INK)
+                .style_patch(StylePatch::layout(LayoutPatch::new().min_width(px(0.0))))
+                .bind_text(move || {
+                    let ep = ep_sig.get()?.unwrap_or_else(|| "—".into());
+                    let proto = proto_sig.get()?;
+                    Ok(format!("{ep}  ·  {proto}"))
+                });
 
             let latency_label = dlabel(TypeRole::TabularSm, roles::OK_TEXT, move || {
                 let l = loc.get()?;
@@ -254,7 +264,7 @@ pub(crate) fn connection_strip(model: &AppModel) -> View {
                 ))
                 .child(
                     node()
-                        .style_patch(StylePatch::layout(LayoutPatch::column(px(3.0))))
+                        .style_patch(StylePatch::layout(LayoutPatch::column(px(3.0)).min_width(px(0.0))))
                         .child(title)
                         .child(subtitle),
                 )

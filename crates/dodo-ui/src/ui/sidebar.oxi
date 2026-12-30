@@ -1,5 +1,6 @@
 // Persistent left navigation sidebar mounted for the full window lifetime.
 
+use crate::ui::profiles::sidebar_profiles;
 use crate::ui::sidebar::{
     brand_header, connection_footer, locale_switcher, nav_list, sidebar_patch,
 };
@@ -9,12 +10,14 @@ use crate::ui::{ScreenProps, hdivider, roles};
 pub(crate) view sidebar(props: ScreenProps) {
     let brand = brand_header(&props.model);
     let nav = nav_list(&props.model);
+    let profiles = sidebar_profiles(&props.model);
     let lang = locale_switcher(&props.model);
     let footer = connection_footer(&props.model);
     <Node theme_type={roles::SIDEBAR} style_patch={sidebar_patch()}>
         {brand}
         {hdivider()}
         {nav}
+        {profiles}
         {lang}
         {hdivider()}
         {footer}

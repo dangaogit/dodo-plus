@@ -19,6 +19,7 @@ pub(super) enum Change {
     Initial,
     Metadata,
     Resolvers,
+    Recovered { resolvers_changed: bool },
     Handover,
 }
 
@@ -53,12 +54,19 @@ impl Network {
         {
             self.handovers += 1;
             Change::Handover
-        } else if self.resolvers() != old_resolvers {
-            self.resolver_changes += 1;
-            Change::Resolvers
         } else {
-            self.metadata_updates += 1;
-            Change::Metadata
+            let resolvers_changed = self.resolvers() != old_resolvers;
+            self.resolver_changes += u64::from(resolvers_changed);
+            if current.network_id.is_some()
+                && ((!old.validated && current.validated) || old.path_epoch != current.path_epoch)
+            {
+                Change::Recovered { resolvers_changed }
+            } else if resolvers_changed {
+                Change::Resolvers
+            } else {
+                self.metadata_updates += 1;
+                Change::Metadata
+            }
         }
     }
 }
@@ -83,6 +91,7 @@ mod tests {
             metered: true,
             is_droitong: false,
             applied_vpn_summary_json: None,
+            path_epoch: 0,
         };
         assert_eq!(state.update(u.clone()), Change::Initial);
         u.validated = false;

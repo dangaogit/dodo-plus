@@ -41,6 +41,10 @@ ICMP observer 由现有授权 helper 启动固定 tcpdump 命令，snaplen 160�
 - `h3_datagram` 中的 `burst_queued` 表示暂时排队，`burst_recovered` 表示重试后成功提交，`burst_expired` 和 `burst_full` 分别表示过期和队列已满。发送端的这些计数无法证明对端已收到报文。
 - 导出包含至多 100 条 DNS 命中记录。系统或应用复用缓存时，访问可能没有新的 DNS 记录。
 
+### 区分 Android 切网和原路径失效
+
+`mobile_network_change` 的 `Handover` 表示承载网络或网段变化，`Recovered` 表示同一承载恢复验证或短时间内切走又切回。后者在已连接时触发 `mobile_path_probe`，可按 `session_gen` 查看耗时及结果。探活失败后应看到新一轮 `connect_attempt_begin`。只要生效的地址和路由计划等保持不变，切网重连可以没有新的 `mobile_tun_established`。探活成功只证明当时隧道能往返，旧应用连接仍需重新建立。
+
 ### 排查微信和浏览器同时打不开网页
 
 1. 在保持连接的情况下，记录时间，在两个应用中各重试同一页面。相隔约 5 秒重复一次，随后在「诊断」导出报告。先保留现场，再尝试恢复。

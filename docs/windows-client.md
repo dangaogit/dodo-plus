@@ -9,7 +9,7 @@
 ## 1. 目标、平台基线与核心选型总览
 
 ### 1.1 核心目标
-1. **桌面 UI 与核心数据面 100% 纯 Rust 同源复用**：已集成 `oxiview 0.0.1-alpha.4` 原生 Windows 后端（Win32 + `wgpu` D3D12，自动回退到 WARP/CPU），复用 [`crates/dodo-ui`](../crates/dodo-ui/src/lib.rs) 全部 6 个屏幕（`S1`–`S6b`）以及 `dodo-core` / `dodo-transport` / `dodo-bridge` / `dodo-client` 数据面。
+1. **桌面 UI 与核心数据面 100% 纯 Rust 同源复用**：已集成 `oxiview 0.0.1-beta.2` 原生 Windows 后端（Win32 + `wgpu` D3D12，自动回退到 WARP/CPU），复用 [`crates/dodo-ui`](../crates/dodo-ui/src/lib.rs) 全部 6 个屏幕（`S1`–`S6b`）以及 `dodo-core` / `dodo-transport` / `dodo-bridge` / `dodo-client` 数据面。
 2. **安装后日常零 UAC 弹窗且保持 UI 最小权限**：采用 `dodo-plus.exe`（普通交互用户态 GUI）+ `dodo-client.exe --service`（`LocalSystem` Windows Service）双进程架构，同时保留 `dodo-client.exe --console` 提权控制台模式用于开发调试与免服务便携运行。
 3. **崩溃零残留与 Windows 特有网络陷阱彻底闭环**：不抢占宿主机 `127.0.0.1:53`（兼容 WSL2 / Hyper-V ICS / Docker），通过 **In-TUN `VirtualDns` + WFP `FWPM_SESSION_FLAG_DYNAMIC` 动态会话** 彻底封堵 Windows SMHNR 多网卡并发 DNS 泄漏与 IPv6 旁路，确保服务即使被强杀或系统断电也绝不残留脏 DNS 或锁死物理网卡。
 
@@ -148,7 +148,7 @@ flowchart TD
    - SDDL 安全描述符锁定为：`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)`（仅 `SYSTEM` 与 `Administrators` 完全控制，当前机器**交互式登录用户 `IU`** 可读写，拒绝网络登录账户 `NU`、匿名账户与低完整性沙盒 AppContainer）。
 2. **多用户凭据隔离**：
    - `%ProgramData%\DodoPlus\` 目录在服务安装/首次启动时收紧 NTFS ACL 为 `SYSTEM` + `Administrators` 完全控制（继承关闭），不在其中落盘明文账号密码。
-   - `dodo-ui` 在 Windows 下将用户输入的 VPN 账号与密码保存在当前登录用户的 **Windows Credential Manager**（`CredWriteW` `CRED_TYPE_GENERIC`，Target 名按 Profile 远端指纹隔离，当 `remote`/`sni`/CA 变更时自动失效旧密码）；每次启动或点击连接时由 `dodo-ui` 读取并在内存通过 `ControlRequest::SetCredentials` 注入 `dodo-client`。
+   - `dodo-ui` 在 Windows 下将用户输入的 VPN 账号与密码保存在当前登录用户的 **Windows Credential Manager**（`CredWriteW` `CRED_TYPE_GENERIC`，Target 名按配置 ID 与远端指纹隔离，旧版单配置沿用原凭据标识，当 `remote`/`sni`/CA 变更时自动失效旧密码）；每次启动或点击连接时由 `dodo-ui` 读取并在内存通过 `ControlRequest::SetCredentials` 注入 `dodo-client`。
 
 ---
 
@@ -195,7 +195,7 @@ flowchart TD
 pwsh ./scripts/build-windows.ps1 -Arch both -Profile release -Installer
 ```
 
-- **官方原生 Rust 安装包栈**：通过独立的 Windows 专用打包工作区 [`deploy/windows/installer/`](../deploy/windows/installer/Cargo.toml) 接入上游 `oxiview 0.0.1-alpha.5` 官方分发包（`oxiview-bundler`、`oxiview-installer-core`、`oxiview-windows-installer`）与 [`deploy/windows/oxiview.toml`](../deploy/windows/oxiview.toml)（脱离主工作区依赖树，macOS / Linux / Android 零额外依赖；`dodo-setup` 采用纯 CPU 渲染并排除 `wgpu`，避免无独显机器 WARP 冷启动开销）。
+- **官方原生 Rust 安装包栈**：通过独立的 Windows 专用打包工作区 [`deploy/windows/installer/`](../deploy/windows/installer/Cargo.toml) 接入上游 `oxiview 0.0.1-beta.2` 官方分发包（`oxiview-bundler`、`oxiview-installer-core`、`oxiview-windows-installer`）与 [`deploy/windows/oxiview.toml`](../deploy/windows/oxiview.toml)（脱离主工作区依赖树，macOS / Linux / Android 零额外依赖；`dodo-setup` 采用纯 CPU 渲染并排除 `wgpu`，避免无独显机器 WARP 冷启动开销）。
 - **构建产物**：将双架构 `dodo-client.exe`、`dodo-plus.exe` 和原版 WHQL 签名 `wintun.dll` 暂存到 `target/windows-dist/<arch>/`，并封装带 Ed25519 清单签名校验的 `target/windows-dist/DodoPlus-x86_64-Setup.exe`、`DodoPlus-x86_64-Portable.zip`、`.manifest.json`、`.manifest.sig` 与 `.sha256`（生产发布可通过 `-InstallerSigningKey` / `DODO_INSTALLER_SIGNING_KEY` 传入持久化私钥种子，并用递增的 `-InstallerRevision` 支持多槽位升级与 `--rollback` 回滚；指定 `-SignCertThumbprint` 时仅对自有二进制与最终 `Setup.exe` 做 Authenticode 签名，保留 `wintun.dll` 原厂签名）。仅服务暂存包使用 `-SkipUi`。
 - **安装布局与生命周期**：`scope = "machine"` 安装至受保护的 `%ProgramFiles%\Oxiview Apps\app.dodoplus.client\stable\`（含 `Launcher.exe`、`Maintenance.exe`、`state\active.json` 及带 SHA-256 收据校验的不可变 `versions\<rev>-<digest>-<slot>\` 目录）。安装/升级/回滚/修复提交前后，`dodo-setup` 与 `dodo-maintenance` 自动保护 `%ProgramData%\DodoPlus\` ACL、按安装路径优雅退出托盘 `dodo-plus.exe`（不影响便携版副本），并在校验 `active.json` 签名与二进制哈希后注册或重启 `DodoPlusService`；静默安装使用 `DodoPlus-x86_64-Setup.exe --silent --accept-license`，静默卸载使用 `Maintenance.exe --uninstall --silent`（先停止托盘与移除 `DodoPlusService`，再原子清理版本文件、快捷方式与卸载注册表项）。
 - **统一品牌图标**：macOS、Windows 与 Android 共用 `logo.png` 的垂耳小狗和加号标识。Windows 的 `dodo-plus.exe`、`dodo-client.exe`、`dodo-setup.exe` 与 `Launcher.exe` / `Maintenance.exe` 共用 `deploy/windows/AppIcon.ico` 并内嵌安装向导圆标。Android 通知与快捷磁贴使用单色 `drawable/dodo.xml`。

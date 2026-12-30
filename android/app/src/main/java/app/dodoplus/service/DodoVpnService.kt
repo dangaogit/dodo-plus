@@ -40,7 +40,12 @@ class DodoVpnService : VpnService(), MobileTunProvider {
 
     private val callbacks = object : VpnPlatform, MobileTunProvider by this {
         override fun protect(fd: Int) {
-            if (revoked || !this@DodoVpnService.protect(fd)) throw MobileException.Tun("无法保护出站套接字")
+            try {
+                check(!revoked)
+                monitor.protectSocket(fd)
+            } catch (_: Exception) {
+                throw MobileException.Tun("无法保护出站套接字或绑定承载网络")
+            }
         }
     }
 

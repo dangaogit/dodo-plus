@@ -227,12 +227,14 @@ On your Mac, inside the cloned `dodo-plus` directory, build `DodoPlus.app` from 
 
 Then complete setup inside **Dodo Plus**:
 
-1. Go to **Settings → Profile, Credentials & System** (`设置 → 配置文件、凭据与系统`).
-2. Under **Import Connection Profile** (`导入连接配置`), click **Choose `.yaml`** (`选择 .yaml`), select `alice.dodo.yaml`, and click **Apply Profile** (`应用配置`).
+1. Click **Manage** (`管理`) next to **Profiles** (`连接配置`) in the sidebar.
+2. Click **Choose .yaml**, select `alice.dodo.yaml`, review the name and click **Add profile** (`新增配置`). You can also paste YAML. The new profile becomes active.
 3. Under **Account Login** (`登录账号`), enter `alice` and the password from Step 4, then click **Save Credentials** (`保存凭据`).
 4. Go to **Status** (`状态`), select **Rule** (`规则`) or **Global** (`全局`) routing mode in the top bar, and click **Connect** (`连接`).
    - On **first Connect**, macOS asks for your administrator password **once** to install `app.dodoplus.helper` and `app.dodoplus.dns-stub` as system LaunchDaemons. Later connects and restarts do not prompt ([`docs/macos-launchdaemon.md`](docs/macos-launchdaemon.md)).
    - If your local network blocks UDP, open **Settings → Transport & Capacity** (`设置 → 连接传输与容量`), switch from **QUIC** to **TCP (Compatible)** (`TCP（兼容）`), save, and reconnect.
+
+To change profiles, disconnect and select a saved name in the sidebar. Connect when ready. To edit a name or YAML, open **Manage** and click **Update active** (`更新当前`). **Delete active profile** requires confirmation. See [desktop profile storage and migration](docs/desktop-profiles.md) (Chinese).
 
 **Option B — Command-Line Client (`dodo-client` + `dodo-helper` on macOS or Linux):**
 

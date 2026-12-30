@@ -24,6 +24,9 @@ impl Client {
         if let Some(profile) = saved {
             std::fs::write(dir.join("client.profile.yaml"), profile).unwrap();
         }
+        Self::start_in(dir, args)
+    }
+    fn start_in(dir: PathBuf, args: &[&str]) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_dodo-client"))
             .args(["--no-helper", "--no-tun-pump", "--control-sock"])
             .arg(dir.join("control.sock"))
@@ -55,12 +58,24 @@ impl Client {
         }
         client
     }
+    fn restart(mut self) -> Self {
+        assert_eq!(self.request("shutdown")["op"], "ok");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "client shutdown timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self::start_in(std::mem::take(&mut self.dir), &[])
+    }
     fn request(&self, op: &str) -> serde_json::Value {
+        self.rpc(serde_json::json!({"op": op}))
+    }
+    fn rpc(&self, req: serde_json::Value) -> serde_json::Value {
         let mut socket = UnixStream::connect(self.dir.join("control.sock")).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        writeln!(socket, "{{\"op\":\"{op}\"}}").unwrap();
+        writeln!(socket, "{req}").unwrap();
         let mut line = String::new();
         BufReader::new(socket).read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
@@ -259,4 +274,65 @@ fn control_socket_recovers_without_replacing_session_or_foreign_listener() {
     let _peer = UnixStream::connect(&path).unwrap();
     other.set_nonblocking(true).unwrap();
     other.accept().unwrap();
+}
+
+#[test]
+fn desktop_profiles_survive_daemon_restart_without_sharing_credentials_or_transport() {
+    use serde_json::json;
+    let root = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".tmp");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("codex-profiles-")
+        .tempdir_in(root)
+        .unwrap();
+    let client = Client::start_in(dir.path().to_path_buf(), &[]);
+    let yaml = "remote: offline.invalid:443\ntransport: {tls_tcp_remote: offline.invalid:8443}\nno_helper: true\nno_tun_pump: true\nrules: {mode: rule}";
+    let save = |name: &str| json!({"op": "save_profile", "name": name, "yaml": yaml});
+    let first = client.rpc(save("Office"))["profiles"][0]["id"].clone();
+    assert!(first.is_string());
+    assert_eq!(
+        client.rpc(json!({"op":"set_credentials","username":"office-user","password":"isolated"}))
+            ["op"],
+        "ok"
+    );
+    assert_eq!(
+        client.rpc(json!({"op":"set_prefs","flush_dns_on_start":false,"transport_mode":"tls_tcp"}))
+            ["op"],
+        "prefs"
+    );
+    assert_eq!(
+        client.rpc(json!({"op":"put_config_yaml","yaml":"mode: global\nsync-cloud: false"}))["op"],
+        "ok"
+    );
+    let second = client.rpc(save("Home"))["profiles"][1]["id"].clone();
+    assert!(second.is_string());
+    assert_ne!(first, second);
+    let client = client.restart();
+    assert_eq!(client.request("get_profile")["profile_id"], second);
+    assert_eq!(client.request("get_prefs")["transport_mode"], "quic");
+    let status = client.request("get_status");
+    assert_eq!(status["has_password"], false);
+    assert_eq!(status["mode"], "rule");
+    assert_eq!(
+        client.rpc(json!({"op":"select_profile","id":first}))["op"],
+        "profiles"
+    );
+    let client = client.restart();
+    assert_eq!(client.request("get_profile")["profile_id"], first);
+    assert_eq!(client.request("get_prefs")["transport_mode"], "tls_tcp");
+    let status = client.request("get_status");
+    assert_eq!(status["username"], "office-user");
+    assert_eq!(status["has_password"], true);
+    assert_eq!(status["mode"], "global");
+    assert_eq!(
+        client.rpc(json!({"op":"delete_profile","id":first}))["op"],
+        "profiles"
+    );
+    assert_eq!(
+        client.rpc(json!({"op":"delete_profile","id":second}))["op"],
+        "profiles"
+    );
+    let client = client.restart();
+    assert_eq!(client.request("get_status")["profile_loaded"], false);
+    assert_eq!(client.request("connect")["code"], "no_profile");
 }

@@ -123,7 +123,9 @@ impl Interceptor {
                     }
                 }
                 53 => {
-                    let _ = self.tcp.try_handle(packet);
+                    let _ = self
+                        .tcp
+                        .try_handle_with_reset(packet, crate::delivery::rst_tcp);
                 }
                 _ => return false,
             }

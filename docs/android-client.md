@@ -218,10 +218,12 @@ flowchart LR
 1. **底层物理网络监听（`UnderlyingNetworkMonitor`）**：
    - 通过 `ConnectivityManager.registerNetworkCallback`（请求 `NET_CAPABILITY_INTERNET` + `NET_CAPABILITY_NOT_VPN`）持续追踪真实承载网络。
 2. **切换联动动作**：
-   - 调用 `VpnService.setUnderlyingNetworks(arrayOf(network))` 同步系统计费与连接状态。
+   - 首次拿到物理网络即发布。后续在 250 ms 固定窗口内合并回调，保留最后一个可用的网络及其 DNS 和前缀。排除系统明确阻止本应用访问的网络，优先使用未暂停、已验证的承载。在窗口内切走又切回同一网络时，递增 `pathEpoch`，避免 StateFlow 合并后漏掉探活。
+   - 调用 `VpnService.setUnderlyingNetworks(arrayOf(network))` 同步系统计费与连接状态。对 QUIC、H2、直连和解析器等外部套接字，先 `protect(fd)`，再通过副本调用 `Network.bindSocket()`。绑定失败、绑定期间换网或已知承载全部丢失时，本次拨号失败。仅在容器尚未提供物理网络时保留只调用 protect 的兼容路径。
    - 保留底层网络的首选 IPv4 DNS。自动识别到卓易通或手动启用兼容模式时，直连域名可错峰查询受 `protect(fd)` 保护的 `223.5.5.5:53` 和 `119.29.29.29:53`。隧道域名仍在隧道内解析。
-   - 网络 ID、承载类型或底层 IPv4 前缀集合变化才触发切网。仅解析器变化时更新 DNS 缓存，验证状态、计费属性、VPN 摘要等元数据更新保留当前会话与 DNS 缓存。
-   - 立即唤醒 Rust 核心执行快速路径探活：若活跃网络切换导致原传输路径不通，**不等待桌面端的 44 秒 `PATH_STALL_AFTER`**，立即转入 `Holding` 并以 `0ms` 首轮退避在新网络上重连，同时平滑清理绑定在旧失效网络上的 `DirectUdp` 与 `TcpRelay` 直连流。
+   - 网络 ID、承载类型或底层 IPv4 前缀集合变化时，结束旧传输会话和转发任务，保持捕获并立即重拨。比较最终 TUN 地址、DNS、MTU、路由和 IPv6 策略，仅在实际计划变化时重建接口。分应用变更和手动重建仍强制生效。
+   - 同一网络恢复验证或经历往返时，已连接会话异步探活，使用协商后的 HTTP Ping 或旧协议的 IP 回显，超时 1.5 秒。失败时清理旧转发流，进入 Holding 并重拨。在重连期间收到恢复事件会打断退避。仅 DNS 变化时刷新解析器，计费属性及 VPN 摘要变化保留原会话。
+   - 旧 TCP 流下一次发包时，若已无归属且校验通过，客户端回复 RST，应用可立即新建连接。不会迁移原有 TCP 会话。
 
 3. **在线恢复与对照测试**
    - Android 默认返回真实 IP。「设置 → DNS 与兼容性」可启用 Fake-IP，手动开启卓易通兼容模式时强制使用真实 IP。Fake-IP 的首批 UDP 包可等待解析最多 2 秒，每个地址最多 8 包，合计最多 64 包、128 KiB 和 32 个地址。超时或切换会话时丢弃，禁止把合成地址直接发出。

@@ -32,6 +32,9 @@ pub struct PlatformTun {
 pub trait PlatformTunProvider: Send + Sync {
     fn establish(&self, spec: &TunRequest) -> Result<PlatformTun>;
     fn release(&self);
+    fn same_tun(&self, old: &TunRequest, new: &TunRequest) -> bool {
+        old == new
+    }
     #[cfg(windows)]
     fn current_subnet(&self) -> Option<dodo_core::TunSubnet> {
         None
@@ -56,6 +59,9 @@ pub(super) struct Platform {
     tcp_connect: bool,
     connect_host: bool,
     pub parked: Option<TunnelStreams>,
+    pub path_probe: bool,
+    pub recovery: Option<JoinHandle<()>>,
+    recovery_pending: bool,
     mtu: u32,
 }
 impl Platform {
@@ -151,6 +157,9 @@ impl EmbeddedClient {
             tcp_connect: false,
             connect_host: false,
             parked: None,
+            path_probe: false,
+            recovery: None,
+            recovery_pending: false,
             mtu: dodo_core::tun_mtu(),
         });
         let state = Arc::new(Mutex::new(st));
@@ -235,6 +244,10 @@ impl EmbeddedClient {
                 return ControlResponse::Ok;
             }
             ControlRequest::ImportProfile { .. }
+            | ControlRequest::ListProfiles
+            | ControlRequest::SaveProfile { .. }
+            | ControlRequest::SelectProfile { .. }
+            | ControlRequest::DeleteProfile { .. }
             | ControlRequest::SetPrefs { .. }
             | ControlRequest::LoadConfig { .. }
             | ControlRequest::ReloadConfig => {
@@ -382,10 +395,103 @@ impl EmbeddedClient {
     pub async fn network_changed(&self, prefixes: Vec<String>, handover: bool) -> Result<()> {
         network_changed(&self.state, prefixes, handover).await
     }
+    /// A recovered network can have exactly the same handle and prefixes.
+    /// Never block the platform callback while a stale UDP socket times out.
+    pub async fn network_recovered(&self) {
+        let mut st = self.state.lock().await;
+        if !st.want_connected || !st.session_was_up {
+            return;
+        }
+        let Some(conn) = st.connection.clone().filter(|_| st.connected) else {
+            // Wake an existing retry and interrupt a dial on the obsolete path.
+            st.connect_revision = st.connect_revision.wrapping_add(1);
+            st.connect_cancel.notify_waiters();
+            st.reconnect_nudge.notify_one();
+            return;
+        };
+        let session = st.session_gen;
+        let state = self.state.clone();
+        let lifecycle = st.lifecycle.clone();
+        let platform = st.platform.as_mut().unwrap();
+        if platform
+            .recovery
+            .as_ref()
+            .is_some_and(|job| !job.is_finished())
+        {
+            // A reply already in flight cannot prove the next path is healthy.
+            platform.recovery_pending = true;
+            return;
+        }
+        let path_probe = platform.path_probe;
+        platform.recovery_pending = false;
+        platform.recovery = Some(tokio::spawn(async move {
+            loop {
+                let started = Instant::now();
+                let ok = matches!(
+                    tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        probe_path(&conn, path_probe)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                );
+                crate::flight_recorder::record(
+                    "mobile_path_probe",
+                    serde_json::json!({
+                        "session_gen":session,"ok":ok,"elapsed_ms":started.elapsed().as_millis() as u64
+                    }),
+                );
+                let _operation = lifecycle.lock().await;
+                let mut st = state.lock().await;
+                if !st.want_connected || st.session_gen != session {
+                    return;
+                }
+                let platform = st.platform.as_mut().unwrap();
+                if ok && std::mem::take(&mut platform.recovery_pending) {
+                    continue;
+                }
+                platform.recovery.take();
+                if !ok {
+                    // The same network handle can mask a new physical path.
+                    // Retire old DIRECT flows along with the transport.
+                    restart_on_new_path(&state, &mut st);
+                }
+                return;
+            }
+        }));
+    }
+
     pub async fn shutdown(&self) {
         self.shutdown.send_replace(true);
         self.request(ControlRequest::Disconnect).await;
     }
+}
+
+async fn probe_path(conn: &Connection, path_probe: bool) -> Result<()> {
+    if path_probe {
+        // A non-pipelined H2/H3 open requires a successful HTTP response.
+        let (mut request, _) = conn.open_stream(dodo_transport::StreamKind::Ping).await?;
+        let _ = request.finish();
+        return Ok(());
+    }
+    // Legacy peers do not accept another PING. Use the same server-side
+    // echo as the mobile latency tool on an isolated reliable IP stream.
+    let mut stream = tunnel::open_tunnel(conn).await?;
+    let packet = dodo_core::build_icmp_echo_v4(&dodo_core::IcmpEchoV4Packet {
+        src: Ipv4Addr::new(10, 0, 0, 2),
+        dst: Ipv4Addr::new(192, 0, 2, 1),
+        icmp_type: dodo_core::ICMP_ECHO_REQUEST,
+        code: 0,
+        identifier: 0xd0d0,
+        sequence: 1,
+        payload: b"path".to_vec(),
+    })?;
+    let reply = tunnel::inject_and_reply(&mut stream, &packet).await?;
+    anyhow::ensure!(
+        reply == packet || Some(reply) == dodo_core::echo_reply_v4(&packet)?,
+        "invalid path reply"
+    );
+    Ok(())
 }
 
 fn opts(st: &AppState, dns: VirtualDns) -> tun_pump::PumpOpts {
@@ -509,10 +615,11 @@ pub(super) fn install(
         return Ok(());
     }
     let spec = platform.request(&st.config_doc, &st.cloud_rules, st.ipv6, st.server);
-    if let Some((old, dns)) = &platform.active
-        && *old == spec
+    if let Some((old, dns)) = &mut platform.active
+        && platform.provider.same_tun(old, &spec)
         && let Some(session) = &st.pump_session
     {
+        *old = spec;
         let dns = dns.clone();
         session.install(streams, &opts(st, dns));
         return Ok(());
@@ -533,7 +640,7 @@ pub(super) async fn sync_cloud_tun(state: &SharedState, session_id: u64) -> Resu
     if platform
         .active
         .as_ref()
-        .is_some_and(|(old, _)| *old == spec)
+        .is_some_and(|(old, _)| platform.provider.same_tun(old, &spec))
     {
         return Ok(());
     }
@@ -562,7 +669,10 @@ pub(super) async fn apply_rules(state: &SharedState, cfg: Config) -> Result<()> 
         released = platform.released.take();
     } else if st.want_connected
         && st.session_was_up
-        && platform.active.as_ref().is_none_or(|(old, _)| *old != spec)
+        && platform
+            .active
+            .as_ref()
+            .is_none_or(|(old, _)| !platform.provider.same_tun(old, &spec))
     {
         released = replace_tun(state, &mut st, spec, None)?;
     }
@@ -623,11 +733,16 @@ pub(super) async fn network_changed(
     if !st.want_connected {
         return Ok(());
     }
+    restart_on_new_path(state, &mut st);
+    Ok(())
+}
+
+fn restart_on_new_path(state: &SharedState, st: &mut AppState) {
     st.clear_transport();
     // Reuse the descriptor but retire every old DIRECT mapping, including
     // deferred SNI flows. A changed subnet is replanned on redial.
     if st.mode == Mode::Off {
-        stop_reader(&mut st);
+        stop_reader(st);
     } else if let Some(session) = &st.pump_session {
         let tun = session.tun.clone();
         #[cfg(windows)]
@@ -649,12 +764,11 @@ pub(super) async fn network_changed(
             .1
             .clone();
         let name = st.tun_name.take();
-        stop_reader(&mut st);
+        stop_reader(st);
         st.tun_name = name;
-        start_reader(state, &mut st, tun, dns, None);
+        start_reader(state, st, tun, dns, None);
     }
     st.reconnect_nudge.notify_one();
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -675,6 +789,9 @@ pub(super) fn attach(
         tcp_connect: false,
         connect_host: false,
         parked: None,
+        path_probe: false,
+        recovery: None,
+        recovery_pending: false,
         mtu: dodo_core::tun_mtu(),
     });
 }

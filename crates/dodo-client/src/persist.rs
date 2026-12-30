@@ -9,11 +9,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+#[path = "profiles.rs"]
+pub(crate) mod profiles;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StoredCredentials {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_target: Option<String>,
 }
 
 // Scope every embedded dispatch and the reconnect loop without changing
@@ -45,16 +52,25 @@ pub fn state_dir() -> PathBuf {
     }
 }
 
+/// Keep v1 endpoint-only preferences for the legacy profile.
+pub fn desktop_transport_key(profile: &dodo_core::ClientProfile) -> String {
+    let key = profile.transport_key();
+    match profiles::active_id() {
+        Some(id) if id != "legacy" => format!("{id}/{key}"),
+        _ => key,
+    }
+}
+
 pub fn default_profile_path() -> PathBuf {
-    state_dir().join("client.profile.yaml")
+    profiles::active_dir().join("client.profile.yaml")
 }
 
 pub fn default_rules_path() -> PathBuf {
-    state_dir().join("rules.yaml")
+    profiles::active_dir().join("rules.yaml")
 }
 
 pub fn credentials_path() -> PathBuf {
-    state_dir().join("credentials.json")
+    profiles::active_dir().join("credentials.json")
 }
 
 pub fn prefs_path() -> PathBuf {
@@ -167,7 +183,10 @@ pub fn prefer_rules(
 }
 
 pub fn load_disk_rules() -> Result<Option<dodo_core::Config>> {
-    let path = default_rules_path();
+    read_rules(&default_rules_path())
+}
+
+pub(crate) fn read_rules(path: &Path) -> Result<Option<dodo_core::Config>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -203,19 +222,35 @@ pub fn load_credentials() -> Result<Option<StoredCredentials>> {
 pub fn write_credentials(creds: &StoredCredentials) -> Result<()> {
     ensure_state_dir()?;
     let path = credentials_path();
-    let body = serde_json::to_vec_pretty(creds)?;
+    let mut bound = creds.clone();
+    let profile = default_profile_path();
+    if profile.exists() {
+        let yaml = fs::read_to_string(profile)?;
+        bound.profile_target = dodo_bridge::control::profile_credential_target(&yaml);
+    }
+    let body = serde_json::to_vec_pretty(&bound)?;
     atomic_write(&path, &body, 0o600)?;
     Ok(())
 }
 
 #[cfg(unix)]
 pub fn load_credentials() -> Result<Option<StoredCredentials>> {
-    let path = credentials_path();
+    read_credentials(&credentials_path())
+}
+
+#[cfg(unix)]
+pub(crate) fn read_credentials(path: &Path) -> Result<Option<StoredCredentials>> {
     if !path.exists() {
         return Ok(None);
     }
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let creds: StoredCredentials = serde_json::from_str(&raw)?;
+    if let Some(expected) = &creds.profile_target {
+        let yaml = fs::read_to_string(path.with_file_name("client.profile.yaml"))?;
+        if dodo_bridge::control::profile_credential_target(&yaml).as_ref() != Some(expected) {
+            return Ok(None);
+        }
+    }
     Ok(Some(creds))
 }
 
@@ -323,6 +358,7 @@ mod tests {
         write_credentials(&StoredCredentials {
             username: "alice".into(),
             password: "s3cret".into(),
+            ..Default::default()
         })
         .unwrap();
         #[cfg(windows)]
@@ -340,6 +376,8 @@ mod tests {
             let c = load_credentials().unwrap().unwrap();
             assert_eq!(c.username, "alice");
             assert_eq!(c.password, "s3cret");
+            write_profile_yaml("kind: client\nremote: 1.2.3.5:443\n").unwrap();
+            assert!(load_credentials().unwrap().is_none());
         }
         unsafe {
             std::env::remove_var("DODO_STATE_DIR");

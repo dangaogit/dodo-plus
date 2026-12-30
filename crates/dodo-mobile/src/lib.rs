@@ -329,6 +329,17 @@ impl MobileEngine {
                 "resolver_changes":net.resolver_changes}),
         );
         system_dns::set_platform_resolvers(net.resolvers(), true);
+        if let network::Change::Recovered { resolvers_changed } = change {
+            self.runtime.block_on(async {
+                if resolvers_changed {
+                    self.client
+                        .set_dns_preferences(net.fake_ip, net.reliable_udp, true)
+                        .await;
+                }
+                self.client.network_recovered().await;
+            });
+            return Ok(());
+        }
         if change == network::Change::Resolvers {
             self.runtime.block_on(self.client.set_dns_preferences(
                 net.fake_ip,

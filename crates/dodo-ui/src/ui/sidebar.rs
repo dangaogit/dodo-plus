@@ -80,7 +80,7 @@ pub(crate) fn nav_list(model: &AppModel) -> View {
         .style_patch(StylePatch::layout(
             LayoutPatch::column(px(4.0))
                 .padding(Edges::axes(px(10.0), px(12.0)))
-                .fill(),
+                .fixed(),
         ))
         .child(section_label)
         .child(nav_row(model, MainTab::Status, "状态", "Status"))

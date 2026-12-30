@@ -187,6 +187,7 @@ fn network(id: &str) -> MobileNetworkUpdate {
         metered: false,
         is_droitong: true,
         applied_vpn_summary_json: Some(r#"{"password":"never-share","routes":3}"#.into()),
+        path_epoch: 0,
     }
 }
 fn exchange(tun: &UnixDatagram, packet: Vec<u8>) -> Vec<u8> {
@@ -350,7 +351,7 @@ rules:
     link.metered = true;
     link.mtu = Some(1400);
     link.underlying_ipv4_prefixes = vec!["10.64.1.2/32".into()];
-    engine.on_underlying_network_changed(link).unwrap();
+    engine.on_underlying_network_changed(link.clone()).unwrap();
 
     let wait_routes = |revision, count| {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -436,6 +437,32 @@ rules:
     wait_routes(2, 27);
     assert_eq!(host.tunnels.lock().unwrap().len(), 3);
     check_tun();
+
+    // The physical prefixes change, but neither the virtual addresses nor
+    // the cloud routes do. Exercise both transports and the retained reader.
+    for next in [network("wifi"), link, network("wifi")] {
+        engine.on_underlying_network_changed(next).unwrap();
+        wait_routes(2, 27);
+        check_tun();
+        assert_eq!(
+            host.tunnels.lock().unwrap().len(),
+            3,
+            "{protocol}: replaced identical TUN"
+        );
+    }
+    let mut conflict = network("overlap");
+    conflict.underlying_ipv4_prefixes = vec!["10.8.0.0/24".into()];
+    engine.on_underlying_network_changed(conflict).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.get_status().phase != MobileConnPhase::Connected {
+        assert!(Instant::now() < deadline, "{protocol}: failed to move TUN");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        engine.get_status().virtual_dns_ip.as_deref(),
+        Some("172.31.255.1")
+    );
+    assert_eq!(host.tunnels.lock().unwrap().len(), 4);
     engine.shutdown();
 }
 
@@ -1138,4 +1165,109 @@ rules:
     assert!(report.contains("before_tun_teardown"));
     engine.shutdown();
     drop(tunnel_dns_thread);
+}
+
+#[test]
+fn recovered_wifi_probes_the_existing_h3_path_and_redials_only_if_stale() {
+    let _engine_guard = MOBILE_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch();
+    let upstream = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let _server = server(dir.path(), &upstream.to_string(), &tcp.to_string());
+    // Only black-hole the established UDP source port. A fresh dial still
+    // reaches the same server. No physical network or system routes are used.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let relay = runtime
+        .block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = relay.local_addr().unwrap();
+    let broken = Arc::new(AtomicBool::new(false));
+    let blocked = broken.clone();
+    let port = Arc::new(AtomicUsize::new(0));
+    let observed = port.clone();
+    runtime.spawn(async move {
+        let mut buf = vec![0; 65536];
+        let mut client = None;
+        let mut lost = None;
+        while let Ok((len, source)) = relay.recv_from(&mut buf).await {
+            if blocked.load(Ordering::SeqCst) && lost.is_none() {
+                lost = client;
+            }
+            if source == upstream {
+                if let Some(peer) = client.filter(|p| Some(*p) != lost) {
+                    let _ = relay.send_to(&buf[..len], peer).await;
+                }
+            } else if Some(source) != lost {
+                client = Some(source);
+                observed.store(source.port() as usize, Ordering::SeqCst);
+                let _ = relay.send_to(&buf[..len], upstream).await;
+            }
+        }
+    });
+    let host = Arc::new(Host::default());
+    let engine = MobileEngine::new(
+        dir.path().display().to_string(),
+        None,
+        Box::new(Callback(host.clone())),
+        Box::new(Callback(host.clone())),
+    )
+    .unwrap();
+    let yaml = format!(
+        "remote: {addr}
+tls: {{mode: dev}}
+rules:
+  mode: rule
+  default_outbound: PROXY
+  outbounds: [{{name: PROXY, type: tunnel}}, {{name: DIRECT, type: direct}}]
+  rules: [{{ip-cidr: 10.0.0.0/8, outbound: DIRECT}}]"
+    );
+    engine.apply_profile(yaml, None, None).unwrap();
+    let mut wifi = network("wifi");
+    engine.on_underlying_network_changed(wifi.clone()).unwrap();
+    assert_eq!(
+        engine.connect().unwrap().active_protocol.as_deref(),
+        Some("h3")
+    );
+    engine.probe_tunnel_latency(None).unwrap();
+    let old = port.load(Ordering::SeqCst);
+    // A coalesced trip back to the same network should keep a healthy session.
+    wifi.path_epoch += 1;
+    engine.on_underlying_network_changed(wifi.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !dodo_client::flight_recorder::export()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "mobile_path_probe" && event["data"]["ok"] == true)
+    {
+        assert!(Instant::now() < deadline, "missing successful path probe");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(engine.get_status().phase, MobileConnPhase::Connected);
+    assert_eq!(port.load(Ordering::SeqCst), old);
+    broken.store(true, Ordering::SeqCst);
+    wifi.validated = false;
+    engine.on_underlying_network_changed(wifi.clone()).unwrap();
+    wifi.validated = true;
+    wifi.dns_servers = vec!["192.0.2.1".into()];
+    engine.on_underlying_network_changed(wifi).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while port.load(Ordering::SeqCst) == old
+        || engine.get_status().phase != MobileConnPhase::Connected
+    {
+        assert!(
+            Instant::now() < deadline,
+            "stale H3 socket survived validation recovery"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    engine.probe_tunnel_latency(None).unwrap();
+    assert_eq!(host.tunnels.lock().unwrap().len(), 1);
+    engine.shutdown();
 }

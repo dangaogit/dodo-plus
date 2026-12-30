@@ -231,7 +231,13 @@ impl WindowHost for DodoHost {
                         Ok(Some(path)) => match std::fs::read_to_string(path) {
                             Ok(contents) => {
                                 let _ = self.model.profile_yaml.set(contents);
-                                self.model.import_profile_yaml();
+                                // Stage the file in the editor. Adding a profile and
+                                // replacing the active one are distinct user actions.
+                                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                                let _ = self.model.profile_name.set(
+                                    stem.strip_suffix(".dodo").unwrap_or(stem).to_owned(),
+                                );
+                                let _ = self.model.profile_msg.set(None);
                             }
                             Err(err) => {
                                 let _ = self.model.profile_msg.set(Some(format!(

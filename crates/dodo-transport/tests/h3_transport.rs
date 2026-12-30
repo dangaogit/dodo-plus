@@ -284,6 +284,45 @@ async fn h3_reset_propagates() -> Result<()> {
 }
 
 #[tokio::test]
+async fn h3_stop_while_waiting_for_response_or_data_is_safe() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_ce, _se, client, server) = pair().await?;
+        let kind = StreamKind::Connect("192.0.2.1:443".parse()?);
+        for admitted in [false, true] {
+            let (mut tx, mut rx) = client.open_connect_pipelined(kind.clone()).await?;
+            tx.write_all(b"request").await?;
+            let pending = server.accept_pending(StreamKind::Ip).await?;
+            // Keep the server half open. After admission read one byte so the
+            // second read is blocked in DATA, not in the response headers.
+            let _peer = if admitted {
+                let (mut reply, body) = pending.respond(200, None).await?;
+                reply.write_all(b"x").await?;
+                rx.read_exact(&mut [0; 1]).await?;
+                Some((reply, body))
+            } else {
+                None
+            };
+            let mut buf = [0; 1];
+            tokio::select! {
+                biased;
+                result = rx.read(&mut buf) => panic!("unexpected data: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            rx.stop();
+            rx.stop();
+            assert_eq!(rx.read(&mut [0; 1]).await?, None);
+        }
+        // Cancelling a CONNECT must leave the rest of the session usable.
+        tokio::try_join!(
+            client.open_stream(StreamKind::Ping),
+            server.accept_stream(StreamKind::Ping)
+        )?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn h3_close_reason_kick_maps_code_2() -> Result<()> {
     let (_ce, _se, c, s) = pair().await?;
     s.mark_authenticated();

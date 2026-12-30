@@ -431,6 +431,17 @@ impl TcpRelay {
     }
 
     pub fn try_handle(&self, ip_packet: &[u8]) -> Result<()> {
+        self.try_handle_with_reset(ip_packet, |_| None)
+    }
+
+    /// A TUN may outlive its relay table across a network change. Let the
+    /// caller reset orphaned segments without racing a separate owner lookup
+    /// or treating a full ingress queue as a missing flow.
+    pub fn try_handle_with_reset(
+        &self,
+        ip_packet: &[u8],
+        reset_unowned: fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<()> {
         let Ok(pkt) = crate::ipv4_tcp::view_tcp_v4(ip_packet) else {
             return Ok(());
         };
@@ -474,6 +485,12 @@ impl TcpRelay {
             return Ok(());
         }
         if pkt.flags & (TCP_SYN | TCP_ACK | TCP_RST) != TCP_SYN {
+            drop(flows);
+            if pkt.flags & TCP_RST == 0
+                && let Some(rst) = reset_unowned(ip_packet)
+            {
+                let _ = self.reply_tx.try_send(rst);
+            }
             return Ok(());
         }
         if !verify_tcp_v4_checksums(ip_packet) {

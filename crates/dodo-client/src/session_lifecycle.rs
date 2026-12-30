@@ -949,6 +949,11 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         }
     }
 
+    let can_probe = peer_capacity.as_ref().is_some_and(|caps| {
+        caps.features
+            .iter()
+            .any(|f| f == dodo_transport::PATH_PROBE_FEATURE)
+    });
     let (session_id, watch_health, watch_traffic) = {
         let old_pump = {
             let mut st = state.lock().await;
@@ -1012,6 +1017,7 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         st.health.flow_cache_evictions = st.delivery.flow_cache_evictions.clone();
         st.health.classify_no_domain = st.delivery.classify_no_domain.clone();
         if platform {
+            st.platform.as_mut().unwrap().path_probe = can_probe;
             st.tunnel = probe_streams;
             embedded::install(
                 state,
@@ -1115,11 +1121,6 @@ async fn connect_session(state: &SharedState, revision: u64) -> Result<ControlRe
         "[DODO-DIAG] connect ready"
     );
 
-    let can_probe = peer_capacity.as_ref().is_some_and(|caps| {
-        caps.features
-            .iter()
-            .any(|f| f == dodo_transport::PATH_PROBE_FEATURE)
-    });
     // A silent one-way outage need not close the socket.
     let watch_state = Arc::clone(state);
     let evidence_state = state.clone();
@@ -1381,6 +1382,9 @@ impl AppState {
         self.cloud_rules_synced = false;
         if let Some(p) = &mut self.platform {
             p.parked = None;
+            if let Some(task) = p.recovery.take() {
+                task.abort();
+            }
         }
         self.invalidate_dns();
         if let Some(conn) = self.connection.as_ref() {

@@ -40,6 +40,8 @@ use crate::quic;
 use crate::tun_pump;
 use crate::tunnel::{self, TunnelStreams};
 
+#[path = "desktop_profiles.rs"]
+mod desktop_profiles;
 #[path = "embedded.rs"]
 mod embedded;
 pub(crate) use embedded::TunRelease;
@@ -134,6 +136,15 @@ pub struct AppState {
     session_gen: u64,
     connect_revision: u64,
     lifecycle: Arc<Mutex<()>>,
+    // Serialize profile selection and rule-file watchers across read/modify/write.
+    profile_io: Arc<Mutex<()>>,
+    launch_dns_stub: Option<SocketAddr>,
+    #[cfg(unix)]
+    launch_no_helper: bool,
+    #[cfg(unix)]
+    launch_no_tun_pump: bool,
+    #[cfg(unix)]
+    launch_apply_netcfg: bool,
     connect_cancel: Arc<Notify>,
     /// Ifaces we hijacked DNS on (for restore on disconnect).
     dns_ifaces: Option<Vec<String>>,
@@ -369,7 +380,14 @@ impl AppState {
             .as_ref()
             .map(|p| p.remote.clone())
             .or_else(|| cfg.server.map(|s| s.to_string()));
-        Self {
+        let mut st = Self {
+            launch_dns_stub: cfg.dns_stub,
+            #[cfg(unix)]
+            launch_no_helper: cfg.no_helper,
+            #[cfg(unix)]
+            launch_no_tun_pump: cfg.no_tun_pump,
+            #[cfg(unix)]
+            launch_apply_netcfg: cfg.apply_netcfg,
             #[cfg(any(windows, test))]
             credential_owner_sid: None,
             #[cfg(any(windows, test))]
@@ -401,6 +419,7 @@ impl AppState {
             session_gen: 0,
             connect_revision: 0,
             lifecycle: Arc::new(Mutex::new(())),
+            profile_io: Arc::new(Mutex::new(())),
             connect_cancel: Arc::new(Notify::new()),
             dns_ifaces: None,
             route_dest: None,
@@ -461,7 +480,31 @@ impl AppState {
             dns_neg: LruMap::new(2048),
             system_dns: None,
             dns_log: crate::dns_log::DnsLog::default(),
+        };
+        let stub = parsed_profile
+            .as_ref()
+            .and_then(|p| p.dns_stub.as_deref()?.parse().ok());
+        st.apply_launch_options(parsed_profile.as_ref(), stub);
+        st
+    }
+
+    fn apply_launch_options(
+        &mut self,
+        profile: Option<&dodo_core::ClientProfile>,
+        stub: Option<SocketAddr>,
+    ) {
+        self.dns_stub = stub.or(self.launch_dns_stub);
+        #[cfg(unix)]
+        {
+            let mock = self.tun_mock_pair.is_some();
+            self.no_helper = mock || self.launch_no_helper || profile.is_some_and(|p| p.no_helper);
+            self.apply_netcfg =
+                !mock && (self.launch_apply_netcfg || profile.is_some_and(|p| p.apply_netcfg));
+            self.no_tun_pump =
+                !mock && (self.launch_no_tun_pump || profile.is_some_and(|p| p.no_tun_pump));
         }
+        #[cfg(windows)]
+        let _ = profile;
     }
 
     fn transport_mode(&self) -> dodo_core::profile::TransportMode {
@@ -713,6 +756,7 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         path: sock_path.clone(),
         id,
     };
+    let initial = AppState::new(&cfg);
     info!(
         version = dodo_core::VERSION,
         git_sha = dodo_core::GIT_SHA,
@@ -720,16 +764,16 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         path = %sock_path.display(),
         server = ?cfg.server,
         helper_sock = %cfg.helper_sock.display(),
-        no_helper = cfg.no_helper,
-        apply_netcfg = cfg.apply_netcfg,
-        no_tun_pump = cfg.no_tun_pump,
-        dns_stub = ?cfg.dns_stub,
+        no_helper = initial.no_helper,
+        apply_netcfg = initial.apply_netcfg,
+        no_tun_pump = initial.no_tun_pump,
+        dns_stub = ?initial.dns_stub,
         replace = cfg.replace,
         "control sock listening"
     );
 
     // Previous client may have been SIGKILL'd mid-teardown; helper still holds Capture.
-    if cfg.apply_netcfg && !cfg.no_helper {
+    if initial.apply_netcfg && !initial.no_helper {
         let helper = cfg.helper_sock.clone();
         match tokio::task::spawn_blocking(move || helper_client::reset_netcfg(&helper)).await {
             Ok(Ok(())) => info!("startup helper reset_netcfg ok"),
@@ -737,9 +781,9 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
             Err(e) => warn!(error = %e, "startup helper reset_netcfg join"),
         }
     }
-    maybe_flush_system_dns(cfg.helper_sock.clone(), cfg.no_helper).await;
+    maybe_flush_system_dns(cfg.helper_sock.clone(), initial.no_helper).await;
 
-    let state = Arc::new(Mutex::new(AppState::new(&cfg)));
+    let state = Arc::new(Mutex::new(initial));
     {
         let prefetch = Arc::clone(&state);
         tokio::spawn(async move {
@@ -1030,7 +1074,8 @@ impl AppState {
                 ControlRequest::LoadConfig { path: Some(_), .. } => {
                     anyhow::bail!("service requires inline YAML or PutConfigYaml")
                 }
-                ControlRequest::ImportProfile { yaml } => {
+                ControlRequest::ImportProfile { yaml }
+                | ControlRequest::SaveProfile { yaml, .. } => {
                     let profile = dodo_core::ClientProfile::from_yaml_str(yaml)?;
                     validate_service_profile(&profile)?;
                 }
@@ -1071,6 +1116,22 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
     if let Err(e) = state.lock().await.validate_request(&req) {
         return (denied(e), false);
     }
+    let _profile_io = match req {
+        ControlRequest::SaveProfile { .. }
+        | ControlRequest::DeleteProfile { .. }
+        | ControlRequest::SelectProfile { .. }
+        | ControlRequest::ImportProfile { .. }
+        | ControlRequest::SetMode { .. }
+        | ControlRequest::SetSyncCloud { .. }
+        | ControlRequest::LoadConfig { .. }
+        | ControlRequest::PutConfigYaml { .. }
+        | ControlRequest::ReloadConfig
+        | ControlRequest::PinDomain { .. } => {
+            let lock = state.lock().await.profile_io.clone();
+            Some(lock.lock_owned().await)
+        }
+        _ => None,
+    };
     match req {
         ControlRequest::Ping => (ControlResponse::Pong, false),
         ControlRequest::GetState => {
@@ -1436,6 +1497,18 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 false,
             ),
         },
+        action @ (ControlRequest::ListProfiles
+        | ControlRequest::SaveProfile { .. }
+        | ControlRequest::SelectProfile { .. }
+        | ControlRequest::DeleteProfile { .. }) => (
+            desktop_profiles::run(state, action)
+                .await
+                .unwrap_or_else(|error| ControlResponse::Error {
+                    code: "profile_management_failed".into(),
+                    message: format!("{error:#}"),
+                }),
+            false,
+        ),
         ControlRequest::ImportProfile { yaml } => match apply_import_profile(state, &yaml).await {
             Ok(()) => (ControlResponse::Ok, false),
             Err(e) => (
@@ -1452,7 +1525,13 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 Some(yaml) => {
                     #[cfg(windows)]
                     let yaml = crate::persist::public_profile(yaml).unwrap_or_default();
-                    (ControlResponse::ProfileYaml { yaml: yaml.clone() }, false)
+                    (
+                        ControlResponse::ProfileYaml {
+                            yaml: yaml.clone(),
+                            profile_id: crate::persist::profiles::active_id(),
+                        },
+                        false,
+                    )
                 }
                 None => (
                     ControlResponse::Error {
@@ -1557,7 +1636,12 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                 && st
                     .profile_yaml
                     .as_deref()
-                    .and_then(dodo_bridge::control::profile_credential_target)
+                    .and_then(|yaml| {
+                        dodo_bridge::control::saved_credential_target(
+                            yaml,
+                            crate::persist::profiles::active_id().as_deref(),
+                        )
+                    })
                     .as_ref()
                     != Some(&expected)
             {
@@ -1583,10 +1667,12 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
         }
         #[cfg(unix)]
         ControlRequest::SetCredentials { username, password } => {
+            let mut st = state.lock().await;
             crate::flight_recorder::protect([password.clone()]);
             if let Err(e) = crate::persist::write_credentials(&crate::persist::StoredCredentials {
                 username: username.clone(),
                 password: password.clone(),
+                ..Default::default()
             }) {
                 (
                     ControlResponse::Error {
@@ -1596,9 +1682,9 @@ async fn dispatch(req: ControlRequest, state: &SharedState) -> (ControlResponse,
                     false,
                 )
             } else {
-                let mut st = state.lock().await;
                 st.username = Some(username);
                 st.password = Some(password);
+                st.session_token = None;
                 (ControlResponse::Ok, false)
             }
         }
@@ -1774,6 +1860,12 @@ async fn apply_config(state: &SharedState, cfg: Config, path: Option<PathBuf>) -
     }
     {
         let mut st = state.lock().await;
+        if let Some(yaml) = &mut st.profile_yaml
+            && let Ok(mut profile) = dodo_core::ClientProfile::from_yaml_str(yaml)
+        {
+            profile.rules = Some(cfg.clone());
+            *yaml = dodo_core::client_profile_to_yaml(&profile)?;
+        }
         st.rebuild_effective_rules(cfg)
             .context("build RuleEngine")?;
         // Inline edits preserve an external file watch. Do not reload our own writes.
@@ -1803,6 +1895,8 @@ async fn config_file_watch_loop(state: SharedState, shutdown: &mut watch::Receiv
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(750)) => {}
         }
+        let lock = state.lock().await.profile_io.clone();
+        let _profile_io = lock.lock().await;
         let path = {
             let st = state.lock().await;
             st.last_config_path.clone()
@@ -1894,23 +1988,7 @@ fn apply_imported_profile_to_state(
     }
     st.transport = profile.transport.clone();
     st.helper_sock = profile.helper_sock.clone();
-    #[cfg(unix)]
-    {
-        st.no_helper = profile.no_helper;
-    }
-    st.apply_netcfg = st.apply_netcfg || profile.apply_netcfg;
-    #[cfg(unix)]
-    {
-        st.no_tun_pump = st.no_tun_pump || profile.no_tun_pump;
-    }
-    if st.tun_mock_pair.is_some() {
-        st.no_helper = true;
-        st.apply_netcfg = false;
-        st.no_tun_pump = false;
-    }
-    if dns_stub.is_some() {
-        st.dns_stub = dns_stub;
-    }
+    st.apply_launch_options(Some(profile), dns_stub);
     st.tls = profile.tls.clone();
     st.camouflage = profile.camouflage_spec();
     st.ech_enabled = profile.ech.enabled;
@@ -1939,6 +2017,19 @@ fn apply_imported_profile_to_state(
 }
 
 async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
+    // A v1 caller still replaces the selected profile, never a different slot.
+    if crate::persist::profiles::is_managed() {
+        desktop_profiles::run(
+            state,
+            ControlRequest::SaveProfile {
+                id: crate::persist::profiles::active_id(),
+                name: String::new(),
+                yaml: yaml.to_owned(),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
     let profile = dodo_core::ClientProfile::from_yaml_str(yaml).context("parse profile")?;
     // Restore the old helper before replacing its socket or resolving a
     // different server hostname against a deliberately paused stub.
@@ -2018,6 +2109,7 @@ async fn apply_import_profile(state: &SharedState, yaml: &str) -> Result<()> {
             if let Err(e) = crate::persist::write_credentials(&crate::persist::StoredCredentials {
                 username: user,
                 password: pass,
+                ..Default::default()
             }) {
                 warn!(error = %e, "failed to persist credentials from profile");
             }
@@ -3621,7 +3713,7 @@ mod trace_target_tests {
         }
     }
 
-    fn make_test_state() -> super::AppState {
+    pub(super) fn make_test_state() -> super::AppState {
         let cfg = super::ControlConfig {
             sock_path: std::path::PathBuf::from("/tmp/dodo-test-unused.sock"),
             server: Some("203.0.113.10:4433".parse().unwrap()),

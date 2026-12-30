@@ -71,6 +71,7 @@ data class MobileNetworkUpdate(
     val metered: Boolean,
     val isDroitong: Boolean,
     val appliedVpnSummaryJson: String?,
+    val pathEpoch: ULong,
 )
 
 data class MobilePathTrace(

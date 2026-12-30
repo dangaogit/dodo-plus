@@ -119,6 +119,7 @@ pub struct MobileNetworkUpdate {
     pub metered: bool,
     pub is_droitong: bool,
     pub applied_vpn_summary_json: Option<String>,
+    pub path_epoch: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MobileRuleItem {
